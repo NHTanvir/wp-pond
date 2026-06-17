@@ -1,0 +1,20 @@
+[package]
+name = "wppond-app"
+description = "WP Pond desktop app (Tauri 2 GUI lands in Phase 3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "wppond-app"
+path = "src/main.rs"
+
+[dependencies]
+wppond-core.workspace = true
+wppond-store.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+# tauri (+ tauri-build) and the subsystem crates are wired in Phase 3 (plan §10).

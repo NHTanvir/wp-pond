@@ -1,0 +1,19 @@
+[package]
+name = "wppond-cli"
+description = "WP Pond headless CLI over the core libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "wppond"
+path = "src/main.rs"
+
+[dependencies]
+wppond-core.workspace = true
+wppond-store.workspace = true
+anyhow.workspace = true
+clap.workspace = true
