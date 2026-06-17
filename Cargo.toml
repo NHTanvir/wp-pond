@@ -46,7 +46,7 @@ sha2 = "0.11"
 zip = "8"
 flate2 = "1"
 tar = "0.4"
-rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 windows = "0.62"
 tauri = { version = "2", features = [] }
 tauri-build = "2"

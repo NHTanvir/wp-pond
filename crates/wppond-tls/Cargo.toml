@@ -9,6 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rcgen.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-# rcgen is added when certificate generation is implemented (plan §6).
+
+[dev-dependencies]
+x509-parser = { version = "0.16", features = ["verify"] }
