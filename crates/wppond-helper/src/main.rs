@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use wppond_proto::{HelperErrorCode, HelperResponse};
 
 mod hosts;
+mod validate;
 
 #[derive(Parser)]
 #[command(name = "wppond-helper", version, about = "WP Pond privileged helper — enumerated actions only")]
@@ -67,10 +68,40 @@ fn dispatch(action: Action) -> HelperResponse {
         };
     }
     match action {
-        Action::AddHostsEntry { site_id, hostnames, ip } => hosts::add(&site_id, &hostnames, &ip),
-        Action::RemoveHostsEntry { site_id } => hosts::remove(&site_id),
-        Action::InstallCa { cert_path, friendly_name } => ca_install(&cert_path, &friendly_name),
-        Action::UninstallCa { thumbprint } => ca_uninstall(&thumbprint),
+        Action::AddHostsEntry { site_id, hostnames, ip } => {
+            if let Err(m) = validate::validate_loopback_ip(&ip) {
+                invalid("add-hosts-entry", m)
+            } else if let Some(m) = hostnames.iter().find_map(|h| validate::validate_hostname(h).err()) {
+                invalid("add-hosts-entry", m)
+            } else if site_id.trim().is_empty() {
+                invalid("add-hosts-entry", "empty site_id".into())
+            } else {
+                hosts::add(&site_id, &hostnames, &ip)
+            }
+        }
+        Action::RemoveHostsEntry { site_id } => {
+            if site_id.trim().is_empty() {
+                invalid("remove-hosts-entry", "empty site_id".into())
+            } else {
+                hosts::remove(&site_id)
+            }
+        }
+        Action::InstallCa { cert_path, friendly_name } => match validate::validate_cert_file(&cert_path) {
+            Ok(()) => ca_install(&cert_path, &friendly_name),
+            Err(m) => invalid("install-ca", m),
+        },
+        Action::UninstallCa { thumbprint } => match validate::validate_thumbprint(&thumbprint) {
+            Ok(tp) => ca_uninstall(&tp),
+            Err(m) => invalid("uninstall-ca", m),
+        },
+    }
+}
+
+fn invalid(action: &str, message: String) -> HelperResponse {
+    HelperResponse::Error {
+        action: action.into(),
+        code: HelperErrorCode::InvalidArgument,
+        message,
     }
 }
 
