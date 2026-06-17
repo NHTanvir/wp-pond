@@ -154,14 +154,73 @@ impl Provisioner {
         Self { php_bin, wp_phar, cache_dir }
     }
 
-    /// core download → config create → db create → core install (plan §9).
+    /// core download → config create → db create → core install (plan §9),
+    /// then drop the magic-login mu-plugin. Each step runs the bundled PHP with
+    /// `XDEBUG_MODE=off`. Requires the bundled PHP, WP-CLI, and a running MariaDB.
     pub async fn create_site(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
-        todo!("run provisioning_sequence via the supervisor with XDEBUG_MODE=off; rollback on failure")
+        std::fs::create_dir_all(&spec.site_path)?;
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let steps = [
+            ProvisionStep::Download,
+            ProvisionStep::Config,
+            ProvisionStep::DbCreate,
+            ProvisionStep::CoreInstall,
+        ];
+        for (i, args) in provisioning_sequence(spec, &wp).iter().enumerate() {
+            self.run_wp(args, &spec.site_path)
+                .await
+                .map_err(|(code, stderr)| ProvisionError::WpCli { step: steps[i], code, stderr })?;
+        }
+
+        // Drop the single-use login mu-plugin.
+        let mu = spec.site_path.join("wp-content").join("mu-plugins");
+        std::fs::create_dir_all(&mu)?;
+        std::fs::write(mu.join("wppond-magic-login.php"), magic_login_plugin_source())?;
+        Ok(())
     }
 
+    /// Mint a single-use admin login URL (a 5-minute transient consumed by the
+    /// mu-plugin). Requires the bundled PHP + WP-CLI + a running site.
     pub async fn magic_login_url(&self, spec: &SiteSpec, user: &str) -> Result<String, ProvisionError> {
-        todo!("write the mu-plugin + a one-time token, return the magic URL (plan §9)")
+        let token = gen_token();
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let php = format!(
+            "set_transient('wppond_magic_{token}', get_user_by('login','{user}')->ID, 300);"
+        );
+        let args = wp.args(&["eval", &php]);
+        self.run_wp(&args, &spec.site_path)
+            .await
+            .map_err(|(code, stderr)| ProvisionError::WpCli { step: ProvisionStep::Done, code, stderr })?;
+        Ok(format!("{}/?wppond_magic={token}", spec.url.trim_end_matches('/')))
     }
+
+    /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
+    async fn run_wp(&self, args: &[String], cwd: &Path) -> Result<(), (i32, String)> {
+        let out = tokio::process::Command::new(&self.php_bin)
+            .args(args)
+            .current_dir(cwd)
+            .env("XDEBUG_MODE", "off")
+            .output()
+            .await
+            .map_err(|e| (-1, e.to_string()))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned()))
+        }
+    }
+}
+
+/// A 32-hex-char token derived from the wall clock. Local-dev magic-login only;
+/// the mu-plugin enforces single use + a 5-minute TTL.
+fn gen_token() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    format!("{:032x}", nanos ^ (pid << 64))
 }
 
 #[cfg(test)]
@@ -221,5 +280,17 @@ mod tests {
     fn versioned_urls_use_wordpress_org() {
         assert_eq!(versioned_zip_url("6.9.4"), "https://wordpress.org/wordpress-6.9.4.zip");
         assert!(versioned_sha1_url("6.9.4").ends_with(".zip.sha1"));
+    }
+
+    #[test]
+    fn magic_login_token_is_32_hex() {
+        let t = super::gen_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn mu_plugin_source_is_embedded() {
+        assert!(magic_login_plugin_source().contains("wppond_magic"));
     }
 }
