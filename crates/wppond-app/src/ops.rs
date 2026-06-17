@@ -127,6 +127,69 @@ pub async fn clone_site(state: &AppState, id: i64, new_name: &str) -> CmdResult<
     Ok(dto)
 }
 
+/// Start the global Mailpit mail-capture service (SMTP + web UI). Requires the
+/// Mailpit runtime (downloaded on demand).
+pub async fn start_mailpit(state: &AppState) -> CmdResult<()> {
+    let exe = state.runtime.ensure(
+        wppond_runtime::Tool::Mailpit,
+        "1.28.0",
+        wppond_runtime::Platform::WindowsX64,
+        |_, _| {},
+    )?;
+    let spec = wppond_supervisor::ServiceSpec {
+        id: wppond_supervisor::ServiceId("global/mailpit".into()),
+        program: exe,
+        args: vec![
+            "--smtp".into(),
+            format!("0.0.0.0:{}", state.config.mailpit_smtp_port),
+            "--listen".into(),
+            format!("0.0.0.0:{}", state.config.mailpit_ui_port),
+        ],
+        cwd: state.paths.data_dir().to_path_buf(),
+        env: vec![],
+        readiness: wppond_supervisor::Readiness::TcpPort {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: state.config.mailpit_ui_port,
+            timeout: std::time::Duration::from_secs(15),
+        },
+        restart: wppond_supervisor::RestartPolicy::Never,
+        stop_timeout: std::time::Duration::from_secs(5),
+    };
+    state
+        .supervisor
+        .start(spec)
+        .await
+        .map_err(|e| CmdError::Service(e.to_string()))?;
+    Ok(())
+}
+
+pub async fn stop_mailpit(state: &AppState) -> CmdResult<()> {
+    state
+        .supervisor
+        .stop(&wppond_supervisor::ServiceId("global/mailpit".into()))
+        .await
+        .map_err(|e| CmdError::Service(e.to_string()))?;
+    Ok(())
+}
+
+/// Copy Adminer (downloaded on demand) into a site's webroot and return its URL.
+pub async fn enable_adminer(state: &AppState, site_id: i64) -> CmdResult<String> {
+    let site = repo::sites::get_site(&state.db, site_id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {site_id}")))?;
+    let adminer = state.runtime.ensure(
+        wppond_runtime::Tool::Adminer,
+        "5.4.2",
+        wppond_runtime::Platform::WindowsX64,
+        |_, _| {},
+    )?;
+    let dest = state.paths.site_app(&site.name).join("adminer.php");
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p).map_err(|e| CmdError::Internal(e.to_string()))?;
+    }
+    std::fs::copy(&adminer, &dest).map_err(|e| CmdError::Internal(e.to_string()))?;
+    Ok(format!("https://{}/adminer.php", site.domain))
+}
+
 /// Create a site record and issue its leaf certificate. Downloading runtimes,
 /// initializing the datadir, starting services, and WP provisioning happen in
 /// `start_site`/provisioning, which require the bundled binaries.

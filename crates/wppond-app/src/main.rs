@@ -112,6 +112,27 @@ async fn clone_site(
     ops::clone_site(&s, id, &new_name).await
 }
 
+#[tauri::command]
+async fn start_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    ops::start_mailpit(&s).await
+}
+
+#[tauri::command]
+async fn stop_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    ops::stop_mailpit(&s).await
+}
+
+#[tauri::command]
+async fn enable_adminer(
+    state: tauri::State<'_, AppStateHandle>,
+    site_id: i64,
+) -> Result<String, CmdError> {
+    let s = state.lock().await;
+    ops::enable_adminer(&s, site_id).await
+}
+
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
@@ -131,7 +152,10 @@ fn main() {
             create_blueprint,
             export_site,
             import_site,
-            clone_site
+            clone_site,
+            start_mailpit,
+            stop_mailpit,
+            enable_adminer
         ])
         .run(tauri::generate_context!())
         .expect("error while running WP Pond");
