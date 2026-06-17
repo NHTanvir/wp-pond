@@ -122,6 +122,115 @@ pub async fn detect_router_mode() -> RouterMode {
     }
 }
 
+/// Bundled-nginx implementation of [`Router`]: drives `nginx.exe` on 80/443.
+pub struct NginxRouter {
+    nginx_exe: PathBuf,
+    prefix_dir: PathBuf,
+    child: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    mode: std::sync::Mutex<RouterMode>,
+}
+
+impl NginxRouter {
+    pub fn new(nginx_exe: PathBuf, prefix_dir: PathBuf) -> Self {
+        Self {
+            nginx_exe,
+            prefix_dir,
+            child: tokio::sync::Mutex::new(None),
+            mode: std::sync::Mutex::new(RouterMode::SiteDomains),
+        }
+    }
+
+    pub fn conf_path(&self) -> PathBuf {
+        self.prefix_dir.join("conf").join("router.conf")
+    }
+
+    fn current_mode(&self) -> RouterMode {
+        *self.mode.lock().unwrap()
+    }
+
+    /// Render the router conf and write it atomically (temp + rename); also
+    /// ensures the `logs/` and `temp/` dirs nginx needs under the prefix exist.
+    pub fn render_and_write(&self, routes: &[SiteRoute]) -> Result<PathBuf, RouterError> {
+        let conf = render_router_conf(routes)?;
+        std::fs::create_dir_all(self.prefix_dir.join("conf"))?;
+        std::fs::create_dir_all(self.prefix_dir.join("logs"))?;
+        std::fs::create_dir_all(self.prefix_dir.join("temp"))?;
+        let path = self.conf_path();
+        let tmp = path.with_extension("conf.tmp");
+        std::fs::write(&tmp, conf)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    async fn nginx_ctl(&self, extra: &[&str]) -> Result<(), RouterError> {
+        let out = tokio::process::Command::new(&self.nginx_exe)
+            .arg("-p")
+            .arg(&self.prefix_dir)
+            .arg("-c")
+            .arg(self.conf_path())
+            .args(extra)
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(RouterError::NginxReload(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_conf(&self) -> Result<(), RouterError> {
+        self.nginx_ctl(&["-t"])
+            .await
+            .map_err(|e| RouterError::ConfigGen(e.to_string()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Router for NginxRouter {
+    async fn start(&self, mode: RouterMode, routes: &[SiteRoute]) -> Result<RouterMode, RouterError> {
+        *self.mode.lock().unwrap() = mode;
+        if mode == RouterMode::LocalhostPort {
+            return Ok(mode); // no front proxy in localhost mode
+        }
+        self.render_and_write(routes)?;
+        self.validate_conf().await?;
+        let child = tokio::process::Command::new(&self.nginx_exe)
+            .arg("-p")
+            .arg(&self.prefix_dir)
+            .arg("-c")
+            .arg(self.conf_path())
+            .spawn()?;
+        *self.child.lock().await = Some(child);
+        Ok(mode)
+    }
+
+    async fn sync(&self, routes: &[SiteRoute]) -> Result<(), RouterError> {
+        if self.current_mode() == RouterMode::LocalhostPort {
+            return Ok(());
+        }
+        self.render_and_write(routes)?;
+        self.validate_conf().await?; // fail-closed: never reload an invalid conf
+        self.nginx_ctl(&["-s", "reload"]).await
+    }
+
+    async fn stop(&self) -> Result<(), RouterError> {
+        let _ = self.nginx_ctl(&["-s", "quit"]).await;
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+        }
+        Ok(())
+    }
+
+    fn required_hostnames(&self, routes: &[SiteRoute]) -> Vec<String> {
+        required_hostnames(routes, self.current_mode())
+    }
+
+    fn site_url(&self, route: &SiteRoute, mode: RouterMode) -> String {
+        site_url(route, mode)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +268,19 @@ mod tests {
     fn urls_reflect_mode() {
         assert_eq!(site_url(&route(), RouterMode::SiteDomains), "https://demo.local");
         assert_eq!(site_url(&route(), RouterMode::LocalhostPort), "http://localhost:10000");
+    }
+
+    #[test]
+    fn nginx_router_writes_conf_and_dirs() {
+        let dir = std::env::temp_dir().join(format!("wppond-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = NginxRouter::new(PathBuf::from("nginx.exe"), dir.clone());
+        let path = r.render_and_write(&[route()]).unwrap();
+        assert!(path.exists());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("server_name demo.local;"));
+        assert!(content.contains("listen 443 ssl;"));
+        assert!(dir.join("logs").exists() && dir.join("temp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
