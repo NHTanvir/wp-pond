@@ -1,0 +1,99 @@
+use rusqlite::{params, OptionalExtension, Row};
+
+use crate::db::Db;
+use crate::error::Result;
+use crate::models::{NewSite, Site, SiteStatus};
+
+const COLS: &str = "id,name,domain,path,php_version,web_server,db_version,db_name,\
+http_port,https_port,status,xdebug_enabled,created_at,updated_at";
+
+fn row_to_site(r: &Row) -> rusqlite::Result<Site> {
+    Ok(Site {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        domain: r.get("domain")?,
+        path: r.get("path")?,
+        php_version: r.get("php_version")?,
+        web_server: r.get("web_server")?,
+        db_version: r.get("db_version")?,
+        db_name: r.get("db_name")?,
+        http_port: r.get::<_, i64>("http_port")? as u16,
+        https_port: r.get::<_, i64>("https_port")? as u16,
+        status: SiteStatus::parse(&r.get::<_, String>("status")?),
+        xdebug_enabled: r.get::<_, i64>("xdebug_enabled")? != 0,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+pub fn create_site(db: &Db, n: &NewSite) -> Result<Site> {
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO sites
+             (name,domain,path,php_version,web_server,db_version,db_name,http_port,https_port)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                n.name,
+                n.domain,
+                n.path,
+                n.php_version,
+                n.web_server,
+                n.db_version,
+                n.db_name,
+                n.http_port as i64,
+                n.https_port as i64
+            ],
+        )?;
+        let id = c.last_insert_rowid();
+        c.query_row(&format!("SELECT {COLS} FROM sites WHERE id=?1"), [id], row_to_site)
+    })
+}
+
+pub fn list_sites(db: &Db) -> Result<Vec<Site>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(&format!("SELECT {COLS} FROM sites ORDER BY name"))?;
+        let rows = stmt.query_map([], row_to_site)?;
+        rows.collect()
+    })
+}
+
+pub fn get_site(db: &Db, id: i64) -> Result<Option<Site>> {
+    db.with_conn(|c| {
+        c.query_row(&format!("SELECT {COLS} FROM sites WHERE id=?1"), [id], row_to_site)
+            .optional()
+    })
+}
+
+pub fn get_site_by_domain(db: &Db, domain: &str) -> Result<Option<Site>> {
+    db.with_conn(|c| {
+        c.query_row(&format!("SELECT {COLS} FROM sites WHERE domain=?1"), [domain], row_to_site)
+            .optional()
+    })
+}
+
+pub fn update_site_status(db: &Db, id: i64, status: SiteStatus) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET status=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_xdebug(db: &Db, id: i64, on: bool) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET xdebug_enabled=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, on as i64],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn delete_site(db: &Db, id: i64) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute("DELETE FROM sites WHERE id=?1", [id])?;
+        Ok(())
+    })
+}
