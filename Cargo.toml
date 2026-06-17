@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/codexpert/wp-pond"
+authors = ["WP Pond contributors"]
+
+[workspace.dependencies]
+# --- shared, used now ---
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.25"
+directories = "6"
+rusqlite = { version = "0.40", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "net", "io-util", "time", "signal", "sync"] }
+clap = { version = "4", features = ["derive"] }
+async-trait = "0.1"
+which = "8"
+regex = "1"
+
+# --- internal crates ---
+wppond-core = { path = "crates/wppond-core" }
+wppond-store = { path = "crates/wppond-store" }
+wppond-proto = { path = "crates/wppond-proto" }
+wppond-runtime = { path = "crates/wppond-runtime" }
+wppond-supervisor = { path = "crates/wppond-supervisor" }
+wppond-services = { path = "crates/wppond-services" }
+wppond-tls = { path = "crates/wppond-tls" }
+wppond-router = { path = "crates/wppond-router" }
+wppond-provision = { path = "crates/wppond-provision" }
+
+# --- planned, added in their implementation phase (see plan.md) ---
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-tls"] }
+sha2 = "0.11"
+zip = "8"
+flate2 = "1"
+tar = "0.4"
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+windows = "0.62"
+tauri = { version = "2", features = [] }
+tauri-build = "2"
+hyper = "1"
+pingora = "0.8"
+tokio-process-tools = "0.11"
+
+[profile.release]
+strip = true
+lto = "thin"

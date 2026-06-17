@@ -1,0 +1,9 @@
+# WP Pond cargo configuration.
+# Per workspace policy, build artifacts stay on D:\ (the repo lives on D:\).
+# The default target-dir is ./target, which is already on D:\.
+
+[build]
+# target-dir = "D:/wppond/target"   # default; relocate here if desired
+
+[net]
+git-fetch-with-cli = true

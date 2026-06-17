@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Planning & research artifacts — kept local, not committed
+/plan.md
+/a.txt
+
+# Tauri build artifacts (Phase 3+)
+/crates/wppond-app/ui/dist/
+/crates/wppond-app/gen/
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
