@@ -52,6 +52,24 @@ async fn delete_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result
     ops::delete_site(&s, id)
 }
 
+#[tauri::command]
+async fn set_xdebug(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    on: bool,
+) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    ops::set_xdebug(&s, id, on)
+}
+
+#[tauri::command]
+async fn list_blueprints(
+    state: tauri::State<'_, AppStateHandle>,
+) -> Result<Vec<wppond_store::Blueprint>, CmdError> {
+    let s = state.lock().await;
+    ops::list_blueprints(&s)
+}
+
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
@@ -65,7 +83,9 @@ fn main() {
             create_site,
             start_site,
             stop_site,
-            delete_site
+            delete_site,
+            set_xdebug,
+            list_blueprints
         ])
         .run(tauri::generate_context!())
         .expect("error while running WP Pond");

@@ -22,6 +22,29 @@ pub fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
     Ok(())
 }
 
+/// Toggle Xdebug for a site: persist the flag and rewrite its `xdebug.ini`.
+/// (Restarting php-cgi to apply it happens on the next start.)
+pub fn set_xdebug(state: &AppState, id: i64, on: bool) -> CmdResult<()> {
+    repo::sites::set_xdebug(&state.db, id, on)?;
+    if let Some(site) = repo::sites::get_site(&state.db, id)? {
+        let ini = state
+            .paths
+            .site_conf(&site.name)
+            .join("php")
+            .join("xdebug.ini");
+        if let Some(p) = ini.parent() {
+            std::fs::create_dir_all(p).map_err(|e| CmdError::Internal(e.to_string()))?;
+        }
+        std::fs::write(&ini, wppond_services::config::render_xdebug_ini(on))
+            .map_err(|e| CmdError::Internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn list_blueprints(state: &AppState) -> CmdResult<Vec<wppond_store::Blueprint>> {
+    Ok(repo::blueprints::list_blueprints(&state.db)?)
+}
+
 /// Create a site record and issue its leaf certificate. Downloading runtimes,
 /// initializing the datadir, starting services, and WP provisioning happen in
 /// `start_site`/provisioning, which require the bundled binaries.
