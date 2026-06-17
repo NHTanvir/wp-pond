@@ -163,20 +163,83 @@ fn run_certutil(args: &[&str], action: &str) -> HelperResponse {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-platform CA trust. These arms compile only on their target OS; the
+// Windows build above is unaffected. (Verified on Windows; macOS/Linux arms
+// need their respective CI to exercise — see plan §6.)
+// ---------------------------------------------------------------------------
+
 #[cfg(not(windows))]
-fn ca_install(_cert_path: &std::path::Path, _friendly: &str) -> HelperResponse {
-    HelperResponse::Error {
-        action: "install-ca".into(),
-        code: HelperErrorCode::Unsupported,
-        message: "CA install is Windows-only in the MVP".into(),
+fn run_unix(program: &str, args: &[&str], action: &str) -> HelperResponse {
+    match std::process::Command::new(program).args(args).output() {
+        Ok(o) if o.status.success() => HelperResponse::Ok {
+            action: action.into(),
+            changed: true,
+            detail: serde_json::Value::Null,
+        },
+        Ok(o) => HelperResponse::Error {
+            action: action.into(),
+            code: HelperErrorCode::CertutilFailed,
+            message: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        Err(e) => HelperResponse::Error {
+            action: action.into(),
+            code: HelperErrorCode::CertutilFailed,
+            message: e.to_string(),
+        },
     }
 }
 
-#[cfg(not(windows))]
-fn ca_uninstall(_thumbprint: &str) -> HelperResponse {
-    HelperResponse::Error {
-        action: "uninstall-ca".into(),
-        code: HelperErrorCode::Unsupported,
-        message: "CA uninstall is Windows-only in the MVP".into(),
+#[cfg(target_os = "macos")]
+fn ca_install(cert_path: &std::path::Path, _friendly: &str) -> HelperResponse {
+    let cp = cert_path.to_string_lossy().into_owned();
+    run_unix(
+        "security",
+        &[
+            "add-trusted-cert",
+            "-d",
+            "-r",
+            "trustRoot",
+            "-k",
+            "/Library/Keychains/System.keychain",
+            &cp,
+        ],
+        "install-ca",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ca_uninstall(thumbprint: &str) -> HelperResponse {
+    run_unix(
+        "security",
+        &[
+            "delete-certificate",
+            "-Z",
+            thumbprint,
+            "/Library/Keychains/System.keychain",
+        ],
+        "uninstall-ca",
+    )
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_CA_PATH: &str = "/usr/local/share/ca-certificates/wppond-rootCA.crt";
+
+#[cfg(target_os = "linux")]
+fn ca_install(cert_path: &std::path::Path, _friendly: &str) -> HelperResponse {
+    if let Err(e) = std::fs::copy(cert_path, LINUX_CA_PATH) {
+        return HelperResponse::Error {
+            action: "install-ca".into(),
+            code: HelperErrorCode::HostsIo,
+            message: format!("copy CA: {e}"),
+        };
     }
+    // Debian/Ubuntu; on RHEL/Fedora the anchors dir + `update-ca-trust` is used.
+    run_unix("update-ca-certificates", &[], "install-ca")
+}
+
+#[cfg(target_os = "linux")]
+fn ca_uninstall(_thumbprint: &str) -> HelperResponse {
+    let _ = std::fs::remove_file(LINUX_CA_PATH);
+    run_unix("update-ca-certificates", &["--fresh"], "uninstall-ca")
 }
