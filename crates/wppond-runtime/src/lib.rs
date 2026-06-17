@@ -1,12 +1,20 @@
 //! Download-on-demand manager for the bundled runtimes (PHP, MariaDB, nginx,
 //! WP-CLI, …): fetch → verify sha256 → extract → cache by version. See plan §3.
 //!
-//! Phase 0 defines the public contract; bodies are filled in Phase 1.
-#![allow(dead_code, unused_variables)]
+//! The install pipeline (verify/extract/atomic) and manifest/resolver are
+//! implemented and tested here; the network downloader is wired separately.
 
+pub mod download;
+pub mod extract;
+pub mod resolver;
+pub mod verify;
+
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub use resolver::{tool_dir, Resolver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
@@ -27,7 +35,7 @@ pub enum Platform {
 }
 
 /// Single-file artifacts (`Raw*`) are copied into place rather than extracted.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchiveKind {
     Zip,
     TarGz,
@@ -43,6 +51,7 @@ pub struct ToolSpec {
     pub version: String,
     pub platform: Platform,
     pub url: String,
+    /// Lowercase hex sha256; empty means "unverified" (only for rolling artifacts).
     pub sha256: String,
     pub size: Option<u64>,
     pub kind: ArchiveKind,
@@ -74,30 +83,184 @@ pub enum RuntimeError {
     Other(String),
 }
 
+/// The embedded, pinned set of Windows runtime specs. Real sha256 values are
+/// captured from a known-good fetch before shipping; empty = unverified.
+pub struct Manifest {
+    specs: Vec<ToolSpec>,
+}
+
+impl Manifest {
+    pub fn embedded() -> Self {
+        let spec = |tool, version: &str, url: &str, kind, strip: Option<&str>, exe_rel: &str| ToolSpec {
+            tool,
+            version: version.to_string(),
+            platform: Platform::WindowsX64,
+            url: url.to_string(),
+            sha256: String::new(),
+            size: None,
+            kind,
+            strip_prefix: strip.map(str::to_string),
+            exe_rel: exe_rel.to_string(),
+            license_files: Vec::new(),
+        };
+        Manifest {
+            specs: vec![
+                spec(
+                    Tool::Php,
+                    "8.5.7",
+                    "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.7-cli-win.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php-cgi.exe",
+                ),
+                spec(
+                    Tool::MariaDb,
+                    "11.8.8",
+                    "https://archive.mariadb.org/mariadb-11.8.8/winx64-packages/mariadb-11.8.8-winx64.zip",
+                    ArchiveKind::Zip,
+                    Some("mariadb-11.8.8-winx64/"),
+                    "bin/mariadbd.exe",
+                ),
+                spec(
+                    Tool::Nginx,
+                    "1.30.2",
+                    "https://nginx.org/download/nginx-1.30.2.zip",
+                    ArchiveKind::Zip,
+                    Some("nginx-1.30.2/"),
+                    "nginx.exe",
+                ),
+                spec(
+                    Tool::WpCli,
+                    "2.12.0",
+                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    ArchiveKind::RawPhar,
+                    None,
+                    "wp-cli.phar",
+                ),
+            ],
+        }
+    }
+
+    pub fn find(&self, tool: Tool, ver: &str, platform: Platform) -> Option<&ToolSpec> {
+        self.specs
+            .iter()
+            .find(|s| s.tool == tool && s.version == ver && s.platform == platform)
+    }
+
+    pub fn latest(&self, tool: Tool, platform: Platform) -> Option<&ToolSpec> {
+        self.specs.iter().find(|s| s.tool == tool && s.platform == platform)
+    }
+}
+
 /// Acquires and caches bundled runtimes under `<data>/runtimes/<tool>/<version>`.
 pub struct RuntimeManager {
-    data_root: PathBuf,
+    manifest: Manifest,
+    resolver: Resolver,
 }
 
 impl RuntimeManager {
     pub fn new(data_root: PathBuf) -> Result<Self, RuntimeError> {
-        Ok(Self { data_root })
+        Ok(Self {
+            manifest: Manifest::embedded(),
+            resolver: Resolver::new(data_root.join("runtimes")),
+        })
     }
 
-    /// Ensure `tool@ver` is installed (idempotent via a `.complete` sentinel),
-    /// returning the path to its primary executable.
-    pub async fn ensure(
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
+    }
+
+    /// Path to an already-installed tool, if its `.complete` sentinel is present.
+    pub fn resolve(&self, tool: Tool, ver: &str) -> Option<PathBuf> {
+        let spec = self.manifest.find(tool, ver, Platform::WindowsX64)?;
+        if self.resolver.is_installed(spec) {
+            Some(self.resolver.exe_path(spec))
+        } else {
+            None
+        }
+    }
+
+    /// Verify, extract, and atomically install a **local** archive for `spec`.
+    /// (The network step that fetches the archive is wired separately.)
+    pub fn install_from_archive(&self, spec: &ToolSpec, archive: &Path) -> Result<PathBuf, RuntimeError> {
+        if !spec.sha256.is_empty() {
+            let got = verify::sha256_file(archive)?;
+            if !got.eq_ignore_ascii_case(&spec.sha256) {
+                return Err(RuntimeError::Checksum {
+                    name: format!("{:?} {}", spec.tool, spec.version),
+                    expected: spec.sha256.clone(),
+                    got,
+                });
+            }
+        }
+
+        let tmp = self
+            .resolver
+            .runtimes_dir()
+            .join(".tmp")
+            .join(format!("{}-{}", tool_dir(spec.tool), spec.version));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+
+        match spec.kind {
+            ArchiveKind::Zip => extract::extract_zip(archive, &tmp, spec.strip_prefix.as_deref())?,
+            ArchiveKind::TarGz => extract::extract_tar_gz(archive, &tmp, spec.strip_prefix.as_deref())?,
+            ArchiveKind::RawExe | ArchiveKind::RawPhar | ArchiveKind::RawPhp => {
+                let dest = tmp.join(&spec.exe_rel);
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(archive, &dest)?;
+            }
+        }
+
+        // Sentinel marks the install complete & verified.
+        fs::write(
+            tmp.join(".complete"),
+            format!("{{\"version\":\"{}\"}}", spec.version),
+        )?;
+
+        // Atomic same-volume swap into place.
+        let install_dir = self.resolver.install_dir(spec.tool, &spec.version);
+        if let Some(p) = install_dir.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let _ = fs::remove_dir_all(&install_dir);
+        fs::rename(&tmp, &install_dir)?;
+
+        Ok(self.resolver.exe_path(spec))
+    }
+
+    /// Ensure `tool@ver` is installed: download → verify → extract → atomically
+    /// install (idempotent via the `.complete` sentinel). Blocking; call from a
+    /// background thread (e.g. `tokio::task::spawn_blocking`).
+    pub fn ensure(
         &self,
         tool: Tool,
         ver: &str,
         platform: Platform,
+        on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, RuntimeError> {
-        todo!("download -> verify sha256 -> extract -> atomic rename into place (plan §3)")
-    }
-
-    /// Path to an already-installed tool, if present.
-    pub fn resolve(&self, tool: Tool, ver: &str) -> Option<PathBuf> {
-        None
+        let spec = self
+            .manifest
+            .find(tool, ver, platform)
+            .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?
+            .clone();
+        if self.resolver.is_installed(&spec) {
+            return Ok(self.resolver.exe_path(&spec));
+        }
+        let tmp_archive = self
+            .resolver
+            .runtimes_dir()
+            .join(".tmp")
+            .join(format!("{}-{}.download", tool_dir(spec.tool), spec.version));
+        download::download_to(&spec.url, &tmp_archive, on_progress)?;
+        let exe = self.install_from_archive(&spec, &tmp_archive)?;
+        let _ = fs::remove_file(&tmp_archive);
+        Ok(exe)
     }
 }
 
@@ -111,5 +274,123 @@ pub fn select_php_sapi(install_dir: &Path, platform: Platform) -> Result<PhpSapi
     match platform {
         Platform::WindowsX64 => Ok(PhpSapi::CgiWindows(install_dir.join("php-cgi.exe"))),
         _ => Ok(PhpSapi::FpmUnix(install_dir.join("sbin").join("php-fpm"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut zw = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        // SHA-256("abc")
+        assert_eq!(
+            verify::sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn manifest_has_windows_specs() {
+        let m = Manifest::embedded();
+        let php = m.find(Tool::Php, "8.5.7", Platform::WindowsX64).unwrap();
+        assert_eq!(php.exe_rel, "php-cgi.exe"); // never php-fpm on Windows
+        assert!(m.find(Tool::Nginx, "1.30.2", Platform::WindowsX64).is_some());
+        assert!(m.find(Tool::Php, "9.9.9", Platform::WindowsX64).is_none());
+    }
+
+    #[test]
+    fn install_from_zip_strips_prefix_and_writes_sentinel() {
+        let base = std::env::temp_dir().join(format!("wppond-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("nginx.zip");
+        make_zip(
+            &zip_path,
+            &[
+                ("nginx-1.30.2/nginx.exe", b"MZ-fake-binary"),
+                ("nginx-1.30.2/conf/nginx.conf", b"worker_processes 1;"),
+            ],
+        );
+
+        let rm = RuntimeManager::new(base.join("data")).unwrap();
+        let spec = rm.manifest().find(Tool::Nginx, "1.30.2", Platform::WindowsX64).unwrap().clone();
+        let exe = rm.install_from_archive(&spec, &zip_path).unwrap();
+
+        assert!(exe.ends_with("nginx.exe"));
+        assert!(exe.exists());
+        assert!(rm.resolver().install_dir(Tool::Nginx, "1.30.2").join("conf/nginx.conf").exists());
+        assert!(rm.resolver().is_installed(&spec));
+        assert_eq!(rm.resolve(Tool::Nginx, "1.30.2"), Some(exe));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_slip_is_rejected() {
+        let base = std::env::temp_dir().join(format!("wppond-rt-slip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("evil.zip");
+        make_zip(&zip_path, &[("../escape.txt", b"pwned")]);
+
+        let err = extract::extract_zip(&zip_path, &base.join("out"), None).unwrap_err();
+        assert!(matches!(err, RuntimeError::Other(_)));
+        assert!(!base.join("escape.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn ensure_downloads_wpcli_over_network() {
+        let base = std::env::temp_dir().join(format!("wppond-rt-net-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rm = RuntimeManager::new(base.join("data")).unwrap();
+        let exe = rm
+            .ensure(Tool::WpCli, "2.12.0", Platform::WindowsX64, |_d, _t| {})
+            .unwrap();
+        assert!(exe.exists());
+        assert!(exe.ends_with("wp-cli.phar"));
+        // Second call is a no-op (already installed → no network).
+        let exe2 = rm
+            .ensure(Tool::WpCli, "2.12.0", Platform::WindowsX64, |_d, _t| {})
+            .unwrap();
+        assert_eq!(exe, exe2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checksum_mismatch_aborts() {
+        let base = std::env::temp_dir().join(format!("wppond-rt-ck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("a.zip");
+        make_zip(&zip_path, &[("x.txt", b"hello")]);
+
+        let mut spec = Manifest::embedded()
+            .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
+            .unwrap()
+            .clone();
+        spec.sha256 = "deadbeef".into(); // wrong
+        let rm = RuntimeManager::new(base.join("data")).unwrap();
+        assert!(matches!(
+            rm.install_from_archive(&spec, &zip_path),
+            Err(RuntimeError::Checksum { .. })
+        ));
+        assert!(!rm.resolver().is_installed(&spec));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
