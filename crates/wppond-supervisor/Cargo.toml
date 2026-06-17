@@ -1,0 +1,16 @@
+[package]
+name = "wppond-supervisor"
+description = "WP Pond async process supervision with Windows Job-Object tree-kill"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# tokio, tokio-process-tools, regex and (on Windows) the `windows` crate are
+# added when supervision is implemented (plan §4).

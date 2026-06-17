@@ -1,0 +1,14 @@
+[package]
+name = "wppond-router"
+description = "WP Pond front reverse-proxy router on 80/443 (Router trait; nginx impl)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
