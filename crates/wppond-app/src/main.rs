@@ -1,10 +1,7 @@
-//! wppond-app — the WP Pond desktop application.
+//! wppond-app — the WP Pond desktop application (Tauri 2).
 //!
-//! This binary wires every subsystem into [`state::AppState`] and exposes the
-//! operations in [`ops`] (create/list/start/stop sites). The Tauri 2 WebView
-//! shell — thin `#[tauri::command]` wrappers over `ops`, the event bus, and the
-//! window — is layered on top in the GUI build (plan §10); for now the binary
-//! is a headless runner so the whole engine compiles and is testable.
+//! Thin `#[tauri::command]` wrappers delegate straight to [`ops`]; all real work
+//! lives in the engine ([`state::AppState`] + [`ops`]). See plan §10.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dto;
@@ -12,27 +9,64 @@ mod error;
 mod ops;
 mod state;
 
-use anyhow::Result;
+use std::sync::Arc;
 
-fn main() -> Result<()> {
-    let state = state::AppState::init()?;
-    let _guard = wppond_core::logging::init(&state.paths.log_dir())?;
-    tracing::info!(data = %state.paths.data_dir().display(), "WP Pond engine initialized");
+use tokio::sync::Mutex;
 
-    match std::env::args().nth(1).as_deref() {
-        Some("list") => {
-            for s in ops::list_sites(&state)? {
-                println!("{:<20} {:<26} {}", s.name, s.domain, s.status);
-            }
-        }
-        _ => {
-            println!(
-                "WP Pond {} — engine initialized at {}",
-                env!("CARGO_PKG_VERSION"),
-                state.paths.data_dir().display()
-            );
-            println!("(the Tauri GUI shell is layered on this engine — see plan §10)");
-        }
-    }
-    Ok(())
+use dto::{CreateSiteOpts, SiteDto};
+use error::CmdError;
+use state::AppState;
+
+type AppStateHandle = Arc<Mutex<AppState>>;
+
+#[tauri::command]
+async fn list_sites(state: tauri::State<'_, AppStateHandle>) -> Result<Vec<SiteDto>, CmdError> {
+    let s = state.lock().await;
+    ops::list_sites(&s)
+}
+
+#[tauri::command]
+async fn create_site(
+    state: tauri::State<'_, AppStateHandle>,
+    opts: CreateSiteOpts,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::create_site(&s, &opts).await
+}
+
+#[tauri::command]
+async fn start_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::start_site(&s, id).await
+}
+
+#[tauri::command]
+async fn stop_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::stop_site(&s, id).await
+}
+
+#[tauri::command]
+async fn delete_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    ops::delete_site(&s, id)
+}
+
+fn main() {
+    let state = AppState::init().expect("failed to initialize WP Pond");
+    let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
+    tracing::info!(data = %state.paths.data_dir().display(), "WP Pond starting");
+    let handle: AppStateHandle = Arc::new(Mutex::new(state));
+
+    tauri::Builder::default()
+        .manage(handle)
+        .invoke_handler(tauri::generate_handler![
+            list_sites,
+            create_site,
+            start_site,
+            stop_site,
+            delete_site
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running WP Pond");
 }

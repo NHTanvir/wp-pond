@@ -9,6 +9,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "WP Pond",
         "width": 1100,
         "height": 720,
@@ -21,14 +22,7 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis", "msi"],
-    "icon": ["icons/icon.ico"],
-    "resources": ["../../dist/manifests/runtime-manifest.json"],
-    "externalBin": ["binaries/wppond-helper"],
-    "windows": {
-      "nsis": { "installMode": "currentUser" }
-    }
-  },
-  "plugins": {}
+    "active": false,
+    "targets": ["nsis", "msi"]
+  }
 }

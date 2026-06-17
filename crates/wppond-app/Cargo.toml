@@ -27,4 +27,7 @@ tracing.workspace = true
 tokio = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
-# tauri (+ tauri-build) shell is layered on top of this engine in the GUI step (plan §10).
+tauri = { workspace = true }
+
+[build-dependencies]
+tauri-build = { workspace = true }
