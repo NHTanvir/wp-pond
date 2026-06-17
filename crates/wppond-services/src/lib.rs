@@ -82,13 +82,117 @@ impl SiteRuntime {
         Ok(())
     }
 
-    pub async fn start(&self) -> Result<(), ServiceError> {
-        todo!("provision -> render -> mariadb -> php-cgi -> nginx, health-gated (plan §5, needs supervisor)")
+    /// Whether the MariaDB data directory still needs `mariadb-install-db`.
+    pub fn needs_datadir_init(&self) -> bool {
+        !self.spec.site_root.join("db").join("mysql").exists()
     }
 
-    pub async fn stop(&self) -> Result<(), ServiceError> {
-        todo!("reverse graceful stop, then drop the Job handle (plan §5, needs supervisor)")
+    /// Render config, then start MariaDB → php-cgi → nginx via the supervisor,
+    /// health-gated in order. Requires the bundled binaries to be installed.
+    pub async fn start(
+        &self,
+        sup: &wppond_supervisor::Supervisor,
+        bins: &Binaries,
+    ) -> Result<(), ServiceError> {
+        self.render_all_config()?;
+        for spec in build_service_specs(&self.spec, bins) {
+            sup.start(spec)
+                .await
+                .map_err(|e| ServiceError::Other(e.to_string()))?;
+        }
+        Ok(())
     }
+
+    /// Stop the site's services in reverse order.
+    pub async fn stop(&self, sup: &wppond_supervisor::Supervisor) -> Result<(), ServiceError> {
+        for kind in ["nginx", "php-cgi", "mariadb"] {
+            let id = wppond_supervisor::ServiceId(format!("site:{}/{}", self.spec.slug, kind));
+            let _ = sup.stop(&id).await;
+        }
+        Ok(())
+    }
+}
+
+/// Resolved paths to the bundled service binaries for a site.
+#[derive(Debug, Clone)]
+pub struct Binaries {
+    pub mariadbd: PathBuf,
+    pub mariadb_install_db: PathBuf,
+    pub php_cgi: PathBuf,
+    pub nginx: PathBuf,
+}
+
+fn default_backoff() -> wppond_supervisor::Backoff {
+    use std::time::Duration;
+    wppond_supervisor::Backoff {
+        initial: Duration::from_millis(500),
+        max: Duration::from_secs(10),
+        factor: 2.0,
+        reset_after: Duration::from_secs(30),
+    }
+}
+
+/// Build the three supervisor service specs for a site (MariaDB, php-cgi, nginx).
+pub fn build_service_specs(spec: &SiteSpec, bins: &Binaries) -> Vec<wppond_supervisor::ServiceSpec> {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+    use wppond_supervisor::{Readiness, RestartPolicy, ServiceId, ServiceSpec};
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let conf = spec.site_root.join("conf");
+    let on_crash = || RestartPolicy::OnCrash {
+        max_retries: 3,
+        backoff: default_backoff(),
+    };
+    let disp = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+    let mariadb = ServiceSpec {
+        id: ServiceId(format!("site:{}/mariadb", spec.slug)),
+        program: bins.mariadbd.clone(),
+        args: vec![
+            format!("--defaults-file={}", disp(&conf.join("mariadb/my.cnf"))),
+            format!("--datadir={}", disp(&spec.site_root.join("db"))),
+        ],
+        cwd: spec.site_root.clone(),
+        env: vec![],
+        readiness: Readiness::TcpPort { host: loopback, port: spec.mariadb_port, timeout: Duration::from_secs(30) },
+        restart: on_crash(),
+        stop_timeout: Duration::from_secs(10),
+    };
+
+    let php = ServiceSpec {
+        id: ServiceId(format!("site:{}/php-cgi", spec.slug)),
+        program: bins.php_cgi.clone(),
+        args: vec![
+            "-b".into(),
+            format!("127.0.0.1:{}", spec.php_port),
+            "-c".into(),
+            disp(&conf.join("php")),
+        ],
+        cwd: spec.site_root.clone(),
+        env: vec![("PHP_FCGI_MAX_REQUESTS".into(), "0".into())],
+        readiness: Readiness::TcpPort { host: loopback, port: spec.php_port, timeout: Duration::from_secs(15) },
+        restart: on_crash(),
+        stop_timeout: Duration::from_secs(5),
+    };
+
+    let nginx = ServiceSpec {
+        id: ServiceId(format!("site:{}/nginx", spec.slug)),
+        program: bins.nginx.clone(),
+        args: vec![
+            "-p".into(),
+            disp(&spec.site_root),
+            "-c".into(),
+            disp(&conf.join("nginx/site.conf")),
+        ],
+        cwd: spec.site_root.clone(),
+        env: vec![],
+        readiness: Readiness::TcpPort { host: loopback, port: spec.http_port, timeout: Duration::from_secs(15) },
+        restart: on_crash(),
+        stop_timeout: Duration::from_secs(5),
+    };
+
+    vec![mariadb, php, nginx]
 }
 
 /// nginx requires forward slashes in paths even on Windows.
@@ -224,5 +328,27 @@ mod tests {
     fn xdebug_off_by_default() {
         assert!(!config::render_xdebug_ini(false).contains("zend_extension"));
         assert!(config::render_xdebug_ini(true).contains("xdebug.mode=debug"));
+    }
+
+    #[test]
+    fn service_specs_target_correct_ports_and_binaries() {
+        let bins = Binaries {
+            mariadbd: PathBuf::from("mariadbd.exe"),
+            mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
+            php_cgi: PathBuf::from("php-cgi.exe"),
+            nginx: PathBuf::from("nginx.exe"),
+        };
+        let specs = build_service_specs(&spec(), &bins);
+        assert_eq!(specs.len(), 3);
+        // php-cgi binds its FastCGI port
+        let php = specs.iter().find(|s| s.id.0.ends_with("/php-cgi")).unwrap();
+        assert!(php.args.iter().any(|a| a == "127.0.0.1:19000"));
+        assert_eq!(php.program, PathBuf::from("php-cgi.exe"));
+        // nginx points at the rendered per-site conf
+        let nginx = specs.iter().find(|s| s.id.0.ends_with("/nginx")).unwrap();
+        assert!(nginx.args.iter().any(|a| a.contains("conf/nginx/site.conf")));
+        // mariadb uses its my.cnf
+        let db = specs.iter().find(|s| s.id.0.ends_with("/mariadb")).unwrap();
+        assert!(db.args.iter().any(|a| a.contains("my.cnf")));
     }
 }
