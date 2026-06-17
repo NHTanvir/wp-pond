@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "note": "Pinned bundled-runtime download manifest (Windows x64). sha256 values are captured from a known-good fetch before shipping; empty means unverified (rolling artifacts). Mirrors wppond_runtime::Manifest::embedded().",
+  "specs": [
+    {
+      "tool": "Php",
+      "version": "8.5.7",
+      "platform": "WindowsX64",
+      "url": "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.7-cli-win.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": null,
+      "exe_rel": "php-cgi.exe",
+      "license_files": ["LICENSE"]
+    },
+    {
+      "tool": "MariaDb",
+      "version": "11.8.8",
+      "platform": "WindowsX64",
+      "url": "https://archive.mariadb.org/mariadb-11.8.8/winx64-packages/mariadb-11.8.8-winx64.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": "mariadb-11.8.8-winx64/",
+      "exe_rel": "bin/mariadbd.exe",
+      "license_files": ["COPYING"]
+    },
+    {
+      "tool": "Nginx",
+      "version": "1.30.2",
+      "platform": "WindowsX64",
+      "url": "https://nginx.org/download/nginx-1.30.2.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": "nginx-1.30.2/",
+      "exe_rel": "nginx.exe",
+      "license_files": ["LICENSE"]
+    },
+    {
+      "tool": "WpCli",
+      "version": "2.12.0",
+      "platform": "WindowsX64",
+      "url": "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+      "sha256": "",
+      "size": null,
+      "kind": "RawPhar",
+      "strip_prefix": null,
+      "exe_rel": "wp-cli.phar",
+      "license_files": []
+    },
+    {
+      "tool": "Mailpit",
+      "version": "1.28.0",
+      "platform": "WindowsX64",
+      "url": "https://github.com/axllent/mailpit/releases/download/v1.28.0/mailpit-windows-amd64.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": null,
+      "exe_rel": "mailpit.exe",
+      "license_files": ["LICENSE"]
+    },
+    {
+      "tool": "Adminer",
+      "version": "5.4.2",
+      "platform": "WindowsX64",
+      "url": "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php",
+      "sha256": "",
+      "size": null,
+      "kind": "RawPhp",
+      "strip_prefix": null,
+      "exe_rel": "adminer.php",
+      "license_files": []
+    }
+  ]
+}

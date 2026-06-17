@@ -1,0 +1,19 @@
+WP Pond — Third-Party Notices
+=============================
+
+WP Pond bundles (downloads on demand from official sources) the following
+third-party software. Each retains its own license; WP Pond redistributes none
+of it in the installer.
+
+- PHP (static-php-cli builds) ......... PHP License v3.01
+- MariaDB Server ...................... GPLv2
+- nginx ............................... BSD 2-Clause
+- WP-CLI .............................. MIT
+- Mailpit ............................. MIT
+- Adminer ............................. Apache-2.0 OR GPL-2.0
+- mkcert (reference) .................. BSD 3-Clause
+
+The aggregated, per-version license texts are harvested into
+THIRD-PARTY-NOTICES at install time by wppond-runtime (see plan §3).
+
+WP Pond itself is licensed under the MIT License (see LICENSE).
