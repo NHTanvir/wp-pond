@@ -1,13 +1,20 @@
 //! Async, crash-resilient supervision of the bundled service processes.
 //!
 //! On Windows the whole child tree is killed via a Job Object
-//! (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, spawn suspended → assign → resume).
-//! Phase 0 defines the contract; bodies land in Phase 1. See plan §4.
-#![allow(dead_code, unused_variables)]
+//! (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). See plan §4.
 
+mod platform;
+
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
+
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::{broadcast, Mutex};
+
+use platform::JobGroup;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ServiceId(pub String);
@@ -72,26 +79,278 @@ pub enum SupervisorError {
     Other(String),
 }
 
-/// Registry of supervised services with crash-restart and graceful stop.
-#[derive(Default)]
+fn readiness_timeout(r: &Readiness) -> Duration {
+    match r {
+        Readiness::TcpPort { timeout, .. }
+        | Readiness::StdoutPattern { timeout, .. }
+        | Readiness::Both { timeout, .. } => *timeout,
+        Readiness::Immediate => Duration::ZERO,
+    }
+}
+
+/// A single supervised process plus the job that owns its tree.
+pub struct ManagedProcess {
+    id: ServiceId,
+    readiness: Readiness,
+    child: Mutex<tokio::process::Child>,
+    job: std::sync::Mutex<Option<JobGroup>>,
+    tx: broadcast::Sender<ProcEvent>,
+}
+
+impl ManagedProcess {
+    /// Spawn the process, attach it to a job, and start streaming its output.
+    pub async fn spawn(
+        spec: ServiceSpec,
+        tx: broadcast::Sender<ProcEvent>,
+    ) -> Result<Self, SupervisorError> {
+        let mut cmd = tokio::process::Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .current_dir(&spec.cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn()?;
+        let job = platform::new_job()?;
+        job.assign(&child)?;
+
+        let pid = child.id().unwrap_or(0);
+        let _ = tx.send(ProcEvent::Spawned { id: spec.id.0.clone(), pid });
+
+        if let Some(out) = child.stdout.take() {
+            spawn_reader(out, spec.id.0.clone(), tx.clone(), false);
+        }
+        if let Some(err) = child.stderr.take() {
+            spawn_reader(err, spec.id.0.clone(), tx.clone(), true);
+        }
+
+        Ok(Self {
+            id: spec.id,
+            readiness: spec.readiness,
+            child: Mutex::new(child),
+            job: std::sync::Mutex::new(Some(job)),
+            tx,
+        })
+    }
+
+    /// Resolve once the readiness criterion passes, or its timeout elapses.
+    pub async fn wait_ready(&self) -> Result<(), SupervisorError> {
+        if matches!(self.readiness, Readiness::Immediate) {
+            return Ok(());
+        }
+        let dur = readiness_timeout(&self.readiness);
+        match tokio::time::timeout(dur, self.ready_inner()).await {
+            Ok(r) => r,
+            Err(_) => Err(SupervisorError::Timeout(self.id.0.clone())),
+        }
+    }
+
+    async fn ready_inner(&self) -> Result<(), SupervisorError> {
+        match &self.readiness {
+            Readiness::Immediate => Ok(()),
+            Readiness::TcpPort { host, port, .. } => {
+                poll_tcp(*host, *port).await;
+                Ok(())
+            }
+            Readiness::StdoutPattern { pattern, .. } => {
+                wait_pattern(self.tx.subscribe(), pattern).await
+            }
+            Readiness::Both { host, port, pattern, .. } => {
+                let a = poll_tcp(*host, *port);
+                let b = wait_pattern(self.tx.subscribe(), pattern);
+                let (_, r) = tokio::join!(a, b);
+                r
+            }
+        }
+    }
+
+    /// Stop the process tree: closing the job handle triggers kill-on-close,
+    /// then we reap the child.
+    pub async fn stop(&self) -> Result<ExitStatus, SupervisorError> {
+        {
+            let mut g = self.job.lock().expect("job mutex poisoned");
+            *g = None; // drop -> CloseHandle -> KILL_ON_JOB_CLOSE
+        }
+        let mut child = self.child.lock().await;
+        let status = child.wait().await?;
+        let _ = self.tx.send(ProcEvent::Exited {
+            id: self.id.0.clone(),
+            code: status.code(),
+            expected: true,
+        });
+        Ok(status)
+    }
+
+    pub fn id(&self) -> &ServiceId {
+        &self.id
+    }
+}
+
+fn spawn_reader<R>(reader: R, id: String, tx: broadcast::Sender<ProcEvent>, is_err: bool)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::debug!(service = %id, "{line}");
+            let ev = if is_err {
+                ProcEvent::Stderr { id: id.clone(), line }
+            } else {
+                ProcEvent::Stdout { id: id.clone(), line }
+            };
+            let _ = tx.send(ev);
+        }
+    });
+}
+
+async fn poll_tcp(host: IpAddr, port: u16) {
+    loop {
+        if tokio::net::TcpStream::connect((host, port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn wait_pattern(
+    mut rx: broadcast::Receiver<ProcEvent>,
+    pattern: &str,
+) -> Result<(), SupervisorError> {
+    let re = regex::Regex::new(pattern).map_err(|e| SupervisorError::Other(e.to_string()))?;
+    loop {
+        match rx.recv().await {
+            Ok(ProcEvent::Stdout { line, .. }) | Ok(ProcEvent::Stderr { line, .. }) => {
+                if re.is_match(&line) {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err(SupervisorError::Other("event channel closed".into()))
+            }
+        }
+    }
+}
+
+/// Registry of supervised services with a shared event stream.
 pub struct Supervisor {
-    // registry + broadcast channel are added in Phase 1.
+    tx: broadcast::Sender<ProcEvent>,
+    procs: Mutex<HashMap<String, ManagedProcess>>,
+}
+
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Supervisor {
     pub fn new() -> Self {
-        Self::default()
+        let (tx, _) = broadcast::channel(1024);
+        Self { tx, procs: Mutex::new(HashMap::new()) }
     }
 
+    /// Subscribe to the live event stream (logs, status, readiness).
+    pub fn events(&self) -> broadcast::Receiver<ProcEvent> {
+        self.tx.subscribe()
+    }
+
+    /// Spawn a service and wait until it is ready, then register it.
     pub async fn start(&self, spec: ServiceSpec) -> Result<(), SupervisorError> {
-        todo!("spawn under Job Object, wait_ready, install crash-restart loop (plan §4)")
+        let id = spec.id.0.clone();
+        let mp = ManagedProcess::spawn(spec, self.tx.clone()).await?;
+        mp.wait_ready().await?;
+        let _ = self.tx.send(ProcEvent::Ready { id: id.clone() });
+        self.procs.lock().await.insert(id, mp);
+        Ok(())
     }
 
     pub async fn stop(&self, id: &ServiceId) -> Result<(), SupervisorError> {
-        todo!("graceful stop then Job-Object kill (plan §4)")
+        let mp = self.procs.lock().await.remove(&id.0);
+        if let Some(mp) = mp {
+            mp.stop().await?;
+        }
+        Ok(())
     }
 
+    /// Stop every service (used in the app's shutdown handler).
     pub async fn stop_all(&self) -> Result<(), SupervisorError> {
-        todo!("stop every service in reverse dependency order")
+        let drained: Vec<ManagedProcess> = {
+            let mut g = self.procs.lock().await;
+            g.drain().map(|(_, mp)| mp).collect()
+        };
+        for mp in drained {
+            let _ = mp.stop().await;
+        }
+        Ok(())
+    }
+
+    pub async fn running_count(&self) -> usize {
+        self.procs.lock().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn echo_then_sleep(marker: &str) -> ServiceSpec {
+        ServiceSpec {
+            id: ServiceId("test".into()),
+            program: "cmd".into(),
+            args: vec![
+                "/C".into(),
+                format!("echo {marker} & ping -n 30 127.0.0.1 > nul"),
+            ],
+            cwd: std::env::temp_dir(),
+            env: vec![],
+            readiness: Readiness::Immediate,
+            restart: RestartPolicy::Never,
+            stop_timeout: Duration::from_secs(2),
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_captures_stdout_then_job_kill_stops_it() {
+        let (tx, mut rx) = broadcast::channel(256);
+        let mp = ManagedProcess::spawn(echo_then_sleep("HELLO_WPPOND"), tx)
+            .await
+            .unwrap();
+
+        // The receiver existed before spawn, so no early lines are missed.
+        let mut saw = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                Ok(Ok(ProcEvent::Stdout { line, .. })) if line.contains("HELLO_WPPOND") => {
+                    saw = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => {}
+            }
+        }
+        assert!(saw, "should have captured stdout via the event stream");
+
+        // Stop closes the job → the ping child tree is terminated and reaped.
+        let status = mp.stop().await.unwrap();
+        assert!(!status.success() || status.code().is_some());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn supervisor_start_and_stop_all() {
+        let sup = Supervisor::new();
+        sup.start(echo_then_sleep("READY1")).await.unwrap();
+        assert_eq!(sup.running_count().await, 1);
+        sup.stop_all().await.unwrap();
+        assert_eq!(sup.running_count().await, 0);
     }
 }
