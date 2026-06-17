@@ -4,6 +4,7 @@
 //! The install pipeline (verify/extract/atomic) and manifest/resolver are
 //! implemented and tested here; the network downloader is wired separately.
 
+pub mod archive;
 pub mod download;
 pub mod extract;
 pub mod resolver;

@@ -45,6 +45,88 @@ pub fn list_blueprints(state: &AppState) -> CmdResult<Vec<wppond_store::Blueprin
     Ok(repo::blueprints::list_blueprints(&state.db)?)
 }
 
+pub fn create_blueprint(
+    state: &AppState,
+    name: &str,
+    php_version: &str,
+    wp_version: &str,
+) -> CmdResult<i64> {
+    Ok(repo::blueprints::create_blueprint(
+        &state.db,
+        name,
+        php_version,
+        wp_version,
+        "[]",
+        "{}",
+    )?)
+}
+
+/// Export a site's full directory (files + DB datadir) to a zip.
+pub fn export_site(
+    state: &AppState,
+    id: i64,
+    dest_zip: std::path::PathBuf,
+) -> CmdResult<std::path::PathBuf> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let root = state.paths.site_dir(&site.name);
+    wppond_runtime::archive::zip_dir(&root, &dest_zip)
+        .map_err(|e| CmdError::Internal(e.to_string()))?;
+    Ok(dest_zip)
+}
+
+/// Import a site from an exported zip under a new name (allocates ports, issues a cert).
+pub async fn import_site(
+    state: &AppState,
+    zip_path: std::path::PathBuf,
+    name: &str,
+) -> CmdResult<SiteDto> {
+    let name = sanitize_slug(name);
+    if name.is_empty() {
+        return Err(CmdError::Validation("invalid site name".into()));
+    }
+    let domain = format!("{name}.local");
+    if repo::sites::get_site_by_domain(&state.db, &domain)?.is_some() {
+        return Err(CmdError::Conflict(format!(
+            "domain {domain} already exists"
+        )));
+    }
+    let (http, https) = repo::ports::allocate_ports(
+        &state.db,
+        state.config.http_port_base,
+        state.config.https_port_base,
+    )
+    .map_err(|_| CmdError::PortBusy)?;
+
+    let site_root = state.paths.site_dir(&name);
+    wppond_runtime::extract::extract_zip(&zip_path, &site_root, None)
+        .map_err(|e| CmdError::Internal(e.to_string()))?;
+
+    let new = NewSite {
+        name: name.clone(),
+        domain: domain.clone(),
+        path: site_root.to_string_lossy().into_owned(),
+        php_version: state.config.default_php.clone(),
+        web_server: "nginx".into(),
+        db_version: state.config.default_mariadb.clone(),
+        db_name: name.clone(),
+        http_port: http,
+        https_port: https,
+    };
+    let site = repo::sites::create_site(&state.db, &new)?;
+    state.ca.issue_leaf(&state.tls_paths, &domain)?;
+    Ok(SiteDto::from(&site))
+}
+
+/// Clone a site: export it to a temp zip, then import under `new_name`.
+pub async fn clone_site(state: &AppState, id: i64, new_name: &str) -> CmdResult<SiteDto> {
+    let tmp = std::env::temp_dir().join(format!("wppond-clone-{id}.zip"));
+    export_site(state, id, tmp.clone())?;
+    let dto = import_site(state, tmp.clone(), new_name).await?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(dto)
+}
+
 /// Create a site record and issue its leaf certificate. Downloading runtimes,
 /// initializing the datadir, starting services, and WP provisioning happen in
 /// `start_site`/provisioning, which require the bundled binaries.

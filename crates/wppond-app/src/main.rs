@@ -70,6 +70,48 @@ async fn list_blueprints(
     ops::list_blueprints(&s)
 }
 
+#[tauri::command]
+async fn create_blueprint(
+    state: tauri::State<'_, AppStateHandle>,
+    name: String,
+    php_version: String,
+    wp_version: String,
+) -> Result<i64, CmdError> {
+    let s = state.lock().await;
+    ops::create_blueprint(&s, &name, &php_version, &wp_version)
+}
+
+#[tauri::command]
+async fn export_site(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    dest: String,
+) -> Result<String, CmdError> {
+    let s = state.lock().await;
+    ops::export_site(&s, id, std::path::PathBuf::from(dest))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn import_site(
+    state: tauri::State<'_, AppStateHandle>,
+    zip: String,
+    name: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::import_site(&s, std::path::PathBuf::from(zip), &name).await
+}
+
+#[tauri::command]
+async fn clone_site(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    new_name: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::clone_site(&s, id, &new_name).await
+}
+
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
@@ -85,7 +127,11 @@ fn main() {
             stop_site,
             delete_site,
             set_xdebug,
-            list_blueprints
+            list_blueprints,
+            create_blueprint,
+            export_site,
+            import_site,
+            clone_site
         ])
         .run(tauri::generate_context!())
         .expect("error while running WP Pond");
