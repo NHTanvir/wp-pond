@@ -1,9 +1,10 @@
 //! WordPress provisioning: drive the bundled WP-CLI phar with the bundled PHP
 //! CLI against the bundled MariaDB. Every WP-CLI call runs with `XDEBUG_MODE=off`
-//! to avoid nesting fatals. Phase 0 contract; impl in Phase 3. See plan §9.
+//! to avoid nesting fatals. Command/URL builders are implemented; the executing
+//! `create_site` lands with the supervisor (Phase 3). See plan §9.
 #![allow(dead_code, unused_variables)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const WP_LATEST_ZIP: &str = "https://wordpress.org/latest.zip";
 pub const WP_VERSION_CHECK: &str = "https://api.wordpress.org/core/version-check/1.7/";
@@ -62,6 +63,85 @@ pub struct SiteSpec {
     pub title: String,
 }
 
+/// Builds argv vectors for invoking `php wp-cli.phar ...` against a webroot.
+pub struct WpCli<'a> {
+    pub php_bin: &'a Path,
+    pub wp_phar: &'a Path,
+    pub webroot: &'a Path,
+}
+
+impl<'a> WpCli<'a> {
+    pub fn new(php_bin: &'a Path, wp_phar: &'a Path, webroot: &'a Path) -> Self {
+        Self { php_bin, wp_phar, webroot }
+    }
+
+    /// The argv to pass to the PHP binary: `[wp-cli.phar, --path=<webroot>, <sub...>, --no-color]`.
+    pub fn args(&self, sub: &[&str]) -> Vec<String> {
+        let mut v = vec![
+            self.wp_phar.to_string_lossy().into_owned(),
+            format!("--path={}", self.webroot.to_string_lossy()),
+        ];
+        v.extend(sub.iter().map(|s| s.to_string()));
+        v.push("--no-color".into());
+        v
+    }
+
+    /// The environment every WP-CLI call must run with.
+    pub fn env(&self) -> Vec<(String, String)> {
+        vec![("XDEBUG_MODE".into(), "off".into())]
+    }
+}
+
+/// The ordered WP-CLI provisioning sequence (each entry is the argv after the PHP binary).
+pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
+    let mut seq = Vec::new();
+
+    // 1. core download
+    let mut dl = vec!["core".to_string(), "download".to_string()];
+    if spec.wp_version != "latest" {
+        dl.push(format!("--version={}", spec.wp_version));
+    }
+    if let Some(loc) = &spec.locale {
+        dl.push(format!("--locale={loc}"));
+    }
+    let dl_ref: Vec<&str> = dl.iter().map(|s| s.as_str()).collect();
+    seq.push(wp.args(&dl_ref));
+
+    // 2. config create
+    seq.push(wp.args(&[
+        "config",
+        "create",
+        &format!("--dbname={}", spec.db_name),
+        &format!("--dbuser={}", spec.db_user),
+        &format!("--dbpass={}", spec.db_pass),
+        &format!("--dbhost={}", spec.db_host),
+        &format!("--dbprefix={}", spec.db_prefix),
+        "--skip-check",
+    ]));
+
+    // 3. db create
+    seq.push(wp.args(&["db", "create"]));
+
+    // 4. core install
+    seq.push(wp.args(&[
+        "core",
+        "install",
+        &format!("--url={}", spec.url),
+        &format!("--title={}", spec.title),
+        &format!("--admin_user={}", spec.admin_user),
+        &format!("--admin_password={}", spec.admin_password),
+        &format!("--admin_email={}", spec.admin_email),
+    ]));
+
+    seq
+}
+
+/// The mu-plugin source dropped into `wp-content/mu-plugins/` to mint single-use
+/// admin login URLs (`?wppond_magic=<token>`). See plan §9.
+pub fn magic_login_plugin_source() -> &'static str {
+    include_str!("wppond-magic-login.php")
+}
+
 /// Provisions a WordPress install using bundled binaries only.
 pub struct Provisioner {
     php_bin: PathBuf,
@@ -76,11 +156,70 @@ impl Provisioner {
 
     /// core download → config create → db create → core install (plan §9).
     pub async fn create_site(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
-        todo!("run the WP-CLI sequence with XDEBUG_MODE=off; rollback on failure (plan §9)")
+        todo!("run provisioning_sequence via the supervisor with XDEBUG_MODE=off; rollback on failure")
     }
 
-    /// Mint a single-use admin login URL via a dropped mu-plugin.
     pub async fn magic_login_url(&self, spec: &SiteSpec, user: &str) -> Result<String, ProvisionError> {
-        todo!("plan §9")
+        todo!("write the mu-plugin + a one-time token, return the magic URL (plan §9)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> SiteSpec {
+        SiteSpec {
+            slug: "demo".into(),
+            url: "https://demo.local".into(),
+            site_path: PathBuf::from("D:\\sites\\demo\\app"),
+            wp_version: "latest".into(),
+            locale: Some("en_US".into()),
+            db_name: "demo".into(),
+            db_user: "wp".into(),
+            db_pass: "secret".into(),
+            db_host: "127.0.0.1:13306".into(),
+            db_prefix: "wp_".into(),
+            admin_user: "admin".into(),
+            admin_password: "pw".into(),
+            admin_email: "a@demo.local".into(),
+            title: "Demo Site".into(),
+        }
+    }
+
+    #[test]
+    fn sequence_has_four_steps_in_order() {
+        let php = PathBuf::from("php.exe");
+        let phar = PathBuf::from("wp-cli.phar");
+        let webroot = PathBuf::from("D:\\sites\\demo\\app");
+        let wp = WpCli::new(&php, &phar, &webroot);
+        let seq = provisioning_sequence(&spec(), &wp);
+        assert_eq!(seq.len(), 4);
+        assert!(seq[0].iter().any(|a| a == "download"));
+        assert!(seq[0].iter().any(|a| a == "--locale=en_US"));
+        assert!(seq[1].iter().any(|a| a == "--dbhost=127.0.0.1:13306")); // never localhost
+        assert!(seq[1].iter().any(|a| a == "--skip-check"));
+        assert!(seq[2] == wp.args(&["db", "create"]));
+        assert!(seq[3].iter().any(|a| a == "--url=https://demo.local"));
+        // every call is path-scoped and color-free
+        for call in &seq {
+            assert!(call.iter().any(|a| a.starts_with("--path=")));
+            assert!(call.last().unwrap() == "--no-color");
+        }
+    }
+
+    #[test]
+    fn env_disables_xdebug() {
+        let php = PathBuf::from("php.exe");
+        let phar = PathBuf::from("wp-cli.phar");
+        let webroot = PathBuf::from("app");
+        let wp = WpCli::new(&php, &phar, &webroot);
+        assert_eq!(wp.env(), vec![("XDEBUG_MODE".to_string(), "off".to_string())]);
+    }
+
+    #[test]
+    fn versioned_urls_use_wordpress_org() {
+        assert_eq!(versioned_zip_url("6.9.4"), "https://wordpress.org/wordpress-6.9.4.zip");
+        assert!(versioned_sha1_url("6.9.4").ends_with(".zip.sha1"));
     }
 }
