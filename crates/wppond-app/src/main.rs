@@ -1,34 +1,38 @@
 //! wppond-app — the WP Pond desktop application.
 //!
-//! Phase 0 scaffold: it resolves the on-disk layout, initializes logging, loads
-//! (and first-run writes) the global config, and opens the metadata store. The
-//! Tauri 2 GUI — `#[tauri::command]` handlers, the event bus, and the WebView —
-//! is wired in Phase 3 (plan §10); `tauri.conf.json` and `ui/` are committed as
-//! scaffolding for that work.
+//! This binary wires every subsystem into [`state::AppState`] and exposes the
+//! operations in [`ops`] (create/list/start/stop sites). The Tauri 2 WebView
+//! shell — thin `#[tauri::command]` wrappers over `ops`, the event bus, and the
+//! window — is layered on top in the GUI build (plan §10); for now the binary
+//! is a headless runner so the whole engine compiles and is testable.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dto;
+mod error;
+mod ops;
+mod state;
+
 use anyhow::Result;
-use wppond_core::{GlobalConfig, Paths};
 
 fn main() -> Result<()> {
-    let paths = Paths::discover()?;
-    paths.ensure_all()?;
-    let _guard = wppond_core::logging::init(&paths.log_dir())?;
+    let state = state::AppState::init()?;
+    let _guard = wppond_core::logging::init(&state.paths.log_dir())?;
+    tracing::info!(data = %state.paths.data_dir().display(), "WP Pond engine initialized");
 
-    let config_path = paths.global_config();
-    let cfg = GlobalConfig::load(&config_path)?;
-    if !config_path.exists() {
-        cfg.save(&config_path)?; // materialize a default config on first run
+    match std::env::args().nth(1).as_deref() {
+        Some("list") => {
+            for s in ops::list_sites(&state)? {
+                println!("{:<20} {:<26} {}", s.name, s.domain, s.status);
+            }
+        }
+        _ => {
+            println!(
+                "WP Pond {} — engine initialized at {}",
+                env!("CARGO_PKG_VERSION"),
+                state.paths.data_dir().display()
+            );
+            println!("(the Tauri GUI shell is layered on this engine — see plan §10)");
+        }
     }
-
-    let _db = wppond_store::Db::open(&paths.db_path())?;
-
-    tracing::info!(data = %paths.data_dir().display(), "WP Pond environment initialized");
-    println!(
-        "WP Pond {} — environment initialized at {}",
-        env!("CARGO_PKG_VERSION"),
-        paths.data_dir().display()
-    );
-    println!("(the Tauri GUI is wired in Phase 3 — see the implementation plan, §10)");
     Ok(())
 }

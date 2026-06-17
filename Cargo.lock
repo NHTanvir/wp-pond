@@ -2314,9 +2314,19 @@ name = "wppond-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "wppond-core",
+ "wppond-provision",
+ "wppond-router",
+ "wppond-runtime",
+ "wppond-services",
  "wppond-store",
+ "wppond-supervisor",
+ "wppond-tls",
 ]
 
 [[package]]

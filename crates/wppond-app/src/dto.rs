@@ -1,0 +1,80 @@
+//! Data-transfer objects serialized to the frontend (camelCase).
+
+use serde::{Deserialize, Serialize};
+use wppond_store::Site;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteDto {
+    pub id: i64,
+    pub name: String,
+    pub domain: String,
+    pub php_version: String,
+    pub status: String,
+    pub url: String,
+    pub admin_url: String,
+    pub https: bool,
+}
+
+impl From<&Site> for SiteDto {
+    fn from(s: &Site) -> Self {
+        let url = format!("https://{}", s.domain);
+        SiteDto {
+            id: s.id,
+            name: s.name.clone(),
+            domain: s.domain.clone(),
+            php_version: s.php_version.clone(),
+            status: s.status.as_str().to_string(),
+            admin_url: format!("{url}/wp-admin"),
+            url,
+            https: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSiteOpts {
+    pub name: String,
+    pub domain: Option<String>,
+    pub php_version: Option<String>,
+    pub wp_version: Option<String>,
+    pub title: String,
+    pub admin_user: String,
+    pub admin_password: String,
+    pub admin_email: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wppond_store::SiteStatus;
+
+    fn site() -> Site {
+        Site {
+            id: 7,
+            name: "demo".into(),
+            domain: "demo.local".into(),
+            path: "x".into(),
+            php_version: "8.5.7".into(),
+            web_server: "nginx".into(),
+            db_version: "11.8.8".into(),
+            db_name: "demo".into(),
+            http_port: 10000,
+            https_port: 20000,
+            status: SiteStatus::Running,
+            xdebug_enabled: false,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        }
+    }
+
+    #[test]
+    fn dto_maps_urls_and_status() {
+        let d = SiteDto::from(&site());
+        assert_eq!(d.url, "https://demo.local");
+        assert_eq!(d.admin_url, "https://demo.local/wp-admin");
+        assert_eq!(d.status, "running");
+        assert!(d.https);
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "wppond-app"
-description = "WP Pond desktop app (Tauri 2 GUI lands in Phase 3)"
+description = "WP Pond desktop app — engine + operations (Tauri GUI shell added on top)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,16 @@ path = "src/main.rs"
 [dependencies]
 wppond-core.workspace = true
 wppond-store.workspace = true
+wppond-runtime.workspace = true
+wppond-supervisor.workspace = true
+wppond-services.workspace = true
+wppond-tls.workspace = true
+wppond-router.workspace = true
+wppond-provision.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
-# tauri (+ tauri-build) and the subsystem crates are wired in Phase 3 (plan §10).
+tokio = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+# tauri (+ tauri-build) shell is layered on top of this engine in the GUI step (plan §10).
