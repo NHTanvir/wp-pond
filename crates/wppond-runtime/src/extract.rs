@@ -30,11 +30,17 @@ fn unsafe_path(name: &str) -> RuntimeError {
 }
 
 /// Extract a zip into `dest`, applying `strip_prefix` and rejecting unsafe paths.
-pub fn extract_zip(archive: &Path, dest: &Path, strip_prefix: Option<&str>) -> Result<(), RuntimeError> {
+pub fn extract_zip(
+    archive: &Path,
+    dest: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<(), RuntimeError> {
     let file = fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| RuntimeError::Other(e.to_string()))?;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
         let name = entry.name().to_string();
         let rel = safe_rel(&name, strip_prefix).ok_or_else(|| unsafe_path(&name))?;
         if rel.as_os_str().is_empty() {
@@ -55,7 +61,11 @@ pub fn extract_zip(archive: &Path, dest: &Path, strip_prefix: Option<&str>) -> R
 }
 
 /// Extract a `.tar.gz` into `dest`, applying `strip_prefix` and rejecting unsafe paths.
-pub fn extract_tar_gz(archive: &Path, dest: &Path, strip_prefix: Option<&str>) -> Result<(), RuntimeError> {
+pub fn extract_tar_gz(
+    archive: &Path,
+    dest: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<(), RuntimeError> {
     let file = fs::File::open(archive)?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut ar = tar::Archive::new(gz);

@@ -13,7 +13,11 @@ mod hosts;
 mod validate;
 
 #[derive(Parser)]
-#[command(name = "wppond-helper", version, about = "WP Pond privileged helper — enumerated actions only")]
+#[command(
+    name = "wppond-helper",
+    version,
+    about = "WP Pond privileged helper — enumerated actions only"
+)]
 struct Cli {
     #[command(subcommand)]
     action: Action,
@@ -52,7 +56,10 @@ enum Action {
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let resp = dispatch(cli.action);
-    println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
+    println!(
+        "{}",
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into())
+    );
     match &resp {
         HelperResponse::Ok { .. } => std::process::ExitCode::SUCCESS,
         HelperResponse::Error { code, .. } => std::process::ExitCode::from(code.exit_code() as u8),
@@ -68,10 +75,17 @@ fn dispatch(action: Action) -> HelperResponse {
         };
     }
     match action {
-        Action::AddHostsEntry { site_id, hostnames, ip } => {
+        Action::AddHostsEntry {
+            site_id,
+            hostnames,
+            ip,
+        } => {
             if let Err(m) = validate::validate_loopback_ip(&ip) {
                 invalid("add-hosts-entry", m)
-            } else if let Some(m) = hostnames.iter().find_map(|h| validate::validate_hostname(h).err()) {
+            } else if let Some(m) = hostnames
+                .iter()
+                .find_map(|h| validate::validate_hostname(h).err())
+            {
                 invalid("add-hosts-entry", m)
             } else if site_id.trim().is_empty() {
                 invalid("add-hosts-entry", "empty site_id".into())
@@ -86,7 +100,10 @@ fn dispatch(action: Action) -> HelperResponse {
                 hosts::remove(&site_id)
             }
         }
-        Action::InstallCa { cert_path, friendly_name } => match validate::validate_cert_file(&cert_path) {
+        Action::InstallCa {
+            cert_path,
+            friendly_name,
+        } => match validate::validate_cert_file(&cert_path) {
             Ok(()) => ca_install(&cert_path, &friendly_name),
             Err(m) => invalid("install-ca", m),
         },
@@ -114,7 +131,10 @@ fn assert_elevated() -> Result<(), HelperErrorCode> {
 
 #[cfg(windows)]
 fn ca_install(cert_path: &std::path::Path, _friendly: &str) -> HelperResponse {
-    run_certutil(&["-addstore", "-f", "ROOT", &cert_path.to_string_lossy()], "install-ca")
+    run_certutil(
+        &["-addstore", "-f", "ROOT", &cert_path.to_string_lossy()],
+        "install-ca",
+    )
 }
 
 #[cfg(windows)]

@@ -41,7 +41,10 @@ pub fn add(site_id: &str, hostnames: &[String], ip: &str) -> HelperResponse {
 }
 
 pub fn remove(site_id: &str) -> HelperResponse {
-    edit(|entries| entries.retain(|e| e.0 != site_id), "remove-hosts-entry")
+    edit(
+        |entries| entries.retain(|e| e.0 != site_id),
+        "remove-hosts-entry",
+    )
 }
 
 fn edit(mutate: impl FnOnce(&mut Vec<Entry>), action: &str) -> HelperResponse {
@@ -148,15 +151,24 @@ mod tests {
         std::env::set_var("WPPOND_HOSTS_PATH", &hosts);
 
         // First add changes the file; second add is a no-op.
-        assert!(matches!(add("1", &["a.local".into()], "127.0.0.1"), HelperResponse::Ok { changed: true, .. }));
-        assert!(matches!(add("1", &["a.local".into()], "127.0.0.1"), HelperResponse::Ok { changed: false, .. }));
+        assert!(matches!(
+            add("1", &["a.local".into()], "127.0.0.1"),
+            HelperResponse::Ok { changed: true, .. }
+        ));
+        assert!(matches!(
+            add("1", &["a.local".into()], "127.0.0.1"),
+            HelperResponse::Ok { changed: false, .. }
+        ));
 
         let content = std::fs::read_to_string(&hosts).unwrap();
         assert!(content.contains("127.0.0.1 localhost")); // preserved verbatim
         assert!(content.contains("a.local # site:1"));
 
         // Remove drops only this site's lines and the now-empty block.
-        assert!(matches!(remove("1"), HelperResponse::Ok { changed: true, .. }));
+        assert!(matches!(
+            remove("1"),
+            HelperResponse::Ok { changed: true, .. }
+        ));
         let content = std::fs::read_to_string(&hosts).unwrap();
         assert!(!content.contains("a.local"));
         assert!(!content.contains(HOSTS_BLOCK_BEGIN));

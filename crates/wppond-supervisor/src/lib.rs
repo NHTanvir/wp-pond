@@ -34,9 +34,21 @@ pub struct ServiceSpec {
 /// How a service signals it is ready to serve.
 #[derive(Debug, Clone)]
 pub enum Readiness {
-    TcpPort { host: IpAddr, port: u16, timeout: Duration },
-    StdoutPattern { pattern: String, timeout: Duration },
-    Both { host: IpAddr, port: u16, pattern: String, timeout: Duration },
+    TcpPort {
+        host: IpAddr,
+        port: u16,
+        timeout: Duration,
+    },
+    StdoutPattern {
+        pattern: String,
+        timeout: Duration,
+    },
+    Both {
+        host: IpAddr,
+        port: u16,
+        pattern: String,
+        timeout: Duration,
+    },
     Immediate,
 }
 
@@ -58,13 +70,34 @@ pub struct Backoff {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProcEvent {
-    Spawned { id: String, pid: u32 },
-    Stdout { id: String, line: String },
-    Stderr { id: String, line: String },
-    Ready { id: String },
-    Exited { id: String, code: Option<i32>, expected: bool },
-    Restarting { id: String, attempt: u32 },
-    Failed { id: String, reason: String },
+    Spawned {
+        id: String,
+        pid: u32,
+    },
+    Stdout {
+        id: String,
+        line: String,
+    },
+    Stderr {
+        id: String,
+        line: String,
+    },
+    Ready {
+        id: String,
+    },
+    Exited {
+        id: String,
+        code: Option<i32>,
+        expected: bool,
+    },
+    Restarting {
+        id: String,
+        attempt: u32,
+    },
+    Failed {
+        id: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -118,7 +151,10 @@ impl ManagedProcess {
         job.assign(&child)?;
 
         let pid = child.id().unwrap_or(0);
-        let _ = tx.send(ProcEvent::Spawned { id: spec.id.0.clone(), pid });
+        let _ = tx.send(ProcEvent::Spawned {
+            id: spec.id.0.clone(),
+            pid,
+        });
 
         if let Some(out) = child.stdout.take() {
             spawn_reader(out, spec.id.0.clone(), tx.clone(), false);
@@ -158,7 +194,12 @@ impl ManagedProcess {
             Readiness::StdoutPattern { pattern, .. } => {
                 wait_pattern(self.tx.subscribe(), pattern).await
             }
-            Readiness::Both { host, port, pattern, .. } => {
+            Readiness::Both {
+                host,
+                port,
+                pattern,
+                ..
+            } => {
                 let a = poll_tcp(*host, *port);
                 let b = wait_pattern(self.tx.subscribe(), pattern);
                 let (_, r) = tokio::join!(a, b);
@@ -198,9 +239,15 @@ where
         while let Ok(Some(line)) = lines.next_line().await {
             tracing::debug!(service = %id, "{line}");
             let ev = if is_err {
-                ProcEvent::Stderr { id: id.clone(), line }
+                ProcEvent::Stderr {
+                    id: id.clone(),
+                    line,
+                }
             } else {
-                ProcEvent::Stdout { id: id.clone(), line }
+                ProcEvent::Stdout {
+                    id: id.clone(),
+                    line,
+                }
             };
             let _ = tx.send(ev);
         }
@@ -252,7 +299,10 @@ impl Default for Supervisor {
 impl Supervisor {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(1024);
-        Self { tx, procs: Mutex::new(HashMap::new()) }
+        Self {
+            tx,
+            procs: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Subscribe to the live event stream (logs, status, readiness).

@@ -5,19 +5,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 /// How the front router exposes sites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouterMode {
     /// nginx on 80/443 maps `*.local` to per-site backends with trusted TLS.
+    #[default]
     SiteDomains,
     /// Fallback when 80/443 are occupied: `localhost:<port>` (HTTPS unavailable).
     Localhost,
-}
-
-impl Default for RouterMode {
-    fn default() -> Self {
-        RouterMode::SiteDomains
-    }
 }
 
 /// The small, human-editable global configuration (TOML).

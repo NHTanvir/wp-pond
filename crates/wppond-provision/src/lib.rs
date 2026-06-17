@@ -37,7 +37,11 @@ pub enum ProvisionError {
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     Checksum { expected: String, actual: String },
     #[error("wp-cli step {step:?} failed (exit {code}): {stderr}")]
-    WpCli { step: ProvisionStep, code: i32, stderr: String },
+    WpCli {
+        step: ProvisionStep,
+        code: i32,
+        stderr: String,
+    },
     #[error("database unreachable at {0}")]
     DbUnreachable(String),
     #[error("io: {0}")]
@@ -72,7 +76,11 @@ pub struct WpCli<'a> {
 
 impl<'a> WpCli<'a> {
     pub fn new(php_bin: &'a Path, wp_phar: &'a Path, webroot: &'a Path) -> Self {
-        Self { php_bin, wp_phar, webroot }
+        Self {
+            php_bin,
+            wp_phar,
+            webroot,
+        }
     }
 
     /// The argv to pass to the PHP binary: `[wp-cli.phar, --path=<webroot>, <sub...>, --no-color]`.
@@ -151,7 +159,11 @@ pub struct Provisioner {
 
 impl Provisioner {
     pub fn new(php_bin: PathBuf, wp_phar: PathBuf, cache_dir: PathBuf) -> Self {
-        Self { php_bin, wp_phar, cache_dir }
+        Self {
+            php_bin,
+            wp_phar,
+            cache_dir,
+        }
     }
 
     /// core download → config create → db create → core install (plan §9),
@@ -169,19 +181,30 @@ impl Provisioner {
         for (i, args) in provisioning_sequence(spec, &wp).iter().enumerate() {
             self.run_wp(args, &spec.site_path)
                 .await
-                .map_err(|(code, stderr)| ProvisionError::WpCli { step: steps[i], code, stderr })?;
+                .map_err(|(code, stderr)| ProvisionError::WpCli {
+                    step: steps[i],
+                    code,
+                    stderr,
+                })?;
         }
 
         // Drop the single-use login mu-plugin.
         let mu = spec.site_path.join("wp-content").join("mu-plugins");
         std::fs::create_dir_all(&mu)?;
-        std::fs::write(mu.join("wppond-magic-login.php"), magic_login_plugin_source())?;
+        std::fs::write(
+            mu.join("wppond-magic-login.php"),
+            magic_login_plugin_source(),
+        )?;
         Ok(())
     }
 
     /// Mint a single-use admin login URL (a 5-minute transient consumed by the
     /// mu-plugin). Requires the bundled PHP + WP-CLI + a running site.
-    pub async fn magic_login_url(&self, spec: &SiteSpec, user: &str) -> Result<String, ProvisionError> {
+    pub async fn magic_login_url(
+        &self,
+        spec: &SiteSpec,
+        user: &str,
+    ) -> Result<String, ProvisionError> {
         let token = gen_token();
         let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
         let php = format!(
@@ -190,8 +213,15 @@ impl Provisioner {
         let args = wp.args(&["eval", &php]);
         self.run_wp(&args, &spec.site_path)
             .await
-            .map_err(|(code, stderr)| ProvisionError::WpCli { step: ProvisionStep::Done, code, stderr })?;
-        Ok(format!("{}/?wppond_magic={token}", spec.url.trim_end_matches('/')))
+            .map_err(|(code, stderr)| ProvisionError::WpCli {
+                step: ProvisionStep::Done,
+                code,
+                stderr,
+            })?;
+        Ok(format!(
+            "{}/?wppond_magic={token}",
+            spec.url.trim_end_matches('/')
+        ))
     }
 
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
@@ -206,7 +236,10 @@ impl Provisioner {
         if out.status.success() {
             Ok(())
         } else {
-            Err((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned()))
+            Err((
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ))
         }
     }
 }
@@ -273,12 +306,18 @@ mod tests {
         let phar = PathBuf::from("wp-cli.phar");
         let webroot = PathBuf::from("app");
         let wp = WpCli::new(&php, &phar, &webroot);
-        assert_eq!(wp.env(), vec![("XDEBUG_MODE".to_string(), "off".to_string())]);
+        assert_eq!(
+            wp.env(),
+            vec![("XDEBUG_MODE".to_string(), "off".to_string())]
+        );
     }
 
     #[test]
     fn versioned_urls_use_wordpress_org() {
-        assert_eq!(versioned_zip_url("6.9.4"), "https://wordpress.org/wordpress-6.9.4.zip");
+        assert_eq!(
+            versioned_zip_url("6.9.4"),
+            "https://wordpress.org/wordpress-6.9.4.zip"
+        );
         assert!(versioned_sha1_url("6.9.4").ends_with(".zip.sha1"));
     }
 

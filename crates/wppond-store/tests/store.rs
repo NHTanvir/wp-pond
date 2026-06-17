@@ -25,7 +25,10 @@ fn migrations_and_site_crud() {
 
     assert_eq!(sites::list_sites(&db).unwrap().len(), 1);
     assert_eq!(
-        sites::get_site_by_domain(&db, "demo.local").unwrap().unwrap().name,
+        sites::get_site_by_domain(&db, "demo.local")
+            .unwrap()
+            .unwrap()
+            .name,
         "demo"
     );
 

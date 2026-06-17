@@ -6,7 +6,9 @@ use std::process::Command;
 fn main() {
     let task = std::env::args().nth(1).unwrap_or_default();
     let result = match task.as_str() {
-        "check" => Command::new("cargo").args(["check", "--workspace"]).status(),
+        "check" => Command::new("cargo")
+            .args(["check", "--workspace"])
+            .status(),
         "fmt" => Command::new("cargo").args(["fmt", "--all"]).status(),
         "clippy" => Command::new("cargo")
             .args(["clippy", "--workspace", "--", "-D", "warnings"])

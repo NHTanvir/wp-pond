@@ -6,7 +6,11 @@ use clap::{Parser, Subcommand};
 use wppond_core::{GlobalConfig, Paths};
 
 #[derive(Parser)]
-#[command(name = "wppond", version, about = "WP Pond — local WordPress development (headless)")]
+#[command(
+    name = "wppond",
+    version,
+    about = "WP Pond — local WordPress development (headless)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

@@ -2,6 +2,7 @@
 //! over the subsystem crates. The thin `#[tauri::command]` wrappers will call
 //! straight into these.
 
+use wppond_router::Router;
 use wppond_services::{Binaries, SiteRuntime, SiteSpec};
 use wppond_store::{repo, NewSite, Site, SiteStatus};
 
@@ -29,9 +30,14 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     if name.is_empty() {
         return Err(CmdError::Validation("invalid site name".into()));
     }
-    let domain = opts.domain.clone().unwrap_or_else(|| format!("{name}.local"));
+    let domain = opts
+        .domain
+        .clone()
+        .unwrap_or_else(|| format!("{name}.local"));
     if repo::sites::get_site_by_domain(&state.db, &domain)?.is_some() {
-        return Err(CmdError::Conflict(format!("domain {domain} already exists")));
+        return Err(CmdError::Conflict(format!(
+            "domain {domain} already exists"
+        )));
     }
 
     let (http, https) = repo::ports::allocate_ports(
@@ -59,10 +65,119 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     };
     let site = repo::sites::create_site(&state.db, &new)?;
 
-    // Issue the per-site leaf certificate signed by the local CA.
+    // 1. Issue the per-site leaf certificate signed by the local CA.
     state.ca.issue_leaf(&state.tls_paths, &domain)?;
 
-    Ok(SiteDto::from(&site))
+    // 2. Acquire the bundled runtimes (download-on-demand, cached by version).
+    let platform = wppond_runtime::Platform::WindowsX64;
+    state.runtime.ensure(
+        wppond_runtime::Tool::Php,
+        &site.php_version,
+        platform,
+        |_, _| {},
+    )?;
+    state.runtime.ensure(
+        wppond_runtime::Tool::MariaDb,
+        &site.db_version,
+        platform,
+        |_, _| {},
+    )?;
+    state.runtime.ensure(
+        wppond_runtime::Tool::Nginx,
+        &state.config.default_nginx,
+        platform,
+        |_, _| {},
+    )?;
+    let wp_phar =
+        state
+            .runtime
+            .ensure(wppond_runtime::Tool::WpCli, "2.12.0", platform, |_, _| {})?;
+
+    // 3. Render config and start MariaDB -> php-cgi -> nginx.
+    let bins = resolve_binaries(state, &site);
+    let svc = build_site_spec(state, &site);
+    SiteRuntime::new(svc.clone())
+        .start(&state.supervisor, &bins)
+        .await?;
+
+    // 4. Provision WordPress via the bundled WP-CLI.
+    let prov = wppond_provision::Provisioner::new(
+        state.paths.php_dir(&site.php_version).join("php.exe"),
+        wp_phar,
+        state.paths.downloads_dir(),
+    );
+    prov.create_site(&wppond_provision::SiteSpec {
+        slug: name.clone(),
+        url: format!("https://{domain}"),
+        site_path: state.paths.site_app(&name),
+        wp_version: opts.wp_version.clone().unwrap_or_else(|| "latest".into()),
+        locale: None,
+        db_name: site.db_name.clone(),
+        db_user: "wp".into(),
+        db_pass: "wp".into(),
+        db_host: format!("127.0.0.1:{}", svc.mariadb_port),
+        db_prefix: "wp_".into(),
+        admin_user: opts.admin_user.clone(),
+        admin_password: opts.admin_password.clone(),
+        admin_email: opts.admin_email.clone(),
+        title: opts.title.clone(),
+    })
+    .await?;
+
+    // 5. Register the route with the front router; add the hosts entry (best-effort).
+    state
+        .router
+        .sync(&[wppond_router::SiteRoute {
+            site_id: site.id,
+            server_name: domain.clone(),
+            upstream_host: "127.0.0.1".into(),
+            upstream_http_port: site.http_port,
+            leaf_cert_path: state.tls_paths.leaf_cert(&domain),
+            leaf_key_path: state.tls_paths.leaf_key(&domain),
+            localhost_http_port: site.http_port,
+        }])
+        .await?;
+    if let Err(e) = register_hostname(site.id, &domain).await {
+        tracing::warn!("hosts entry deferred (needs elevation): {e}");
+    }
+
+    repo::sites::update_site_status(&state.db, site.id, SiteStatus::Running)?;
+    let updated = repo::sites::get_site(&state.db, site.id)?.unwrap();
+    Ok(SiteDto::from(&updated))
+}
+
+/// Path to the bundled privileged helper next to the running executable.
+fn helper_exe() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("wppond-helper.exe")))
+        .unwrap_or_else(|| std::path::PathBuf::from("wppond-helper.exe"))
+}
+
+/// Ask the elevated helper to add the `*.local` hosts entry. Failure surfaces as
+/// [`CmdError::ElevationRequired`] (the GUI offers a "re-run as admin" prompt).
+async fn register_hostname(site_id: i64, domain: &str) -> CmdResult<()> {
+    let out = tokio::process::Command::new(helper_exe())
+        .args([
+            "add-hosts-entry",
+            "--site-id",
+            &site_id.to_string(),
+            "--hostname",
+            domain,
+            "--ip",
+            "127.0.0.1",
+        ])
+        .output()
+        .await
+        .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(CmdError::ElevationRequired(format!(
+            "hosts update failed (run elevated): {}",
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
 }
 
 pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
@@ -125,7 +240,13 @@ fn sanitize_slug(s: &str) -> String {
         .trim()
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     collapsed.trim_matches('-').to_string()
 }

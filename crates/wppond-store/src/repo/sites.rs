@@ -45,7 +45,11 @@ pub fn create_site(db: &Db, n: &NewSite) -> Result<Site> {
             ],
         )?;
         let id = c.last_insert_rowid();
-        c.query_row(&format!("SELECT {COLS} FROM sites WHERE id=?1"), [id], row_to_site)
+        c.query_row(
+            &format!("SELECT {COLS} FROM sites WHERE id=?1"),
+            [id],
+            row_to_site,
+        )
     })
 }
 
@@ -59,15 +63,23 @@ pub fn list_sites(db: &Db) -> Result<Vec<Site>> {
 
 pub fn get_site(db: &Db, id: i64) -> Result<Option<Site>> {
     db.with_conn(|c| {
-        c.query_row(&format!("SELECT {COLS} FROM sites WHERE id=?1"), [id], row_to_site)
-            .optional()
+        c.query_row(
+            &format!("SELECT {COLS} FROM sites WHERE id=?1"),
+            [id],
+            row_to_site,
+        )
+        .optional()
     })
 }
 
 pub fn get_site_by_domain(db: &Db, domain: &str) -> Result<Option<Site>> {
     db.with_conn(|c| {
-        c.query_row(&format!("SELECT {COLS} FROM sites WHERE domain=?1"), [domain], row_to_site)
-            .optional()
+        c.query_row(
+            &format!("SELECT {COLS} FROM sites WHERE domain=?1"),
+            [domain],
+            row_to_site,
+        )
+        .optional()
     })
 }
 

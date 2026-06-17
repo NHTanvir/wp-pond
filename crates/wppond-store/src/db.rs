@@ -20,7 +20,9 @@ impl Db {
         let mut conn = Connection::open(path)?;
         Self::configure(&conn)?;
         migrations::run(&mut conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     /// In-memory database (tests).
@@ -28,7 +30,9 @@ impl Db {
         let mut conn = Connection::open_in_memory()?;
         Self::configure(&conn)?;
         migrations::run(&mut conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn configure(conn: &Connection) -> Result<()> {
@@ -48,7 +52,10 @@ impl Db {
     }
 
     /// Run a closure inside a transaction (committed on `Ok`).
-    pub fn with_tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> rusqlite::Result<T>) -> Result<T> {
+    pub fn with_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction) -> rusqlite::Result<T>,
+    ) -> Result<T> {
         let mut guard = self.conn.lock().expect("db mutex poisoned");
         let tx = guard.transaction()?;
         let out = f(&tx)?;

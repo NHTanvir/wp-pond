@@ -75,10 +75,22 @@ impl SiteRuntime {
         std::fs::create_dir_all(conf.join("nginx"))?;
         std::fs::create_dir_all(conf.join("php"))?;
         std::fs::create_dir_all(conf.join("mariadb"))?;
-        std::fs::write(conf.join("nginx").join("site.conf"), config::render_nginx_site(&self.spec))?;
-        std::fs::write(conf.join("php").join("php.ini"), config::render_php_ini(&self.spec))?;
-        std::fs::write(conf.join("php").join("xdebug.ini"), config::render_xdebug_ini(false))?;
-        std::fs::write(conf.join("mariadb").join("my.cnf"), config::render_my_cnf(&self.spec))?;
+        std::fs::write(
+            conf.join("nginx").join("site.conf"),
+            config::render_nginx_site(&self.spec),
+        )?;
+        std::fs::write(
+            conf.join("php").join("php.ini"),
+            config::render_php_ini(&self.spec),
+        )?;
+        std::fs::write(
+            conf.join("php").join("xdebug.ini"),
+            config::render_xdebug_ini(false),
+        )?;
+        std::fs::write(
+            conf.join("mariadb").join("my.cnf"),
+            config::render_my_cnf(&self.spec),
+        )?;
         Ok(())
     }
 
@@ -133,7 +145,10 @@ fn default_backoff() -> wppond_supervisor::Backoff {
 }
 
 /// Build the three supervisor service specs for a site (MariaDB, php-cgi, nginx).
-pub fn build_service_specs(spec: &SiteSpec, bins: &Binaries) -> Vec<wppond_supervisor::ServiceSpec> {
+pub fn build_service_specs(
+    spec: &SiteSpec,
+    bins: &Binaries,
+) -> Vec<wppond_supervisor::ServiceSpec> {
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
     use wppond_supervisor::{Readiness, RestartPolicy, ServiceId, ServiceSpec};
@@ -155,7 +170,11 @@ pub fn build_service_specs(spec: &SiteSpec, bins: &Binaries) -> Vec<wppond_super
         ],
         cwd: spec.site_root.clone(),
         env: vec![],
-        readiness: Readiness::TcpPort { host: loopback, port: spec.mariadb_port, timeout: Duration::from_secs(30) },
+        readiness: Readiness::TcpPort {
+            host: loopback,
+            port: spec.mariadb_port,
+            timeout: Duration::from_secs(30),
+        },
         restart: on_crash(),
         stop_timeout: Duration::from_secs(10),
     };
@@ -171,7 +190,11 @@ pub fn build_service_specs(spec: &SiteSpec, bins: &Binaries) -> Vec<wppond_super
         ],
         cwd: spec.site_root.clone(),
         env: vec![("PHP_FCGI_MAX_REQUESTS".into(), "0".into())],
-        readiness: Readiness::TcpPort { host: loopback, port: spec.php_port, timeout: Duration::from_secs(15) },
+        readiness: Readiness::TcpPort {
+            host: loopback,
+            port: spec.php_port,
+            timeout: Duration::from_secs(15),
+        },
         restart: on_crash(),
         stop_timeout: Duration::from_secs(5),
     };
@@ -187,7 +210,11 @@ pub fn build_service_specs(spec: &SiteSpec, bins: &Binaries) -> Vec<wppond_super
         ],
         cwd: spec.site_root.clone(),
         env: vec![],
-        readiness: Readiness::TcpPort { host: loopback, port: spec.http_port, timeout: Duration::from_secs(15) },
+        readiness: Readiness::TcpPort {
+            host: loopback,
+            port: spec.http_port,
+            timeout: Duration::from_secs(15),
+        },
         restart: on_crash(),
         stop_timeout: Duration::from_secs(5),
     };
@@ -222,7 +249,10 @@ pub mod config {
         s.push_str("        try_files $uri $uri/ /index.php?$args;\n");
         s.push_str("    }\n\n");
         s.push_str("    location ~ \\.php$ {\n");
-        s.push_str(&format!("        fastcgi_pass   127.0.0.1:{};\n", spec.php_port));
+        s.push_str(&format!(
+            "        fastcgi_pass   127.0.0.1:{};\n",
+            spec.php_port
+        ));
         s.push_str("        fastcgi_index  index.php;\n");
         s.push_str("        include        fastcgi_params;\n");
         s.push_str("        fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;\n");
@@ -346,7 +376,10 @@ mod tests {
         assert_eq!(php.program, PathBuf::from("php-cgi.exe"));
         // nginx points at the rendered per-site conf
         let nginx = specs.iter().find(|s| s.id.0.ends_with("/nginx")).unwrap();
-        assert!(nginx.args.iter().any(|a| a.contains("conf/nginx/site.conf")));
+        assert!(nginx
+            .args
+            .iter()
+            .any(|a| a.contains("conf/nginx/site.conf")));
         // mariadb uses its my.cnf
         let db = specs.iter().find(|s| s.id.0.ends_with("/mariadb")).unwrap();
         assert!(db.args.iter().any(|a| a.contains("my.cnf")));

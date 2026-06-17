@@ -63,12 +63,30 @@ pub struct ToolSpec {
 /// Progress events emitted while acquiring a runtime.
 #[derive(Debug, Clone)]
 pub enum Progress {
-    Started { tool: Tool, version: String, total: Option<u64> },
-    Bytes { tool: Tool, downloaded: u64, total: Option<u64> },
-    Verifying { tool: Tool },
-    Extracting { tool: Tool },
-    Done { tool: Tool, path: PathBuf },
-    Failed { tool: Tool, error: String },
+    Started {
+        tool: Tool,
+        version: String,
+        total: Option<u64>,
+    },
+    Bytes {
+        tool: Tool,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        tool: Tool,
+    },
+    Extracting {
+        tool: Tool,
+    },
+    Done {
+        tool: Tool,
+        path: PathBuf,
+    },
+    Failed {
+        tool: Tool,
+        error: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,7 +94,11 @@ pub enum RuntimeError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("checksum mismatch for {name}: expected {expected}, got {got}")]
-    Checksum { name: String, expected: String, got: String },
+    Checksum {
+        name: String,
+        expected: String,
+        got: String,
+    },
     #[error("no manifest entry for {0:?} {1}")]
     NotFound(Tool, String),
     #[error("{0}")]
@@ -91,18 +113,19 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn embedded() -> Self {
-        let spec = |tool, version: &str, url: &str, kind, strip: Option<&str>, exe_rel: &str| ToolSpec {
-            tool,
-            version: version.to_string(),
-            platform: Platform::WindowsX64,
-            url: url.to_string(),
-            sha256: String::new(),
-            size: None,
-            kind,
-            strip_prefix: strip.map(str::to_string),
-            exe_rel: exe_rel.to_string(),
-            license_files: Vec::new(),
-        };
+        let spec =
+            |tool, version: &str, url: &str, kind, strip: Option<&str>, exe_rel: &str| ToolSpec {
+                tool,
+                version: version.to_string(),
+                platform: Platform::WindowsX64,
+                url: url.to_string(),
+                sha256: String::new(),
+                size: None,
+                kind,
+                strip_prefix: strip.map(str::to_string),
+                exe_rel: exe_rel.to_string(),
+                license_files: Vec::new(),
+            };
         Manifest {
             specs: vec![
                 spec(
@@ -148,7 +171,9 @@ impl Manifest {
     }
 
     pub fn latest(&self, tool: Tool, platform: Platform) -> Option<&ToolSpec> {
-        self.specs.iter().find(|s| s.tool == tool && s.platform == platform)
+        self.specs
+            .iter()
+            .find(|s| s.tool == tool && s.platform == platform)
     }
 }
 
@@ -185,7 +210,11 @@ impl RuntimeManager {
 
     /// Verify, extract, and atomically install a **local** archive for `spec`.
     /// (The network step that fetches the archive is wired separately.)
-    pub fn install_from_archive(&self, spec: &ToolSpec, archive: &Path) -> Result<PathBuf, RuntimeError> {
+    pub fn install_from_archive(
+        &self,
+        spec: &ToolSpec,
+        archive: &Path,
+    ) -> Result<PathBuf, RuntimeError> {
         if !spec.sha256.is_empty() {
             let got = verify::sha256_file(archive)?;
             if !got.eq_ignore_ascii_case(&spec.sha256) {
@@ -197,17 +226,19 @@ impl RuntimeManager {
             }
         }
 
-        let tmp = self
-            .resolver
-            .runtimes_dir()
-            .join(".tmp")
-            .join(format!("{}-{}", tool_dir(spec.tool), spec.version));
+        let tmp = self.resolver.runtimes_dir().join(".tmp").join(format!(
+            "{}-{}",
+            tool_dir(spec.tool),
+            spec.version
+        ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp)?;
 
         match spec.kind {
             ArchiveKind::Zip => extract::extract_zip(archive, &tmp, spec.strip_prefix.as_deref())?,
-            ArchiveKind::TarGz => extract::extract_tar_gz(archive, &tmp, spec.strip_prefix.as_deref())?,
+            ArchiveKind::TarGz => {
+                extract::extract_tar_gz(archive, &tmp, spec.strip_prefix.as_deref())?
+            }
             ArchiveKind::RawExe | ArchiveKind::RawPhar | ArchiveKind::RawPhp => {
                 let dest = tmp.join(&spec.exe_rel);
                 if let Some(p) = dest.parent() {
@@ -252,11 +283,11 @@ impl RuntimeManager {
         if self.resolver.is_installed(&spec) {
             return Ok(self.resolver.exe_path(&spec));
         }
-        let tmp_archive = self
-            .resolver
-            .runtimes_dir()
-            .join(".tmp")
-            .join(format!("{}-{}.download", tool_dir(spec.tool), spec.version));
+        let tmp_archive = self.resolver.runtimes_dir().join(".tmp").join(format!(
+            "{}-{}.download",
+            tool_dir(spec.tool),
+            spec.version
+        ));
         download::download_to(&spec.url, &tmp_archive, on_progress)?;
         let exe = self.install_from_archive(&spec, &tmp_archive)?;
         let _ = fs::remove_file(&tmp_archive);
@@ -306,7 +337,9 @@ mod tests {
         let m = Manifest::embedded();
         let php = m.find(Tool::Php, "8.5.7", Platform::WindowsX64).unwrap();
         assert_eq!(php.exe_rel, "php-cgi.exe"); // never php-fpm on Windows
-        assert!(m.find(Tool::Nginx, "1.30.2", Platform::WindowsX64).is_some());
+        assert!(m
+            .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
+            .is_some());
         assert!(m.find(Tool::Php, "9.9.9", Platform::WindowsX64).is_none());
     }
 
@@ -325,12 +358,20 @@ mod tests {
         );
 
         let rm = RuntimeManager::new(base.join("data")).unwrap();
-        let spec = rm.manifest().find(Tool::Nginx, "1.30.2", Platform::WindowsX64).unwrap().clone();
+        let spec = rm
+            .manifest()
+            .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
+            .unwrap()
+            .clone();
         let exe = rm.install_from_archive(&spec, &zip_path).unwrap();
 
         assert!(exe.ends_with("nginx.exe"));
         assert!(exe.exists());
-        assert!(rm.resolver().install_dir(Tool::Nginx, "1.30.2").join("conf/nginx.conf").exists());
+        assert!(rm
+            .resolver()
+            .install_dir(Tool::Nginx, "1.30.2")
+            .join("conf/nginx.conf")
+            .exists());
         assert!(rm.resolver().is_installed(&spec));
         assert_eq!(rm.resolve(Tool::Nginx, "1.30.2"), Some(exe));
 

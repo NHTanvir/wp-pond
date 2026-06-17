@@ -18,7 +18,8 @@ pub struct Paths {
 impl Paths {
     /// Resolve platform directories via `ProjectDirs::from("io","codexpert","wppond")`.
     pub fn discover() -> Result<Self> {
-        let dirs = ProjectDirs::from("io", "codexpert", "wppond").ok_or(CoreError::NoProjectDirs)?;
+        let dirs =
+            ProjectDirs::from("io", "codexpert", "wppond").ok_or(CoreError::NoProjectDirs)?;
         Ok(Self {
             data: dirs.data_dir().to_path_buf(),
             config: dirs.config_dir().to_path_buf(),
@@ -28,7 +29,11 @@ impl Paths {
 
     /// Construct with explicit roots — used by tests (see `WPPOND_HOSTS_PATH`-style overrides).
     pub fn with_roots(data: PathBuf, config: PathBuf, cache: PathBuf) -> Self {
-        Self { data, config, cache }
+        Self {
+            data,
+            config,
+            cache,
+        }
     }
 
     pub fn data_dir(&self) -> &Path {

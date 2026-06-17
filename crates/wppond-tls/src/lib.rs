@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, DistinguishedName, ExtendedKeyUsagePurpose, IsCa,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 
@@ -117,7 +117,11 @@ impl Ca {
         p.not_before = rcgen::date_time_ymd(2024, 1, 1);
         p.not_after = rcgen::date_time_ymd(2034, 1, 1);
         p.subject_alt_names = vec![
-            SanType::DnsName(domain.try_into().map_err(|_| TlsError::Gen("invalid DNS name".into()))?),
+            SanType::DnsName(
+                domain
+                    .try_into()
+                    .map_err(|_| TlsError::Gen("invalid DNS name".into()))?,
+            ),
             SanType::DnsName(
                 format!("*.{domain}")
                     .try_into()
@@ -179,9 +183,14 @@ mod tests {
         let leaf_cert = leaf_pem.parse_x509().unwrap();
 
         // Issuer of the leaf equals the subject of the CA.
-        assert_eq!(leaf_cert.issuer().to_string(), ca_cert.subject().to_string());
+        assert_eq!(
+            leaf_cert.issuer().to_string(),
+            ca_cert.subject().to_string()
+        );
         // The leaf's signature verifies against the CA's public key.
-        assert!(leaf_cert.verify_signature(Some(ca_cert.public_key())).is_ok());
+        assert!(leaf_cert
+            .verify_signature(Some(ca_cert.public_key()))
+            .is_ok());
         // The leaf carries a Subject Alternative Name extension.
         let has_san = leaf_cert
             .extensions()

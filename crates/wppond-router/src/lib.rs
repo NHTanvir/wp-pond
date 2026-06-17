@@ -42,7 +42,11 @@ pub enum RouterError {
 /// concrete implementation.
 #[async_trait::async_trait]
 pub trait Router: Send + Sync {
-    async fn start(&self, mode: RouterMode, routes: &[SiteRoute]) -> Result<RouterMode, RouterError>;
+    async fn start(
+        &self,
+        mode: RouterMode,
+        routes: &[SiteRoute],
+    ) -> Result<RouterMode, RouterError>;
     async fn sync(&self, routes: &[SiteRoute]) -> Result<(), RouterError>;
     async fn stop(&self) -> Result<(), RouterError>;
     fn required_hostnames(&self, routes: &[SiteRoute]) -> Vec<String>;
@@ -188,7 +192,11 @@ impl NginxRouter {
 
 #[async_trait::async_trait]
 impl Router for NginxRouter {
-    async fn start(&self, mode: RouterMode, routes: &[SiteRoute]) -> Result<RouterMode, RouterError> {
+    async fn start(
+        &self,
+        mode: RouterMode,
+        routes: &[SiteRoute],
+    ) -> Result<RouterMode, RouterError> {
         *self.mode.lock().unwrap() = mode;
         if mode == RouterMode::LocalhostPort {
             return Ok(mode); // no front proxy in localhost mode
@@ -260,14 +268,23 @@ mod tests {
 
     #[test]
     fn hostnames_empty_in_localhost_mode() {
-        assert_eq!(required_hostnames(&[route()], RouterMode::SiteDomains), vec!["demo.local"]);
+        assert_eq!(
+            required_hostnames(&[route()], RouterMode::SiteDomains),
+            vec!["demo.local"]
+        );
         assert!(required_hostnames(&[route()], RouterMode::LocalhostPort).is_empty());
     }
 
     #[test]
     fn urls_reflect_mode() {
-        assert_eq!(site_url(&route(), RouterMode::SiteDomains), "https://demo.local");
-        assert_eq!(site_url(&route(), RouterMode::LocalhostPort), "http://localhost:10000");
+        assert_eq!(
+            site_url(&route(), RouterMode::SiteDomains),
+            "https://demo.local"
+        );
+        assert_eq!(
+            site_url(&route(), RouterMode::LocalhostPort),
+            "http://localhost:10000"
+        );
     }
 
     #[test]

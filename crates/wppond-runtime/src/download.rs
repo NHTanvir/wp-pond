@@ -10,7 +10,9 @@ use crate::RuntimeError;
 fn agent() -> Result<ureq::Agent, RuntimeError> {
     let connector = native_tls::TlsConnector::new()
         .map_err(|e| RuntimeError::Other(format!("tls connector: {e}")))?;
-    Ok(ureq::AgentBuilder::new().tls_connector(Arc::new(connector)).build())
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(connector))
+        .build())
 }
 
 /// Stream a URL to `dest`, invoking `on_progress(downloaded, total)` as bytes arrive.

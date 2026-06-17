@@ -9,7 +9,9 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(runtimes_root: PathBuf) -> Self {
-        Self { runtimes: runtimes_root }
+        Self {
+            runtimes: runtimes_root,
+        }
     }
 
     pub fn runtimes_dir(&self) -> &Path {
@@ -21,7 +23,8 @@ impl Resolver {
     }
 
     pub fn exe_path(&self, spec: &ToolSpec) -> PathBuf {
-        self.install_dir(spec.tool, &spec.version).join(&spec.exe_rel)
+        self.install_dir(spec.tool, &spec.version)
+            .join(&spec.exe_rel)
     }
 
     /// `.complete` sentinel written after a successful, fully-verified install.
