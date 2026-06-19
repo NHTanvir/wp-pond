@@ -28,6 +28,7 @@ tokio = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { workspace = true }
+open = { workspace = true }
 
 [build-dependencies]
 tauri-build = { workspace = true }

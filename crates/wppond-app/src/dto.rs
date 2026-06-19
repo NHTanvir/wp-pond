@@ -10,10 +10,14 @@ pub struct SiteDto {
     pub name: String,
     pub domain: String,
     pub php_version: String,
+    pub db_version: String,
+    pub web_server: String,
     pub status: String,
     pub url: String,
     pub admin_url: String,
     pub https: bool,
+    pub xdebug_enabled: bool,
+    pub created_at: String,
 }
 
 impl From<&Site> for SiteDto {
@@ -24,10 +28,14 @@ impl From<&Site> for SiteDto {
             name: s.name.clone(),
             domain: s.domain.clone(),
             php_version: s.php_version.clone(),
+            db_version: s.db_version.clone(),
+            web_server: s.web_server.clone(),
             status: s.status.as_str().to_string(),
             admin_url: format!("{url}/wp-admin"),
             url,
             https: true,
+            xdebug_enabled: s.xdebug_enabled,
+            created_at: s.created_at.clone(),
         }
     }
 }
@@ -64,8 +72,8 @@ mod tests {
             https_port: 20000,
             status: SiteStatus::Running,
             xdebug_enabled: false,
-            created_at: "now".into(),
-            updated_at: "now".into(),
+            created_at: "2026-06-14T00:00:00Z".into(),
+            updated_at: "2026-06-14T00:00:00Z".into(),
         }
     }
 
@@ -76,5 +84,8 @@ mod tests {
         assert_eq!(d.admin_url, "https://demo.local/wp-admin");
         assert_eq!(d.status, "running");
         assert!(d.https);
+        assert_eq!(d.db_version, "11.8.8");
+        assert_eq!(d.web_server, "nginx");
+        assert!(!d.xdebug_enabled);
     }
 }

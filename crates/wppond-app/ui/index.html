@@ -1,100 +1,724 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WP Pond</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0e1116;
-        --panel: #161b22;
-        --border: #232a33;
-        --text: #e6edf3;
-        --muted: #9aa7b4;
-        --accent: #7ee787;
-        --accent-dim: #2ea043;
-        --danger: #f85149;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
-        background: var(--bg);
-        color: var(--text);
-      }
-      header {
-        display: flex; align-items: center; justify-content: space-between;
-        padding: 16px 24px; border-bottom: 1px solid var(--border);
-        position: sticky; top: 0; background: var(--bg);
-      }
-      header h1 { margin: 0; font-size: 1.25rem; letter-spacing: -.01em; }
-      header h1 span { color: var(--accent); }
-      main { padding: 24px; max-width: 920px; margin: 0 auto; }
-      button {
-        font: inherit; cursor: pointer; border-radius: 6px;
-        border: 1px solid var(--border); background: #1f2630; color: var(--text);
-        padding: 6px 12px;
-      }
-      button:hover { border-color: #3a4452; }
-      button.primary { background: var(--accent-dim); border-color: var(--accent-dim); color: #04130a; font-weight: 600; }
-      button.danger { color: var(--danger); }
-      .site {
-        display: grid; grid-template-columns: 1fr auto; gap: 8px 16px;
-        align-items: center; background: var(--panel); border: 1px solid var(--border);
-        border-radius: 10px; padding: 16px 18px; margin-bottom: 12px;
-      }
-      .site .name { font-weight: 600; font-size: 1.05rem; }
-      .site .domain { color: var(--muted); font-size: .9rem; }
-      .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-      .pill {
-        display: inline-block; font-size: .72rem; padding: 2px 8px; border-radius: 999px;
-        border: 1px solid var(--border); color: var(--muted); margin-left: 8px; vertical-align: middle;
-      }
-      .pill.running { color: var(--accent); border-color: var(--accent-dim); }
-      .pill.error { color: var(--danger); border-color: var(--danger); }
-      form {
-        background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-        padding: 18px; margin-bottom: 20px; display: none; gap: 10px; grid-template-columns: 1fr 1fr;
-      }
-      form.open { display: grid; }
-      form label { display: flex; flex-direction: column; gap: 4px; font-size: .82rem; color: var(--muted); }
-      form input {
-        font: inherit; padding: 7px 10px; border-radius: 6px;
-        border: 1px solid var(--border); background: #0d1117; color: var(--text);
-      }
-      form .full { grid-column: 1 / -1; }
-      .empty { color: var(--muted); text-align: center; padding: 40px; }
-      #toast {
-        position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-        background: #1f2630; border: 1px solid var(--border); padding: 10px 16px;
-        border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none;
-      }
-      #toast.show { opacity: 1; }
-      #toast.err { border-color: var(--danger); color: var(--danger); }
-    </style>
-  </head>
-  <body>
-    <header>
-      <h1>WP<span>Pond</span></h1>
-      <button class="primary" id="newBtn">+ New Site</button>
-    </header>
-    <main>
-      <form id="createForm">
-        <label class="full">Site name<input id="f-name" placeholder="My Blog" required /></label>
-        <label>PHP version<input id="f-php" placeholder="8.5.7" /></label>
-        <label>Site title<input id="f-title" placeholder="My Blog" /></label>
-        <label>Admin user<input id="f-admin" value="admin" /></label>
-        <label>Admin password<input id="f-pass" type="text" value="password" /></label>
-        <label class="full">Admin email<input id="f-email" type="email" value="admin@example.local" /></label>
-        <div class="full actions">
-          <button class="primary" type="submit">Create</button>
-          <button type="button" id="cancelBtn">Cancel</button>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WP Pond</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px; color: #1a1a1a;
+      height: 100vh; overflow: hidden;
+      display: flex; background: #1c3826;
+      -webkit-font-smoothing: antialiased;
+    }
+    button { font-family: inherit; cursor: pointer; }
+
+    /* ── Left icon sidebar ── */
+    .sidebar {
+      width: 52px; background: #1c3826;
+      display: flex; flex-direction: column; align-items: center;
+      padding: 8px 0; flex-shrink: 0;
+    }
+    .sidebar-top {
+      display: flex; flex-direction: column; align-items: center;
+      gap: 2px; flex: 1;
+    }
+    .sidebar-bottom {
+      display: flex; flex-direction: column; align-items: center;
+      gap: 6px; padding-bottom: 10px;
+    }
+    .sb-btn {
+      width: 36px; height: 36px;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 8px; cursor: pointer; color: #7aaf90;
+      border: none; background: transparent;
+      transition: background .15s, color .15s; margin: 1px 0;
+    }
+    .sb-btn:hover  { background: #263e2f; color: #b5d4c0; }
+    .sb-btn.active { background: #2d4e39; color: #ffffff; }
+    .sb-btn svg { width: 18px; height: 18px; }
+    .sb-divider { width: 28px; height: 1px; background: #2a4435; margin: 5px 0; }
+    .add-site-btn {
+      width: 30px; height: 30px; border-radius: 50%;
+      background: #3ecf8e; border: none; color: #0a1f14;
+      display: flex; align-items: center; justify-content: center;
+      transition: background .15s;
+    }
+    .add-site-btn:hover { background: #2dbf7e; }
+    .add-site-btn svg { width: 15px; height: 15px; }
+
+    /* ── Site list panel ── */
+    .site-panel {
+      width: 220px; background: #f4f6f5;
+      display: flex; flex-direction: column; flex-shrink: 0;
+      border-right: 1px solid #dde3df;
+    }
+    .panel-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 14px 10px;
+      border-bottom: 1px solid #dde3df;
+    }
+    .panel-title { font-weight: 600; font-size: 13px; }
+    .panel-header-btns { display: flex; gap: 2px; }
+    .ph-btn {
+      width: 26px; height: 26px;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 6px; border: none; background: transparent;
+      color: #6b7280; transition: background .15s;
+    }
+    .ph-btn:hover { background: #e5eae7; color: #374151; }
+    .ph-btn svg { width: 14px; height: 14px; }
+    .site-list { flex: 1; overflow-y: auto; padding: 6px 0; }
+    .site-item {
+      display: flex; align-items: center; gap: 9px;
+      padding: 8px 14px; cursor: pointer; transition: background .1s;
+    }
+    .site-item:hover   { background: #eaeeeb; }
+    .site-item.active  { background: #dde8e2; }
+    .site-dot {
+      width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    }
+    .site-dot.running  { background: #22c55e; }
+    .site-dot.starting { background: #f59e0b; }
+    .site-dot.error    { background: #ef4444; }
+    .site-dot.stopped  { background: #9ca3af; }
+    .site-item-name    { font-size: 13px; color: #1f2937; }
+    .panel-footer {
+      padding: 10px 14px;
+      border-top: 1px solid #dde3df;
+      font-size: 12px; color: #6b7280;
+    }
+
+    /* ── Detail panel ── */
+    .detail-panel {
+      flex: 1; background: #fff;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .detail-empty {
+      flex: 1; display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      color: #9ca3af; gap: 10px;
+    }
+    .detail-empty svg { width: 52px; height: 52px; opacity: .35; }
+    .detail-empty p { font-size: 14px; }
+    .detail-empty small { font-size: 12px; }
+
+    /* Detail inner (shown when a site is selected) */
+    #detailView {
+      display: none; flex-direction: column; height: 100%;
+    }
+    #detailView.visible { display: flex; }
+
+    .dv-header {
+      display: flex; align-items: flex-start; justify-content: space-between;
+      padding: 20px 28px 0;
+    }
+    .dv-title-row { display: flex; align-items: center; gap: 8px; }
+    .dv-site-name { font-size: 26px; font-weight: 700; color: #111827; }
+    .dv-more {
+      background: none; border: none; padding: 4px 6px; border-radius: 6px;
+      color: #6b7280; font-size: 18px; letter-spacing: 2px; line-height: 1;
+      transition: background .15s;
+    }
+    .dv-more:hover { background: #f3f4f6; }
+    .dv-header-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+    .dv-last-started { font-size: 12px; color: #6b7280; }
+    .dv-toggle-btn {
+      display: flex; align-items: center; gap: 6px;
+      background: none; border: none; font-size: 13px; font-weight: 600;
+      color: #3ecf8e; padding: 4px 0; transition: opacity .15s;
+    }
+    .dv-toggle-btn:hover { opacity: .8; }
+    .dv-toggle-btn.stop  { color: #ef4444; }
+    .dv-toggle-btn svg   { width: 14px; height: 14px; }
+
+    .dv-quicklinks {
+      display: flex; gap: 0; padding: 10px 20px 0;
+    }
+    .dv-qlink {
+      display: flex; align-items: center; gap: 6px;
+      background: none; border: none; padding: 6px 8px; border-radius: 6px;
+      font-size: 13px; color: #374151; transition: background .15s;
+    }
+    .dv-qlink:hover { background: #f3f4f6; }
+    .dv-qlink svg { width: 14px; height: 14px; color: #6b7280; }
+
+    .dv-tabs-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 28px; margin-top: 6px;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    .dv-tabs { display: flex; }
+    .dv-tab {
+      padding: 10px 14px; background: none; border: none;
+      font-size: 13px; font-weight: 500; color: #6b7280;
+      border-bottom: 2px solid transparent; margin-bottom: -1px;
+      transition: color .15s, border-color .15s;
+    }
+    .dv-tab:hover  { color: #1f2937; }
+    .dv-tab.active { color: #1f2937; border-bottom-color: #3ecf8e; }
+    .dv-tab-actions { display: flex; gap: 8px; }
+    .btn-wp-admin {
+      padding: 6px 14px; border-radius: 6px;
+      border: 1.5px solid #3ecf8e; background: none;
+      color: #1a9e6a; font-size: 13px; font-weight: 500;
+      transition: background .15s;
+    }
+    .btn-wp-admin:hover { background: #f0fdf8; }
+    .btn-open-site {
+      padding: 6px 14px; border-radius: 6px;
+      background: #3ecf8e; border: none;
+      color: #0a1f14; font-size: 13px; font-weight: 600;
+      display: flex; align-items: center; gap: 5px;
+      transition: background .15s;
+    }
+    .btn-open-site:hover { background: #2dbf7e; }
+    .btn-open-site svg { width: 12px; height: 12px; }
+
+    .tab-content { flex: 1; overflow-y: auto; min-height: 0; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Overview rows */
+    .ov-row {
+      display: flex; align-items: center;
+      padding: 13px 28px; border-bottom: 1px solid #f3f4f6;
+    }
+    .ov-label {
+      width: 168px; flex-shrink: 0;
+      font-size: 13px; color: #6b7280;
+    }
+    .ov-value {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 13px; color: #1f2937;
+    }
+    .ov-link {
+      color: #3ecf8e; background: none; border: none; padding: 0;
+      font-size: 13px; text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .ov-link:hover { color: #2dbf7e; }
+    .ov-info {
+      width: 16px; height: 16px; border-radius: 50%;
+      border: 1.5px solid #9ca3af; color: #9ca3af;
+      font-size: 9px; font-style: italic; font-weight: 600;
+      display: flex; align-items: center; justify-content: center;
+      cursor: default; flex-shrink: 0; user-select: none;
+    }
+    .ov-select {
+      display: flex; align-items: center; gap: 4px;
+      background: none; border: none; font-size: 13px; color: #1f2937; padding: 0;
+    }
+    .ov-select svg { width: 12px; height: 12px; color: #6b7280; }
+
+    /* Toggle switch */
+    .toggle { position: relative; width: 36px; height: 20px; display: inline-block; }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle-track {
+      position: absolute; inset: 0; border-radius: 20px;
+      background: #d1d5db; transition: background .2s; cursor: pointer;
+    }
+    .toggle-thumb {
+      position: absolute; height: 14px; width: 14px; border-radius: 50%;
+      left: 3px; top: 3px; background: white;
+      box-shadow: 0 1px 3px rgba(0,0,0,.25);
+      transition: transform .2s; pointer-events: none;
+    }
+    .toggle input:checked ~ .toggle-track { background: #22c55e; }
+    .toggle input:checked ~ .toggle-thumb { transform: translateX(16px); }
+
+    /* Database tab */
+    .db-body { padding: 22px 28px; }
+    .db-title { font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 14px; }
+    .db-grid { display: grid; grid-template-columns: 130px 1fr; row-gap: 10px; }
+    .db-label { font-size: 13px; color: #6b7280; }
+    .db-val { font-size: 13px; color: #1f2937; font-family: "Cascadia Code", "Consolas", monospace; }
+
+    /* Footer bar */
+    .dv-footer {
+      border-top: 1px solid #e5e7eb; padding: 9px 28px;
+      display: flex; align-items: center; gap: 16px; background: #fafafa;
+      flex-shrink: 0;
+    }
+    .live-link-row {
+      display: flex; align-items: center; gap: 7px;
+      font-size: 12px; color: #6b7280; flex: 1;
+    }
+    .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #9ca3af; }
+    .live-enable {
+      background: none; border: none; padding: 0;
+      font-size: 12px; font-weight: 500; color: #3ecf8e;
+    }
+    .footer-btn {
+      display: flex; align-items: center; gap: 5px;
+      background: none; border: none; font-size: 12px; color: #6b7280;
+      padding: 4px 8px; border-radius: 6px; transition: background .15s, color .15s;
+    }
+    .footer-btn:hover { background: #f3f4f6; color: #374151; }
+    .footer-btn svg { width: 14px; height: 14px; }
+
+    /* Create modal */
+    .modal-bg {
+      position: fixed; inset: 0; background: rgba(0,0,0,.45);
+      z-index: 100; display: none; align-items: center; justify-content: center;
+    }
+    .modal-bg.open { display: flex; }
+    .modal {
+      background: #fff; border-radius: 12px; width: 500px;
+      max-width: 95vw; box-shadow: 0 20px 60px rgba(0,0,0,.2); overflow: hidden;
+    }
+    .modal-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px 24px 16px; border-bottom: 1px solid #e5e7eb;
+    }
+    .modal-head h2 { font-size: 16px; font-weight: 600; color: #111827; }
+    .modal-x {
+      width: 28px; height: 28px;
+      display: flex; align-items: center; justify-content: center;
+      border: none; background: none; border-radius: 6px; color: #6b7280;
+      transition: background .15s;
+    }
+    .modal-x:hover { background: #f3f4f6; }
+    .modal-x svg { width: 16px; height: 16px; }
+    .modal-body { padding: 20px 24px; }
+    .fg { margin-bottom: 14px; }
+    .fg label { display: block; font-size: 12px; font-weight: 500; color: #374151; margin-bottom: 5px; }
+    .fg input {
+      width: 100%; padding: 8px 12px;
+      border: 1.5px solid #d1d5db; border-radius: 8px;
+      font: inherit; font-size: 13px; color: #1f2937;
+      transition: border-color .15s;
+    }
+    .fg input:focus { outline: none; border-color: #3ecf8e; }
+    .fg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .modal-foot {
+      display: flex; gap: 8px; justify-content: flex-end;
+      padding: 16px 24px; border-top: 1px solid #e5e7eb;
+    }
+    .btn-cancel {
+      padding: 8px 16px; border-radius: 8px;
+      border: 1.5px solid #d1d5db; background: #fff;
+      font: inherit; font-size: 13px; color: #374151; transition: background .15s;
+    }
+    .btn-cancel:hover { background: #f9fafb; }
+    .btn-submit {
+      padding: 8px 20px; border-radius: 8px;
+      background: #3ecf8e; border: none;
+      font: inherit; font-size: 13px; font-weight: 600; color: #0a1f14;
+      transition: background .15s;
+    }
+    .btn-submit:hover { background: #2dbf7e; }
+    .btn-submit:disabled { background: #a7f3d0; cursor: not-allowed; }
+
+    /* Context menu */
+    .ctx {
+      position: fixed; z-index: 200;
+      background: #fff; border: 1px solid #e5e7eb;
+      border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.12);
+      min-width: 160px; overflow: hidden; display: none;
+    }
+    .ctx.open { display: block; }
+    .ctx-item {
+      padding: 9px 14px; font-size: 13px; color: #1f2937;
+      cursor: pointer; transition: background .1s;
+    }
+    .ctx-item:hover { background: #f3f4f6; }
+    .ctx-item.red { color: #ef4444; }
+    .ctx-item.red:hover { background: #fef2f2; }
+
+    /* Toast */
+    #toast {
+      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+      background: #1f2937; color: #fff; padding: 10px 18px;
+      border-radius: 8px; font-size: 13px; white-space: nowrap;
+      opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 999;
+    }
+    #toast.show { opacity: 1; }
+    #toast.err  { background: #ef4444; }
+  </style>
+</head>
+<body>
+
+<!-- ── Left icon sidebar ── -->
+<aside class="sidebar">
+  <div class="sidebar-top">
+    <button class="sb-btn" title="Menu">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+        <path stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16"/>
+      </svg>
+    </button>
+    <button class="sb-btn" title="Account">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <circle cx="12" cy="8" r="4"/>
+        <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <div class="sb-divider"></div>
+    <button class="sb-btn active" title="Local sites">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <rect x="2" y="3" width="8" height="8" rx="1.5"/>
+        <rect x="14" y="3" width="8" height="8" rx="1.5"/>
+        <rect x="2" y="15" width="8" height="8" rx="1.5"/>
+        <rect x="14" y="15" width="8" height="8" rx="1.5"/>
+      </svg>
+    </button>
+    <button class="sb-btn" title="Add-ons">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <button class="sb-btn" title="Activity">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" stroke-linecap="round"/>
+        <rect x="9" y="3" width="6" height="4" rx="1"/>
+        <path d="M9 12h6M9 16h4" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <div class="sb-divider"></div>
+    <button class="sb-btn" title="Preferences">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+    </button>
+    <button class="sb-btn" title="Help">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <circle cx="12" cy="12" r="10"/>
+        <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" stroke-linecap="round"/>
+        <circle cx="12" cy="17" r=".5" fill="currentColor"/>
+      </svg>
+    </button>
+  </div>
+  <div class="sidebar-bottom">
+    <button class="sb-btn" title="Extensions">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+        <rect x="3" y="3" width="7" height="7" rx="1"/>
+        <rect x="14" y="3" width="7" height="7" rx="1"/>
+        <rect x="3" y="14" width="7" height="7" rx="1"/>
+        <rect x="14" y="14" width="7" height="7" rx="1"/>
+      </svg>
+    </button>
+    <button class="add-site-btn" id="addBtn" title="Create site">
+      <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2.5">
+        <path stroke-linecap="round" d="M12 5v14M5 12h14"/>
+      </svg>
+    </button>
+  </div>
+</aside>
+
+<!-- ── Site list panel ── -->
+<div class="site-panel">
+  <div class="panel-header">
+    <span class="panel-title">Local sites</span>
+    <div class="panel-header-btns">
+      <button class="ph-btn" title="History">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <circle cx="12" cy="12" r="10"/>
+          <path d="M12 6v6l4 2" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button class="ph-btn" title="Collapse panel">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <path stroke-linecap="round" d="M15 18l-6-6 6-6"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+  <div class="site-list" id="siteList"></div>
+  <div class="panel-footer" id="runningCount">0 sites running</div>
+</div>
+
+<!-- ── Detail panel ── -->
+<main class="detail-panel">
+
+  <!-- empty state -->
+  <div class="detail-empty" id="detailEmpty">
+    <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.2">
+      <rect x="2" y="3" width="8" height="8" rx="1.5"/>
+      <rect x="14" y="3" width="8" height="8" rx="1.5"/>
+      <rect x="2" y="15" width="8" height="8" rx="1.5"/>
+      <rect x="14" y="15" width="8" height="8" rx="1.5"/>
+    </svg>
+    <p>Select a site to view details</p>
+    <small>or click + to create a new one</small>
+  </div>
+
+  <!-- site detail view -->
+  <div id="detailView">
+
+    <!-- Header -->
+    <div class="dv-header">
+      <div class="dv-title-row">
+        <span class="dv-site-name" id="dvName"></span>
+        <button class="dv-more" id="moreBtn">•••</button>
+      </div>
+      <div class="dv-header-right">
+        <span class="dv-last-started" id="dvStatus"></span>
+        <button class="dv-toggle-btn" id="toggleBtn">
+          <svg id="toggleIcon" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" width="14" height="14">
+            <polygon points="5,3 19,12 5,21" fill="currentColor" stroke="none"/>
+          </svg>
+          <span id="toggleLabel">Start site</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Quick links -->
+    <div class="dv-quicklinks">
+      <button class="dv-qlink" id="folderBtn">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+        </svg>
+        Site folder
+      </button>
+      <button class="dv-qlink" id="shellBtn">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+        Site shell
+      </button>
+    </div>
+
+    <!-- Tabs + action buttons row -->
+    <div class="dv-tabs-row">
+      <div class="dv-tabs">
+        <button class="dv-tab active" data-tab="overview">Overview</button>
+        <button class="dv-tab" data-tab="database">Database</button>
+        <button class="dv-tab" data-tab="backups">Backups</button>
+        <button class="dv-tab" data-tab="tools">Tools</button>
+      </div>
+      <div class="dv-tab-actions">
+        <button class="btn-wp-admin" id="wpAdminBtn">WP Admin</button>
+        <button class="btn-open-site" id="openSiteBtn">
+          Open site
+          <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2.5">
+            <path stroke-linecap="round" d="M9 18l6-6-6-6"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Tab content -->
+    <div class="tab-content">
+
+      <!-- Overview -->
+      <div class="tab-pane active" id="tab-overview">
+        <div class="ov-row">
+          <span class="ov-label">Site domain</span>
+          <div class="ov-value">
+            <span id="ov-domain"></span>
+            <button class="ov-link">Change</button>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">SSL</span>
+          <div class="ov-value">
+            <span id="ov-ssl"></span>
+            <button class="ov-link">Trust</button>
+            <span class="ov-info">i</span>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Web server</span>
+          <div class="ov-value">
+            <button class="ov-select">
+              <span id="ov-webserver">nginx</span>
+              <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+                <path stroke-linecap="round" d="M19 9l-7 7-7-7"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">PHP version</span>
+          <div class="ov-value">
+            <button class="ov-select">
+              <span id="ov-php"></span>
+              <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+                <path stroke-linecap="round" d="M19 9l-7 7-7-7"/>
+              </svg>
+            </button>
+            <button class="ov-link">Update</button>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Database</span>
+          <div class="ov-value"><span id="ov-db"></span></div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">One-click admin</span>
+          <div class="ov-value" style="gap:10px;">
+            <label class="toggle">
+              <input type="checkbox" id="ov-oneclick">
+              <span class="toggle-track"></span>
+              <span class="toggle-thumb"></span>
+            </label>
+            <button class="ov-select">
+              Select admin
+              <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+                <path stroke-linecap="round" d="M19 9l-7 7-7-7"/>
+              </svg>
+            </button>
+            <span class="ov-info">i</span>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">WordPress version</span>
+          <div class="ov-value"><span id="ov-wp">—</span></div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Multisite</span>
+          <div class="ov-value">No</div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Xdebug</span>
+          <div class="ov-value" style="gap:10px;">
+            <label class="toggle" id="xdebug-toggle-ov">
+              <input type="checkbox" id="ov-xdebug">
+              <span class="toggle-track"></span>
+              <span class="toggle-thumb"></span>
+            </label>
+            <span class="ov-info">i</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Database -->
+      <div class="tab-pane" id="tab-database">
+        <div class="db-body">
+          <div class="db-title">Connection info</div>
+          <div class="db-grid">
+            <span class="db-label">Database</span><span class="db-val" id="db-name">—</span>
+            <span class="db-label">User</span><span class="db-val">wp</span>
+            <span class="db-label">Password</span><span class="db-val">wp</span>
+            <span class="db-label">Host</span><span class="db-val">127.0.0.1</span>
+            <span class="db-label">Version</span><span class="db-val" id="db-ver">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Backups -->
+      <div class="tab-pane" id="tab-backups">
+        <div style="padding:40px 28px;color:#9ca3af;font-size:13px;">Backups — coming soon</div>
+      </div>
+
+      <!-- Tools -->
+      <div class="tab-pane" id="tab-tools">
+        <div class="ov-row">
+          <span class="ov-label">Xdebug</span>
+          <div class="ov-value" style="gap:10px;">
+            <label class="toggle" id="xdebug-toggle-tools">
+              <input type="checkbox" id="tools-xdebug">
+              <span class="toggle-track"></span>
+              <span class="toggle-thumb"></span>
+            </label>
+            <span class="ov-info">i</span>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Mailpit (email)</span>
+          <div class="ov-value">
+            <button class="ov-link" id="mailpitBtn">Open Mailpit</button>
+          </div>
+        </div>
+        <div class="ov-row">
+          <span class="ov-label">Adminer (DB)</span>
+          <div class="ov-value">
+            <button class="ov-link" id="adminerBtn">Open Adminer</button>
+          </div>
+        </div>
+      </div>
+    </div><!-- /tab-content -->
+
+    <!-- Footer -->
+    <div class="dv-footer">
+      <div class="live-link-row">
+        <span class="live-dot"></span>
+        <span>Live Link</span>
+        <button class="live-enable">Enable</button>
+      </div>
+      <button class="footer-btn">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke-linecap="round"/>
+          <polyline points="7 10 12 15 17 10"/>
+          <line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+        Pull
+      </button>
+      <button class="footer-btn">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke-linecap="round"/>
+          <polyline points="17 8 12 3 7 8"/>
+          <line x1="12" y1="3" x2="12" y2="15"/>
+        </svg>
+        Push
+      </button>
+    </div>
+
+  </div><!-- /detailView -->
+</main>
+
+<!-- ── Create site modal ── -->
+<div class="modal-bg" id="createModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Create a new site</h2>
+      <button class="modal-x" id="closeModal">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <path stroke-linecap="round" d="M6 18L18 6M6 6l12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <form id="createForm" autocomplete="off">
+        <div class="fg">
+          <label>Site name</label>
+          <input id="f-name" placeholder="my-blog" required />
+        </div>
+        <div class="fg-row">
+          <div class="fg">
+            <label>PHP version</label>
+            <input id="f-php" placeholder="8.5.7" />
+          </div>
+          <div class="fg">
+            <label>Site title</label>
+            <input id="f-title" placeholder="My Blog" />
+          </div>
+        </div>
+        <div class="fg-row">
+          <div class="fg">
+            <label>Admin user</label>
+            <input id="f-admin" value="admin" />
+          </div>
+          <div class="fg">
+            <label>Admin password</label>
+            <input id="f-pass" value="password" />
+          </div>
+        </div>
+        <div class="fg">
+          <label>Admin email</label>
+          <input id="f-email" type="email" value="admin@example.local" />
         </div>
       </form>
-      <div id="list"></div>
-    </main>
-    <div id="toast"></div>
-    <script src="app.js"></script>
-  </body>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-cancel" id="cancelCreate">Cancel</button>
+      <button class="btn-submit" id="submitCreate">Create site</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Context menu ── -->
+<div class="ctx" id="ctxMenu">
+  <div class="ctx-item" id="ctxClone">Clone site</div>
+  <div class="ctx-item" id="ctxExport">Export site</div>
+  <div class="ctx-item red" id="ctxDelete">Delete site</div>
+</div>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
 </html>

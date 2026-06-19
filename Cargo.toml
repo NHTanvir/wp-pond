@@ -53,6 +53,7 @@ tauri-build = "2"
 hyper = "1"
 pingora = "0.8"
 tokio-process-tools = "0.11"
+open = "5"
 
 [profile.release]
 strip = true

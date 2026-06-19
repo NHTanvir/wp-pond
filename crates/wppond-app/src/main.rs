@@ -133,6 +133,42 @@ async fn enable_adminer(
     ops::enable_adminer(&s, site_id).await
 }
 
+#[tauri::command]
+fn open_url(url: String) -> Result<(), CmdError> {
+    open::that(&url).map_err(|e| CmdError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+async fn open_folder(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    let site = wppond_store::repo::sites::get_site(&s.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let path = s.paths.site_app(&site.name);
+    open::that(path).map_err(|e| CmdError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+async fn open_shell(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    let site = wppond_store::repo::sites::get_site(&s.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let path = s.paths.site_app(&site.name);
+    std::process::Command::new("cmd")
+        .arg("/k")
+        .arg("cd")
+        .arg("/d")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| CmdError::Internal(e.to_string()))?;
+    Ok(())
+}
+
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
@@ -155,7 +191,10 @@ fn main() {
             clone_site,
             start_mailpit,
             stop_mailpit,
-            enable_adminer
+            enable_adminer,
+            open_url,
+            open_folder,
+            open_shell
         ])
         .run(tauri::generate_context!())
         .expect("error while running WP Pond");
