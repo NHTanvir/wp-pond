@@ -681,8 +681,67 @@
         <div class="fg-row">
           <div class="fg">
             <label>PHP version</label>
-            <input id="f-php" placeholder="8.5.7" />
+            <input id="f-php" placeholder="8.5.5" list="php-versions-list" autocomplete="off" />
+            <datalist id="php-versions-list">
+              <option value="8.5.5"/>
+              <option value="8.5.4"/>
+              <option value="8.4.20"/>
+              <option value="8.4.19"/>
+              <option value="8.4.18"/>
+              <option value="8.4.17"/>
+              <option value="8.4.16"/>
+              <option value="8.4.15"/>
+              <option value="8.4.14"/>
+              <option value="8.4.13"/>
+              <option value="8.4.12"/>
+              <option value="8.4.11"/>
+              <option value="8.4.10"/>
+              <option value="8.4.8"/>
+              <option value="8.4.6"/>
+              <option value="8.4.5"/>
+              <option value="8.4.4"/>
+              <option value="8.3.30"/>
+              <option value="8.3.29"/>
+              <option value="8.3.9"/>
+            </datalist>
           </div>
+          <div class="fg">
+            <label>WordPress version</label>
+            <input id="f-wp" placeholder="latest" list="wp-versions-list" autocomplete="off" />
+            <datalist id="wp-versions-list">
+              <option value="latest"/>
+              <option value="6.8.1"/>
+              <option value="6.8"/>
+              <option value="6.7.2"/>
+              <option value="6.7.1"/>
+              <option value="6.7"/>
+              <option value="6.6.2"/>
+              <option value="6.5.5"/>
+              <option value="6.4.3"/>
+              <option value="6.3.4"/>
+              <option value="6.0.9"/>
+              <option value="5.9.10"/>
+              <option value="5.8.10"/>
+              <option value="5.7.12"/>
+              <option value="5.6.14"/>
+              <option value="5.5.14"/>
+              <option value="5.4.15"/>
+              <option value="5.3.18"/>
+              <option value="5.2.21"/>
+              <option value="5.1.19"/>
+              <option value="5.0.21"/>
+              <option value="4.9.26"/>
+              <option value="4.8.25"/>
+              <option value="4.0"/>
+              <option value="3.5"/>
+              <option value="2.0"/>
+              <option value="1.5"/>
+              <option value="1.2"/>
+              <option value="1.0.1"/>
+            </datalist>
+          </div>
+        </div>
+        <div class="fg-row">
           <div class="fg">
             <label>Site title</label>
             <input id="f-title" placeholder="My Blog" />

@@ -1,12 +1,36 @@
 {
   "schema": 1,
-  "note": "Pinned bundled-runtime download manifest (Windows x64). sha256 values are captured from a known-good fetch before shipping; empty means unverified (rolling artifacts). Mirrors wppond_runtime::Manifest::embedded().",
+  "note": "Pinned bundled-runtime download manifest (Windows x64). sha256 values are captured from a known-good fetch before shipping; empty means unverified (rolling artifacts). Mirrors wppond_runtime::Manifest::embedded(). For PHP, any 8.x version may also be fetched dynamically via the static-php.dev CDN pattern.",
   "specs": [
     {
       "tool": "Php",
-      "version": "8.5.7",
+      "version": "8.5.5",
       "platform": "WindowsX64",
-      "url": "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.7-cli-win.zip",
+      "url": "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.5-cli-win.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": null,
+      "exe_rel": "php-cgi.exe",
+      "license_files": ["LICENSE"]
+    },
+    {
+      "tool": "Php",
+      "version": "8.4.20",
+      "platform": "WindowsX64",
+      "url": "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.4.20-cli-win.zip",
+      "sha256": "",
+      "size": null,
+      "kind": "Zip",
+      "strip_prefix": null,
+      "exe_rel": "php-cgi.exe",
+      "license_files": ["LICENSE"]
+    },
+    {
+      "tool": "Php",
+      "version": "8.3.30",
+      "platform": "WindowsX64",
+      "url": "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.3.30-cli-win.zip",
       "sha256": "",
       "size": null,
       "kind": "Zip",

@@ -6,7 +6,7 @@ fn sample() -> NewSite {
         name: "demo".into(),
         domain: "demo.local".into(),
         path: "D:/wppond/data/sites/demo".into(),
-        php_version: "8.5.7".into(),
+        php_version: "8.5.5".into(),
         web_server: "nginx".into(),
         db_version: "11.8.8".into(),
         db_name: "demo".into(),

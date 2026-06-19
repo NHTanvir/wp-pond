@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn create_and_list_blueprints() {
         let db = Db::open_in_memory().unwrap();
-        create_blueprint(&db, "default", "8.5.7", "latest", "[]", "{}").unwrap();
+        create_blueprint(&db, "default", "8.5.5", "latest", "[]", "{}").unwrap();
         let bps = list_blueprints(&db).unwrap();
         assert_eq!(bps.len(), 1);
         assert_eq!(bps[0].name, "default");

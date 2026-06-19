@@ -33,7 +33,7 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             router_mode: RouterMode::SiteDomains,
-            default_php: "8.5.7".into(),
+            default_php: "8.5.5".into(),
             default_mariadb: "11.8.8".into(),
             default_nginx: "1.30.2".into(),
             mailpit_smtp_port: 1025,

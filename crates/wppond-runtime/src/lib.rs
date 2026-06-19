@@ -129,10 +129,29 @@ impl Manifest {
             };
         Manifest {
             specs: vec![
+                // PHP 8.5 (latest stable)
                 spec(
                     Tool::Php,
-                    "8.5.7",
-                    "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.7-cli-win.zip",
+                    "8.5.5",
+                    "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.5-cli-win.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php-cgi.exe",
+                ),
+                // PHP 8.4
+                spec(
+                    Tool::Php,
+                    "8.4.20",
+                    "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.4.20-cli-win.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php-cgi.exe",
+                ),
+                // PHP 8.3
+                spec(
+                    Tool::Php,
+                    "8.3.30",
+                    "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.3.30-cli-win.zip",
                     ArchiveKind::Zip,
                     None,
                     "php-cgi.exe",
@@ -178,6 +197,28 @@ impl Manifest {
     }
 }
 
+/// Build a dynamic ToolSpec for PHP from the static-php.dev URL pattern.
+/// Returns `None` if the tool is not PHP (other tools require manifest entries).
+fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
+    if tool != Tool::Php || platform != Platform::WindowsX64 {
+        return None;
+    }
+    Some(ToolSpec {
+        tool,
+        version: version.to_string(),
+        platform,
+        url: format!(
+            "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
+        ),
+        sha256: String::new(),
+        size: None,
+        kind: ArchiveKind::Zip,
+        strip_prefix: None,
+        exe_rel: "php-cgi.exe".to_string(),
+        license_files: Vec::new(),
+    })
+}
+
 /// Acquires and caches bundled runtimes under `<data>/runtimes/<tool>/<version>`.
 pub struct RuntimeManager {
     manifest: Manifest,
@@ -200,10 +241,14 @@ impl RuntimeManager {
     }
 
     /// Path to an already-installed tool, if its `.complete` sentinel is present.
+    /// For PHP, falls back to the dynamic-URL spec if the version is not in the manifest.
     pub fn resolve(&self, tool: Tool, ver: &str) -> Option<PathBuf> {
-        let spec = self.manifest.find(tool, ver, Platform::WindowsX64)?;
-        if self.resolver.is_installed(spec) {
-            Some(self.resolver.exe_path(spec))
+        let spec = match self.manifest.find(tool, ver, Platform::WindowsX64) {
+            Some(s) => s.clone(),
+            None => dynamic_php_spec(tool, ver, Platform::WindowsX64)?,
+        };
+        if self.resolver.is_installed(&spec) {
+            Some(self.resolver.exe_path(&spec))
         } else {
             None
         }
@@ -269,6 +314,8 @@ impl RuntimeManager {
     /// Ensure `tool@ver` is installed: download → verify → extract → atomically
     /// install (idempotent via the `.complete` sentinel). Blocking; call from a
     /// background thread (e.g. `tokio::task::spawn_blocking`).
+    /// For PHP the user may supply any version string; if it is not in the manifest
+    /// a dynamic URL is constructed from the static-php.dev CDN pattern.
     pub fn ensure(
         &self,
         tool: Tool,
@@ -276,11 +323,11 @@ impl RuntimeManager {
         platform: Platform,
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, RuntimeError> {
-        let spec = self
-            .manifest
-            .find(tool, ver, platform)
-            .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?
-            .clone();
+        let spec = match self.manifest.find(tool, ver, platform) {
+            Some(s) => s.clone(),
+            None => dynamic_php_spec(tool, ver, platform)
+                .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?,
+        };
         if self.resolver.is_installed(&spec) {
             return Ok(self.resolver.exe_path(&spec));
         }
@@ -336,7 +383,7 @@ mod tests {
     #[test]
     fn manifest_has_windows_specs() {
         let m = Manifest::embedded();
-        let php = m.find(Tool::Php, "8.5.7", Platform::WindowsX64).unwrap();
+        let php = m.find(Tool::Php, "8.5.5", Platform::WindowsX64).unwrap();
         assert_eq!(php.exe_rel, "php-cgi.exe"); // never php-fpm on Windows
         assert!(m
             .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)

@@ -257,6 +257,7 @@ document.getElementById('submitCreate').addEventListener('click', async () => {
     const opts = {
       name: nameVal,
       phpVersion: document.getElementById('f-php').value.trim() || null,
+      wpVersion: document.getElementById('f-wp').value.trim() || null,
       title: document.getElementById('f-title').value.trim() || nameVal,
       adminUser: document.getElementById('f-admin').value,
       adminPassword: document.getElementById('f-pass').value,

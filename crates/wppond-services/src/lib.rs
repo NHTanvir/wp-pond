@@ -317,7 +317,7 @@ mod tests {
             slug: "demo".into(),
             domain: "demo.local".into(),
             site_root: PathBuf::from("D:\\wppond\\data\\sites\\demo"),
-            php_version: "8.5.7".into(),
+            php_version: "8.5.5".into(),
             db_version: "11.8.8".into(),
             db_name: "demo".into(),
             db_user: "wp".into(),
