@@ -13,8 +13,32 @@ use crate::state::AppState;
 pub fn list_sites(state: &AppState) -> CmdResult<Vec<SiteDto>> {
     Ok(repo::sites::list_sites(&state.db)?
         .iter()
-        .map(SiteDto::from)
+        .map(|s| {
+            let mut dto = SiteDto::from(s);
+            dto.wp_version = read_wp_version(&state.paths.site_app(&s.name));
+            dto
+        })
         .collect())
+}
+
+fn read_wp_version(site_app: &std::path::Path) -> String {
+    let content = match std::fs::read_to_string(site_app.join("wp-includes").join("version.php")) {
+        Ok(c) => c,
+        Err(_) => return "\u{2014}".to_string(),
+    };
+    content
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            if !line.starts_with("$wp_version") {
+                return None;
+            }
+            let s = line.find('\'')?;
+            let rest = &line[s + 1..];
+            let e = rest.find('\'')?;
+            Some(rest[..e].to_string())
+        })
+        .unwrap_or_else(|| "\u{2014}".to_string())
 }
 
 pub fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
@@ -431,6 +455,74 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         http_port: site.http_port,
         mariadb_port: site.http_port.wrapping_add(2000),
         php_port: site.http_port.wrapping_add(1000),
+    }
+}
+
+/// Change a site's PHP version. Downloads the new PHP binary if needed,
+/// stops the site (if running), updates the DB, then restarts it.
+pub async fn change_php_version(
+    state: &AppState,
+    id: i64,
+    version: &str,
+) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let new_ver = wppond_runtime::normalize_php_version(version).to_string();
+
+    // Ensure the binary is available before touching the running site.
+    state.runtime.ensure(
+        wppond_runtime::Tool::Php,
+        &new_ver,
+        wppond_runtime::Platform::WindowsX64,
+        |_, _| {},
+    )?;
+
+    let was_running = site.status == wppond_store::SiteStatus::Running;
+    if was_running {
+        let rt = SiteRuntime::new(build_site_spec(state, &site));
+        rt.stop(&state.supervisor).await?;
+    }
+
+    repo::sites::update_php_version(&state.db, id, &new_ver)?;
+
+    if was_running {
+        let updated = repo::sites::get_site(&state.db, id)?.unwrap();
+        let bins = resolve_binaries(state, &updated);
+        let rt = SiteRuntime::new(build_site_spec(state, &updated));
+        if let Err(e) = rt.start(&state.supervisor, &bins).await {
+            let _ = repo::sites::update_site_status(&state.db, id, SiteStatus::Error);
+            return Err(e.into());
+        }
+        repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+    }
+
+    let final_site = repo::sites::get_site(&state.db, id)?.unwrap();
+    let mut dto = SiteDto::from(&final_site);
+    dto.wp_version = read_wp_version(&state.paths.site_app(&final_site.name));
+    Ok(dto)
+}
+
+/// Install the local CA into the Windows trust store via the privileged helper.
+pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
+    let ca_cert = state.tls_paths.ca_cert();
+    let out = tokio::process::Command::new(helper_exe())
+        .args([
+            "install-ca",
+            "--cert-path",
+            &ca_cert.to_string_lossy(),
+            "--friendly-name",
+            "WP Pond Development CA",
+        ])
+        .output()
+        .await
+        .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(CmdError::ElevationRequired(format!(
+            "CA trust failed (run WP Pond as administrator once): {}",
+            String::from_utf8_lossy(&out.stderr)
+        )))
     }
 }
 

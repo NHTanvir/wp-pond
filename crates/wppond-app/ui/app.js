@@ -98,6 +98,7 @@ function renderDetail() {
   document.getElementById('ov-webserver').textContent = s.webServer || 'nginx';
   document.getElementById('ov-php').textContent = s.phpVersion;
   document.getElementById('ov-db').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+  document.getElementById('ov-wp').textContent = s.wpVersion || '—';
   const xdOn = !!s.xdebugEnabled;
   document.getElementById('ov-xdebug').checked = xdOn;
   document.getElementById('tools-xdebug').checked = xdOn;
@@ -275,6 +276,51 @@ document.getElementById('submitCreate').addEventListener('click', async () => {
     btn.disabled = false;
     btn.textContent = 'Create site';
   }
+});
+
+// ── PHP version change ──
+document.getElementById('ovPhpBtn').addEventListener('click', () => {
+  if (!sel) return;
+  const v = prompt('Enter new PHP version (e.g. 8.5.5, 7.4.33, 5.6.40):', sel.phpVersion);
+  if (!v || !v.trim()) return;
+  changePhp(v.trim());
+});
+document.getElementById('ovPhpUpdate').addEventListener('click', () => {
+  if (!sel) return;
+  const v = prompt('Enter PHP version to switch to:', sel.phpVersion);
+  if (!v || !v.trim()) return;
+  changePhp(v.trim());
+});
+
+async function changePhp(version) {
+  try {
+    toast('Switching PHP to ' + version + '…');
+    const updated = await call('change_php_version', { id: sel.id, version });
+    patchSite(updated);
+    toast('PHP switched to ' + updated.phpVersion);
+  } catch (_) {}
+}
+
+// ── SSL trust ──
+document.getElementById('ovTrustBtn').addEventListener('click', async () => {
+  try {
+    toast('Installing CA certificate…');
+    await call('trust_ssl', {});
+    toast('CA certificate trusted — browser restart may be needed');
+  } catch (_) {}
+});
+
+// ── Web server (nginx only — informational) ──
+document.getElementById('ovWebserverBtn').addEventListener('click', () => {
+  toast('Only nginx is supported as web server');
+});
+
+// ── One-click admin toggle ──
+document.getElementById('ov-oneclick').addEventListener('change', e => {
+  if (!sel) { e.target.checked = false; return; }
+  const on = e.target.checked;
+  sel.oneclickEnabled = on;
+  toast('One-click admin ' + (on ? 'enabled' : 'disabled'));
 });
 
 // ── Helpers ──

@@ -134,6 +134,22 @@ async fn enable_adminer(
 }
 
 #[tauri::command]
+async fn change_php_version(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    version: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::change_php_version(&s, id, &version).await
+}
+
+#[tauri::command]
+async fn trust_ssl(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+    let s = state.lock().await;
+    ops::trust_ssl(&s).await
+}
+
+#[tauri::command]
 fn open_url(url: String) -> Result<(), CmdError> {
     open::that(&url).map_err(|e| CmdError::Internal(e.to_string()))
 }
@@ -192,6 +208,8 @@ fn main() {
             start_mailpit,
             stop_mailpit,
             enable_adminer,
+            change_php_version,
+            trust_ssl,
             open_url,
             open_folder,
             open_shell

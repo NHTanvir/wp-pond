@@ -103,6 +103,16 @@ pub fn set_xdebug(db: &Db, id: i64, on: bool) -> Result<()> {
     })
 }
 
+pub fn update_php_version(db: &Db, id: i64, php_version: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET php_version=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, php_version],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn delete_site(db: &Db, id: i64) -> Result<()> {
     db.with_conn(|c| {
         c.execute("DELETE FROM sites WHERE id=?1", [id])?;
