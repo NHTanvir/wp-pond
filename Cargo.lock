@@ -4198,6 +4198,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -5527,8 +5528,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "tokio",
  "wppond-core",
+ "wppond-provision",
+ "wppond-router",
+ "wppond-runtime",
+ "wppond-services",
  "wppond-store",
+ "wppond-supervisor",
+ "wppond-tls",
 ]
 
 [[package]]

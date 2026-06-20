@@ -15,5 +15,12 @@ path = "src/main.rs"
 [dependencies]
 wppond-core.workspace = true
 wppond-store.workspace = true
+wppond-runtime.workspace = true
+wppond-services.workspace = true
+wppond-provision.workspace = true
+wppond-tls.workspace = true
+wppond-supervisor.workspace = true
+wppond-router.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+tokio = { workspace = true, features = ["full"] }

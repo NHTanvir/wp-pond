@@ -11,6 +11,20 @@ pub const WP_VERSION_CHECK: &str = "https://api.wordpress.org/core/version-check
 pub const WP_STABLE_CHECK: &str = "https://api.wordpress.org/core/stable-check/1.0/";
 pub const WP_SALT_API: &str = "https://api.wordpress.org/secret-key/1.1/salt/";
 
+/// The current WordPress stable release. WP-CLI `--version=latest` queries
+/// `api.wordpress.org` which may be blocked; normalizing to an explicit version
+/// lets WP-CLI download directly from `wordpress.org` without the API call.
+pub const WP_PINNED_LATEST: &str = "6.8.2";
+
+/// Map user-friendly WP version strings to canonical values.
+/// "latest" becomes a pinned explicit version to avoid api.wordpress.org queries.
+pub fn normalize_wp_version(v: &str) -> &str {
+    match v {
+        "latest" | "" => WP_PINNED_LATEST,
+        _ => v,
+    }
+}
+
 /// Versioned core download — host is `wordpress.org` (not `downloads.wordpress.org`).
 pub fn versioned_zip_url(ver: &str) -> String {
     format!("https://wordpress.org/wordpress-{ver}.zip")
@@ -105,7 +119,7 @@ pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
     let mut seq = Vec::new();
 
     // 1. core download
-    let mut dl = vec!["core".to_string(), "download".to_string()];
+    let mut dl = vec!["core".to_string(), "download".to_string(), "--force".to_string()];
     if spec.wp_version != "latest" {
         dl.push(format!("--version={}", spec.wp_version));
     }
@@ -125,12 +139,10 @@ pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
         &format!("--dbhost={}", spec.db_host),
         &format!("--dbprefix={}", spec.db_prefix),
         "--skip-check",
+        "--force",
     ]));
 
-    // 3. db create
-    seq.push(wp.args(&["db", "create"]));
-
-    // 4. core install
+    // 3. core install (db was already created by provision_mariadb with root credentials)
     seq.push(wp.args(&[
         "core",
         "install",
@@ -155,14 +167,22 @@ pub struct Provisioner {
     php_bin: PathBuf,
     wp_phar: PathBuf,
     cache_dir: PathBuf,
+    /// MariaDB `bin/` directory — prepended to PATH so WP-CLI can invoke `mysql`/`mariadb`.
+    mariadb_bin_dir: PathBuf,
 }
 
 impl Provisioner {
-    pub fn new(php_bin: PathBuf, wp_phar: PathBuf, cache_dir: PathBuf) -> Self {
+    pub fn new(
+        php_bin: PathBuf,
+        wp_phar: PathBuf,
+        cache_dir: PathBuf,
+        mariadb_bin_dir: PathBuf,
+    ) -> Self {
         Self {
             php_bin,
             wp_phar,
             cache_dir,
+            mariadb_bin_dir,
         }
     }
 
@@ -175,7 +195,6 @@ impl Provisioner {
         let steps = [
             ProvisionStep::Download,
             ProvisionStep::Config,
-            ProvisionStep::DbCreate,
             ProvisionStep::CoreInstall,
         ];
         for (i, args) in provisioning_sequence(spec, &wp).iter().enumerate() {
@@ -225,21 +244,28 @@ impl Provisioner {
     }
 
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
+    /// MariaDB's bin dir is prepended to PATH so WP-CLI can find `mysql`/`mariadb`.
     async fn run_wp(&self, args: &[String], cwd: &Path) -> Result<(), (i32, String)> {
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{};{}", self.mariadb_bin_dir.to_string_lossy(), base_path);
+        // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
+        let mut full_args = vec!["-d".to_string(), "memory_limit=-1".to_string()];
+        full_args.extend_from_slice(args);
         let out = tokio::process::Command::new(&self.php_bin)
-            .args(args)
+            .args(&full_args)
             .current_dir(cwd)
             .env("XDEBUG_MODE", "off")
+            .env("PATH", &new_path)
             .output()
             .await
             .map_err(|e| (-1, e.to_string()))?;
         if out.status.success() {
             Ok(())
         } else {
-            Err((
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ))
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{}{}", stdout, stderr);
+            Err((out.status.code().unwrap_or(-1), combined))
         }
     }
 }
@@ -286,13 +312,14 @@ mod tests {
         let webroot = PathBuf::from("D:\\sites\\demo\\app");
         let wp = WpCli::new(&php, &phar, &webroot);
         let seq = provisioning_sequence(&spec(), &wp);
-        assert_eq!(seq.len(), 4);
+        assert_eq!(seq.len(), 3);
         assert!(seq[0].iter().any(|a| a == "download"));
+        assert!(seq[0].iter().any(|a| a == "--force"));
         assert!(seq[0].iter().any(|a| a == "--locale=en_US"));
         assert!(seq[1].iter().any(|a| a == "--dbhost=127.0.0.1:13306")); // never localhost
         assert!(seq[1].iter().any(|a| a == "--skip-check"));
-        assert!(seq[2] == wp.args(&["db", "create"]));
-        assert!(seq[3].iter().any(|a| a == "--url=https://demo.local"));
+        assert!(seq[1].iter().any(|a| a == "--force"));
+        assert!(seq[2].iter().any(|a| a == "--url=https://demo.local"));
         // every call is path-scoped and color-free
         for call in &seq {
             assert!(call.iter().any(|a| a.starts_with("--path=")));

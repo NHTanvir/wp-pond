@@ -215,10 +215,10 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     )
     .map_err(|_| CmdError::PortBusy)?;
 
-    let php_version = opts
-        .php_version
-        .clone()
-        .unwrap_or_else(|| state.config.default_php.clone());
+    let php_version = wppond_runtime::normalize_php_version(
+        opts.php_version.as_deref().unwrap_or(&state.config.default_php),
+    )
+    .to_string();
     let site_root = state.paths.site_dir(&name);
     let new = NewSite {
         name: name.clone(),
@@ -261,6 +261,33 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
             .runtime
             .ensure(wppond_runtime::Tool::WpCli, "2.12.0", platform, |_, _| {})?;
 
+    // Normalize WP version early so the pre-download and provisioning use the same value.
+    let wp_version = wppond_provision::normalize_wp_version(
+        opts.wp_version.as_deref().unwrap_or("latest"),
+    )
+    .to_string();
+
+    // Pre-download WordPress archive into WP-CLI's local cache (avoids PHP curl timeout).
+    let wp_cli_cache = std::env::var("WP_CLI_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            home.join(".wp-cli").join("cache")
+        });
+    let wp_core_cache = wp_cli_cache.join("core");
+    std::fs::create_dir_all(&wp_core_cache)
+        .map_err(|e| CmdError::Internal(e.to_string()))?;
+    // WP-CLI caches zips as wordpress-{version}-{locale}.zip (not .tar.gz).
+    let wp_cache_file = wp_core_cache.join(format!("wordpress-{wp_version}-en_US.zip"));
+    if !wp_cache_file.exists() {
+        let wp_url = format!("https://wordpress.org/wordpress-{wp_version}.zip");
+        wppond_runtime::download::download_to(&wp_url, &wp_cache_file, |_, _| {})
+            .map_err(|e| CmdError::Internal(format!("WordPress download failed: {e}")))?;
+    }
+
     // 3. Render config and start MariaDB -> php-cgi -> nginx.
     let bins = resolve_binaries(state, &site);
     let svc = build_site_spec(state, &site);
@@ -269,16 +296,18 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
         .await?;
 
     // 4. Provision WordPress via the bundled WP-CLI.
+    let mariadb_bin_dir = state.paths.mariadb_dir(&site.db_version).join("bin");
     let prov = wppond_provision::Provisioner::new(
         state.paths.php_dir(&site.php_version).join("php.exe"),
         wp_phar,
         state.paths.downloads_dir(),
+        mariadb_bin_dir,
     );
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.clone(),
         url: format!("https://{domain}"),
         site_path: state.paths.site_app(&name),
-        wp_version: opts.wp_version.clone().unwrap_or_else(|| "latest".into()),
+        wp_version,
         locale: None,
         db_name: site.db_name.clone(),
         db_user: "wp".into(),
@@ -382,7 +411,7 @@ fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     Binaries {
         mariadbd: mariadb.join("bin").join("mariadbd.exe"),
         mariadb_install_db: mariadb.join("bin").join("mariadb-install-db.exe"),
-        php_cgi: php.join("php-cgi.exe"),
+        php_cgi: php.join("php.exe"),
         nginx: nginx.join("nginx.exe"),
     }
 }

@@ -1,5 +1,5 @@
 //! Per-site service configuration and lifecycle: render config, provision, and
-//! drive MariaDB → php-cgi → nginx. PHP runs as `php-cgi.exe` FastCGI workers
+//! drive MariaDB → php-cgi → nginx. PHP runs as `php.exe` in FastCGI mode (-b)
 //! (no php-fpm on Windows). Config generation is implemented; lifecycle
 //! orchestration lands with the supervisor (Phase 1). See plan §5.
 #![allow(dead_code, unused_variables)]
@@ -69,19 +69,22 @@ impl SiteRuntime {
         Self { spec }
     }
 
-    /// Write all per-site config files under `<site_root>/conf`.
-    pub fn render_all_config(&self) -> Result<(), ServiceError> {
+    /// Write all per-site config files under `<site_root>/conf` and `<site_root>/app`.
+    pub fn render_all_config(&self, bins: &Binaries) -> Result<(), ServiceError> {
         let conf = self.spec.site_root.join("conf");
+        let app  = self.spec.site_root.join("app");
         std::fs::create_dir_all(conf.join("nginx"))?;
         std::fs::create_dir_all(conf.join("php"))?;
         std::fs::create_dir_all(conf.join("mariadb"))?;
+        std::fs::create_dir_all(&app)?;
         std::fs::write(
             conf.join("nginx").join("site.conf"),
             config::render_nginx_site(&self.spec),
         )?;
+        let php_install_dir = bins.php_cgi.parent();
         std::fs::write(
             conf.join("php").join("php.ini"),
-            config::render_php_ini(&self.spec),
+            config::render_php_ini(&self.spec, php_install_dir),
         )?;
         std::fs::write(
             conf.join("php").join("xdebug.ini"),
@@ -90,6 +93,11 @@ impl SiteRuntime {
         std::fs::write(
             conf.join("mariadb").join("my.cnf"),
             config::render_my_cnf(&self.spec),
+        )?;
+        // WordPress URL-routing script for PHP's built-in server.
+        std::fs::write(
+            app.join("router.php"),
+            config::render_wp_router(),
         )?;
         Ok(())
     }
@@ -106,11 +114,77 @@ impl SiteRuntime {
         sup: &wppond_supervisor::Supervisor,
         bins: &Binaries,
     ) -> Result<(), ServiceError> {
-        self.render_all_config()?;
+        self.render_all_config(bins)?;
+        if self.needs_datadir_init() {
+            self.init_mariadb_datadir(bins).await?;
+        }
         for spec in build_service_specs(&self.spec, bins) {
             sup.start(spec)
                 .await
                 .map_err(|e| ServiceError::Other(e.to_string()))?;
+        }
+        // After MariaDB is running, create the site DB and WordPress user.
+        self.provision_mariadb(bins).await?;
+        Ok(())
+    }
+
+    /// Run `mariadb-install-db` to bootstrap a fresh MariaDB data directory.
+    /// On Windows the bundled `mariadb-install-db.exe` accepts only `--datadir`
+    /// (forward-slashed); `--basedir` is auto-detected from the exe location.
+    async fn init_mariadb_datadir(&self, bins: &Binaries) -> Result<(), ServiceError> {
+        let datadir = self.spec.site_root.join("db");
+        // Remove any partial state from a previous failed init attempt.
+        if datadir.exists() {
+            std::fs::remove_dir_all(&datadir)?;
+        }
+        std::fs::create_dir_all(&datadir)?;
+        let install_db = bins.mariadbd.parent()
+            .map(|p| p.join("mariadb-install-db.exe"))
+            .unwrap_or_else(|| PathBuf::from("mariadb-install-db.exe"));
+        let status = tokio::process::Command::new(&install_db)
+            .arg(format!("--datadir={}", fwd(&datadir)))
+            .status()
+            .await
+            .map_err(|e| ServiceError::Other(format!("mariadb-install-db: {e}")))?;
+        if !status.success() {
+            return Err(ServiceError::Other(format!(
+                "mariadb-install-db exited with code {:?}",
+                status.code()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Connect to the running MariaDB and create the site database + user.
+    async fn provision_mariadb(&self, bins: &Binaries) -> Result<(), ServiceError> {
+        let client = bins.mariadbd.parent()
+            .map(|p| p.join("mariadb.exe"))
+            .unwrap_or_else(|| PathBuf::from("mariadb.exe"));
+        let sql = format!(
+            "CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\
+             CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{pass}';\
+             GRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'%';\
+             FLUSH PRIVILEGES;",
+            db = self.spec.db_name,
+            user = self.spec.db_user,
+            pass = self.spec.db_pass,
+        );
+        let status = tokio::process::Command::new(&client)
+            .args([
+                "--host=127.0.0.1",
+                &format!("--port={}", self.spec.mariadb_port),
+                "--user=root",
+                "--execute",
+                &sql,
+            ])
+            .status()
+            .await
+            .map_err(|e| ServiceError::Other(format!("mariadb provision: {e}")))?;
+        if !status.success() {
+            return Err(ServiceError::Other(format!(
+                "mariadb provisioning exited with {:?}",
+                status.code()
+            )));
         }
         Ok(())
     }
@@ -179,17 +253,24 @@ pub fn build_service_specs(
         stop_timeout: Duration::from_secs(10),
     };
 
+    // static-php-cli Windows builds are CLI-only (no -b FastCGI flag).
+    // Use PHP's built-in web server mode: `php -S addr:port -t webroot router.php`
+    let app_dir = spec.site_root.join("app");
+    let router_php = app_dir.join("router.php");
     let php = ServiceSpec {
         id: ServiceId(format!("site:{}/php-cgi", spec.slug)),
         program: bins.php_cgi.clone(),
         args: vec![
-            "-b".into(),
+            "-S".into(),
             format!("127.0.0.1:{}", spec.php_port),
+            "-t".into(),
+            disp(&app_dir),
+            disp(&router_php),
             "-c".into(),
             disp(&conf.join("php")),
         ],
         cwd: spec.site_root.clone(),
-        env: vec![("PHP_FCGI_MAX_REQUESTS".into(), "0".into())],
+        env: vec![],
         readiness: Readiness::TcpPort {
             host: loopback,
             port: spec.php_port,
@@ -231,44 +312,74 @@ pub(crate) fn fwd(p: &Path) -> String {
 pub mod config {
     use super::{fwd, SiteSpec};
 
-    /// Per-site nginx server block — FastCGI to a `php-cgi` worker (not php-fpm).
+    /// Per-site nginx server block — reverse-proxies to PHP built-in server.
+    /// static-php-cli Windows builds are CLI-only so we use `php -S` + proxy_pass.
     pub fn render_nginx_site(spec: &SiteSpec) -> String {
-        let app = fwd(&spec.site_root.join("app"));
         let logs = fwd(&spec.site_root.join("logs"));
         let mut s = String::new();
         s.push_str("# generated by WP Pond — do not edit\n");
         s.push_str("server {\n");
         s.push_str(&format!("    listen 127.0.0.1:{};\n", spec.http_port));
         s.push_str(&format!("    server_name {};\n", spec.domain));
-        s.push_str(&format!("    root \"{app}\";\n"));
-        s.push_str("    index index.php index.html;\n");
         s.push_str("    client_max_body_size 256M;\n\n");
         s.push_str(&format!("    access_log \"{logs}/nginx-access.log\";\n"));
         s.push_str(&format!("    error_log  \"{logs}/nginx-error.log\";\n\n"));
         s.push_str("    location / {\n");
-        s.push_str("        try_files $uri $uri/ /index.php?$args;\n");
-        s.push_str("    }\n\n");
-        s.push_str("    location ~ \\.php$ {\n");
-        s.push_str(&format!(
-            "        fastcgi_pass   127.0.0.1:{};\n",
-            spec.php_port
-        ));
-        s.push_str("        fastcgi_index  index.php;\n");
-        s.push_str("        include        fastcgi_params;\n");
-        s.push_str("        fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;\n");
-        s.push_str("    }\n\n");
-        s.push_str("    location ~ /\\.(?!well-known).* { deny all; }\n");
+        s.push_str(&format!("        proxy_pass http://127.0.0.1:{};\n", spec.php_port));
+        s.push_str("        proxy_set_header Host $host;\n");
+        s.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
+        s.push_str("        proxy_set_header X-Forwarded-Proto https;\n");
+        s.push_str("        proxy_connect_timeout 10s;\n");
+        s.push_str("        proxy_read_timeout    300s;\n");
+        s.push_str("    }\n");
         s.push_str("}\n");
         s
     }
 
-    /// php.ini for the php-cgi workers. Static-PHP builds compile extensions in,
-    /// so no `extension=` lines are emitted (they would try to load shared modules).
-    pub fn render_php_ini(spec: &SiteSpec) -> String {
+    /// WordPress URL-routing script for `php -S` (built-in web server).
+    /// Serves static files directly; falls through to index.php for everything else.
+    pub fn render_wp_router() -> &'static str {
+        r#"<?php
+// WP Pond router for PHP built-in server — handles WordPress URL rewriting.
+$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$file = __DIR__ . $path;
+if ($path !== '/' && file_exists($file) && !is_dir($file)) {
+    return false; // serve static file as-is
+}
+// Force HTTPS detection for WordPress
+$_SERVER['HTTPS'] = 'on';
+$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+chdir(__DIR__);
+require __DIR__ . '/index.php';
+"#
+    }
+
+    /// php.ini for the site's PHP process.
+    /// PHP 8.x uses static-php-cli builds (extensions compiled in, no DLL loading).
+    /// PHP 5.6–7.4 uses official windows.php.net NTS builds (extensions are DLLs in ext/).
+    pub fn render_php_ini(spec: &SiteSpec, php_install_dir: Option<&std::path::Path>) -> String {
+        let major: u32 = spec.php_version.split('.').next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
         let mut s = String::new();
         s.push_str(&format!("; WP Pond php.ini for {}\n", spec.slug));
-        s.push_str("; extensions (mysqli, mbstring, gd, curl, openssl, zip, exif, intl) are\n");
-        s.push_str("; statically compiled into the bundled PHP and always enabled.\n");
+        if major < 8 {
+            // Official PHP Windows build: extensions live in ext/ as DLLs.
+            if let Some(dir) = php_install_dir {
+                let ext_dir = fwd(&dir.join("ext"));
+                s.push_str(&format!("extension_dir = \"{ext_dir}\"\n"));
+            }
+            let gd = if major <= 5 { "php_gd2.dll" } else { "php_gd2.dll" };
+            for ext in &[
+                "php_curl.dll", gd, "php_mbstring.dll", "php_mysqli.dll",
+                "php_openssl.dll", "php_zip.dll", "php_fileinfo.dll",
+                "php_pdo.dll", "php_pdo_mysql.dll", "php_exif.dll",
+            ] {
+                s.push_str(&format!("extension={ext}\n"));
+            }
+        } else {
+            s.push_str("; extensions statically compiled into the bundled PHP.\n");
+        }
         s.push_str("cgi.fix_pathinfo=1\n");
         s.push_str("cgi.force_redirect=0\n");
         s.push_str("upload_max_filesize=256M\n");
@@ -329,18 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn nginx_uses_fastcgi_with_forward_slashes() {
+    fn nginx_proxies_to_php_builtin_server() {
         let c = config::render_nginx_site(&spec());
-        assert!(c.contains("fastcgi_pass   127.0.0.1:19000;"));
+        assert!(c.contains("proxy_pass http://127.0.0.1:19000;"));
         assert!(c.contains("server_name demo.local;"));
-        assert!(c.contains("D:/wppond/data/sites/demo/app")); // forward slashes
-        assert!(!c.contains("D:\\wppond")); // the Windows root path was forward-slashed
+        assert!(c.contains("X-Forwarded-Proto https"));
+        assert!(!c.contains("fastcgi_pass"));
         assert!(!c.contains("php-fpm"));
     }
 
     #[test]
     fn php_ini_has_no_extension_lines() {
-        let c = config::render_php_ini(&spec());
+        // spec() uses php_version "8.5.5" → static build → no extension= lines
+        let c = config::render_php_ini(&spec(), None);
         assert!(c.contains("cgi.fix_pathinfo=1"));
         assert!(!c.contains("extension="));
     }
@@ -365,7 +477,7 @@ mod tests {
         let bins = Binaries {
             mariadbd: PathBuf::from("mariadbd.exe"),
             mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
-            php_cgi: PathBuf::from("php-cgi.exe"),
+            php_cgi: PathBuf::from("php.exe"),
             nginx: PathBuf::from("nginx.exe"),
         };
         let specs = build_service_specs(&spec(), &bins);
@@ -373,7 +485,7 @@ mod tests {
         // php-cgi binds its FastCGI port
         let php = specs.iter().find(|s| s.id.0.ends_with("/php-cgi")).unwrap();
         assert!(php.args.iter().any(|a| a == "127.0.0.1:19000"));
-        assert_eq!(php.program, PathBuf::from("php-cgi.exe"));
+        assert_eq!(php.program, PathBuf::from("php.exe"));
         // nginx points at the rendered per-site conf
         let nginx = specs.iter().find(|s| s.id.0.ends_with("/nginx")).unwrap();
         assert!(nginx

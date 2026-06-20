@@ -136,7 +136,7 @@ impl Manifest {
                     "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.5.5-cli-win.zip",
                     ArchiveKind::Zip,
                     None,
-                    "php-cgi.exe",
+                    "php.exe",
                 ),
                 // PHP 8.4
                 spec(
@@ -145,7 +145,7 @@ impl Manifest {
                     "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.4.20-cli-win.zip",
                     ArchiveKind::Zip,
                     None,
-                    "php-cgi.exe",
+                    "php.exe",
                 ),
                 // PHP 8.3
                 spec(
@@ -154,7 +154,61 @@ impl Manifest {
                     "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-8.3.30-cli-win.zip",
                     ArchiveKind::Zip,
                     None,
-                    "php-cgi.exe",
+                    "php.exe",
+                ),
+                // PHP 7.4 (official windows.php.net NTS x64, VS16)
+                spec(
+                    Tool::Php,
+                    "7.4.33",
+                    "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vs16-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
+                ),
+                // PHP 7.3 (VC15)
+                spec(
+                    Tool::Php,
+                    "7.3.33",
+                    "https://windows.php.net/downloads/releases/archives/php-7.3.33-nts-Win32-VC15-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
+                ),
+                // PHP 7.2 (VC15)
+                spec(
+                    Tool::Php,
+                    "7.2.34",
+                    "https://windows.php.net/downloads/releases/archives/php-7.2.34-nts-Win32-VC15-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
+                ),
+                // PHP 7.1 (VC14)
+                spec(
+                    Tool::Php,
+                    "7.1.33",
+                    "https://windows.php.net/downloads/releases/archives/php-7.1.33-nts-Win32-VC14-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
+                ),
+                // PHP 7.0 (VC14)
+                spec(
+                    Tool::Php,
+                    "7.0.33",
+                    "https://windows.php.net/downloads/releases/archives/php-7.0.33-nts-Win32-VC14-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
+                ),
+                // PHP 5.6 (VC11) — last PHP 5 release
+                spec(
+                    Tool::Php,
+                    "5.6.40",
+                    "https://windows.php.net/downloads/releases/archives/php-5.6.40-nts-Win32-VC11-x64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "php.exe",
                 ),
                 spec(
                     Tool::MariaDb,
@@ -197,24 +251,60 @@ impl Manifest {
     }
 }
 
-/// Build a dynamic ToolSpec for PHP from the static-php.dev URL pattern.
-/// Returns `None` if the tool is not PHP (other tools require manifest entries).
+/// Map a short/major.minor PHP version to the canonical latest patch release.
+/// This lets users type "5.6", "7.4", "8.3" etc. and get a real build.
+pub fn normalize_php_version(v: &str) -> &str {
+    match v {
+        "5" | "5.6" => "5.6.40",
+        "7" | "7.0" => "7.0.33",
+        "7.1" => "7.1.33",
+        "7.2" => "7.2.34",
+        "7.3" => "7.3.33",
+        "7.4" => "7.4.33",
+        "8.0" => "8.0.30",
+        "8.1" => "8.1.32",
+        "8.2" => "8.2.28",
+        "8.3" => "8.3.30",
+        "8.4" => "8.4.20",
+        "8" | "8.5" | "latest" => "8.5.5",
+        _ => v,
+    }
+}
+
+/// Build a dynamic ToolSpec for any PHP version not in the manifest.
+/// PHP 8.x → static-php-cli (single static binary, all extensions compiled in).
+/// PHP 7.x / 5.6 → official windows.php.net NTS x64 archives.
+/// Returns `None` if the tool is not PHP.
 fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
     if tool != Tool::Php || platform != Platform::WindowsX64 {
         return None;
     }
+    let major: u32 = version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = version.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    let url = if major >= 8 {
+        format!("https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip")
+    } else {
+        // Official PHP Windows NTS x64 archive; VC string varies by major.minor.
+        let vc = match (major, minor) {
+            (7, 4) => "vs16",
+            (7, 2) | (7, 3) => "VC15",
+            (7, _) => "VC14",  // 7.0, 7.1
+            _ => "VC11",        // 5.x
+        };
+        format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-x64.zip")
+    };
+
     Some(ToolSpec {
         tool,
         version: version.to_string(),
         platform,
-        url: format!(
-            "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
-        ),
+        url,
         sha256: String::new(),
         size: None,
         kind: ArchiveKind::Zip,
         strip_prefix: None,
-        exe_rel: "php-cgi.exe".to_string(),
+        exe_rel: "php.exe".to_string(),
         license_files: Vec::new(),
     })
 }
@@ -343,7 +433,7 @@ impl RuntimeManager {
     }
 }
 
-/// On Windows there is no php-fpm; the stack must use `php-cgi.exe` FastCGI.
+/// On Windows there is no php-fpm; the stack must use `php.exe` in FastCGI mode (`-b <addr>`).
 pub enum PhpSapi {
     FpmUnix(PathBuf),
     CgiWindows(PathBuf),
@@ -351,7 +441,7 @@ pub enum PhpSapi {
 
 pub fn select_php_sapi(install_dir: &Path, platform: Platform) -> Result<PhpSapi, RuntimeError> {
     match platform {
-        Platform::WindowsX64 => Ok(PhpSapi::CgiWindows(install_dir.join("php-cgi.exe"))),
+        Platform::WindowsX64 => Ok(PhpSapi::CgiWindows(install_dir.join("php.exe"))),
         _ => Ok(PhpSapi::FpmUnix(install_dir.join("sbin").join("php-fpm"))),
     }
 }
@@ -384,7 +474,7 @@ mod tests {
     fn manifest_has_windows_specs() {
         let m = Manifest::embedded();
         let php = m.find(Tool::Php, "8.5.5", Platform::WindowsX64).unwrap();
-        assert_eq!(php.exe_rel, "php-cgi.exe"); // never php-fpm on Windows
+        assert_eq!(php.exe_rel, "php.exe"); // Windows: single php.exe in FastCGI mode, no php-fpm
         assert!(m
             .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
             .is_some());
