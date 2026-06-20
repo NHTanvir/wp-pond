@@ -28,6 +28,9 @@
     "icon": ["icons/icon.ico"],
     "resources": ["../../dist/manifests/runtime-manifest.json"],
     "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
       "nsis": {
         "installMode": "currentUser"
       }

@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use tauri::Manager;
+use wppond_router::Router;
+
 use dto::{CreateSiteOpts, SiteDto};
 use error::CmdError;
 use state::AppState;
@@ -49,7 +52,7 @@ async fn stop_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<S
 #[tauri::command]
 async fn delete_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
     let s = state.lock().await;
-    ops::delete_site(&s, id)
+    ops::delete_site(&s, id).await
 }
 
 #[tauri::command]
@@ -193,6 +196,18 @@ fn main() {
 
     tauri::Builder::default()
         .manage(handle)
+        .on_window_event(|window, event| {
+            // On window close, stop the front router and every supervised service so
+            // no nginx/php/mariadb children are orphaned (Job Objects + explicit stop).
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let st = window.state::<AppStateHandle>().inner().clone();
+                tauri::async_runtime::block_on(async move {
+                    let s = st.lock().await;
+                    let _ = s.router.stop().await;
+                    let _ = s.supervisor.stop_all().await;
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_sites,
             create_site,

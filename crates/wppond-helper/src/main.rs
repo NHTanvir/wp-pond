@@ -21,6 +21,10 @@ mod validate;
 struct Cli {
     #[command(subcommand)]
     action: Action,
+    /// Where to write the JSON response. The GUI passes this when invoking the
+    /// helper elevated via ShellExecuteExW, which cannot capture stdout.
+    #[arg(long, global = true)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -54,12 +58,34 @@ enum Action {
 }
 
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    // A parse failure must still emit structured JSON (exit 2 / InvalidArgument)
+    // rather than clap's default human text + exit 2 with no JSON.
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = e.print();
+                return std::process::ExitCode::SUCCESS;
+            }
+            let resp = HelperResponse::Error {
+                action: "*".into(),
+                code: HelperErrorCode::InvalidArgument,
+                message: "failed to parse arguments".into(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into())
+            );
+            return std::process::ExitCode::from(2);
+        }
+    };
     let resp = dispatch(cli.action);
-    println!(
-        "{}",
-        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into())
-    );
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+    if let Some(out) = &cli.out {
+        let _ = std::fs::write(out, &json);
+    }
+    println!("{json}");
     match &resp {
         HelperResponse::Ok { .. } => std::process::ExitCode::SUCCESS,
         HelperResponse::Error { code, .. } => std::process::ExitCode::from(code.exit_code() as u8),
@@ -144,7 +170,11 @@ fn ca_uninstall(thumbprint: &str) -> HelperResponse {
 
 #[cfg(windows)]
 fn run_certutil(args: &[&str], action: &str) -> HelperResponse {
-    match std::process::Command::new("certutil").args(args).output() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("certutil");
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
         Ok(o) if o.status.success() => HelperResponse::Ok {
             action: action.into(),
             changed: true,

@@ -47,11 +47,20 @@ pub fn validate_thumbprint(t: &str) -> Result<String, String> {
     Ok(t.to_ascii_uppercase())
 }
 
-/// The cert path must exist and be a regular file.
+/// The cert path must canonicalize (resolving any symlink/junction) to a regular
+/// file under WP Pond's own app-data tree. This stops a caller from pointing the
+/// elevated `certutil -addstore ROOT` at an arbitrary file via a crafted link.
 pub fn validate_cert_file(p: &Path) -> Result<(), String> {
-    let md = std::fs::metadata(p).map_err(|e| format!("cert path: {e}"))?;
-    if !md.is_file() {
+    let canonical = std::fs::canonicalize(p).map_err(|e| format!("cert path: {e}"))?;
+    if !canonical.is_file() {
         return Err("cert path is not a regular file".into());
+    }
+    // ProjectDirs::from("io","codexpert","wppond") roots every WP Pond path under a
+    // `codexpert\wppond` segment on every platform; require it to be present.
+    let lossy = canonical.to_string_lossy().to_ascii_lowercase();
+    let under_app_data = lossy.contains("codexpert") && lossy.contains("wppond");
+    if !under_app_data {
+        return Err("cert path is not under the WP Pond data directory".into());
     }
     Ok(())
 }

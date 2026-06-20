@@ -1,23 +1,35 @@
-// WP Pond — LocalWP-identical frontend
-// Talks to Rust engine via Tauri command bridge.
+// WP Pond — modern frontend. Talks to the Rust engine over the Tauri bridge.
 const invoke = window.__TAURI__.core.invoke;
+
+// ── Version option lists (also used to populate the create form) ──
+const PHP_VERSIONS = [
+  '8.5.5', '8.4.20', '8.3.30', '8.2.28', '8.1.32',
+  '8.0.30', '7.4.33', '7.3.33', '7.2.34', '7.1.33', '7.0.33', '5.6.40',
+];
+const WP_VERSIONS = [
+  'latest', '6.8.1', '6.7.2', '6.6.2', '6.5.5', '6.4.3',
+  '6.3.4', '6.0.9', '5.9.10', '5.8.10', '5.6.14', '5.0.21', '4.9.26',
+];
 
 // ── State ──
 let sites = [];
-let sel = null;      // selected Site object
+let sel = null;
+let filter = '';
 let activeTab = 'overview';
 
+const $ = (id) => document.getElementById(id);
+
 // ── Toast ──
-const toastEl = document.getElementById('toast');
+const toastEl = $('toast');
 let toastTimer;
-function toast(msg, err) {
+function toast(msg, kind) {
   clearTimeout(toastTimer);
-  toastEl.textContent = msg;
-  toastEl.className = 'show' + (err ? ' err' : '');
-  toastTimer = setTimeout(() => (toastEl.className = ''), 2800);
+  toastEl.innerHTML = '<span class="tdot"></span>' + esc(msg);
+  toastEl.className = 'show' + (kind ? ' ' + kind : '');
+  toastTimer = setTimeout(() => (toastEl.className = ''), 3000);
 }
 function errMsg(e) {
-  if (e && e.kind) return e.kind + (e.detail ? ': ' + e.detail : '');
+  if (e && e.kind) return (e.detail || e.kind);
   return typeof e === 'string' ? e : JSON.stringify(e);
 }
 
@@ -26,251 +38,334 @@ async function call(cmd, args) {
   try {
     return await invoke(cmd, args || {});
   } catch (e) {
-    toast(errMsg(e), true);
+    toast(errMsg(e), 'err');
     throw e;
   }
 }
 
+// ── Generic dialog system (replaces window.prompt / confirm / alert) ──
+const dlg = $('dialog');
+let dlgResolve = null;
+
+function closeDialog(value) {
+  dlg.classList.remove('show');
+  const r = dlgResolve; dlgResolve = null;
+  if (r) r(value);
+}
+$('dlg-x').addEventListener('click', () => closeDialog(null));
+$('dlg-cancel').addEventListener('click', () => closeDialog(null));
+dlg.addEventListener('click', (e) => { if (e.target === dlg) closeDialog(null); });
+
+function confirmDialog(title, message, okLabel, danger) {
+  return new Promise((resolve) => {
+    dlgResolve = resolve;
+    $('dlg-title').textContent = title;
+    $('dlg-body').innerHTML = '<p class="dlg-msg">' + esc(message) + '</p>';
+    const ok = $('dlg-ok');
+    ok.textContent = okLabel || 'Confirm';
+    ok.className = 'btn ' + (danger ? 'btn-danger' : 'btn-primary');
+    ok.onclick = () => closeDialog(true);
+    dlg.classList.add('show');
+  });
+}
+
+function promptDialog(title, label, value, okLabel) {
+  return new Promise((resolve) => {
+    dlgResolve = resolve;
+    $('dlg-title').textContent = title;
+    $('dlg-body').innerHTML =
+      '<div class="field"><label>' + esc(label) + '</label><input id="dlg-input" autocomplete="off"></div>';
+    const input = $('dlg-input');
+    input.value = value || '';
+    const ok = $('dlg-ok');
+    ok.textContent = okLabel || 'OK';
+    ok.className = 'btn btn-primary';
+    ok.onclick = () => closeDialog(input.value);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeDialog(input.value); });
+    dlg.classList.add('show');
+    setTimeout(() => { input.focus(); input.select(); }, 30);
+  });
+}
+
+function selectDialog(title, label, options, current, okLabel) {
+  return new Promise((resolve) => {
+    dlgResolve = resolve;
+    $('dlg-title').textContent = title;
+    const opts = options.map((o) =>
+      '<option value="' + esc(o) + '"' + (o === current ? ' selected' : '') + '>' + esc(o) + '</option>').join('');
+    $('dlg-body').innerHTML =
+      '<div class="field"><label>' + esc(label) + '</label><select id="dlg-select">' + opts + '</select></div>';
+    const ok = $('dlg-ok');
+    ok.textContent = okLabel || 'Apply';
+    ok.className = 'btn btn-primary';
+    ok.onclick = () => closeDialog($('dlg-select').value);
+    dlg.classList.add('show');
+  });
+}
+
 // ── Site list ──
-function dotClass(status) {
-  return { running: 'running', starting: 'starting', error: 'error' }[status] || 'stopped';
+function dotClass(s) { return ({ running: 'running', starting: 'starting', error: 'error' })[s] || ''; }
+function statusText(s) {
+  return ({ running: 'Running', starting: 'Starting…', error: 'Error', stopped: 'Stopped' })[s] || 'Stopped';
 }
 
 function renderList() {
-  const listEl = document.getElementById('siteList');
-  const countEl = document.getElementById('runningCount');
+  const listEl = $('siteList');
+  const runCount = sites.filter((s) => s.status === 'running').length;
+  $('runningCount').textContent = runCount + ' running · ' + sites.length + ' total';
+
+  const shown = sites.filter((s) => !filter || s.name.toLowerCase().includes(filter));
   listEl.innerHTML = '';
-
-  const runCount = sites.filter(s => s.status === 'running').length;
-  countEl.textContent = runCount + ' site' + (runCount === 1 ? '' : 's') + ' running';
-
   if (!sites.length) {
-    listEl.innerHTML = '<div style="padding:16px;font-size:12px;color:#9ca3af;text-align:center;">No sites yet</div>';
+    listEl.innerHTML = '<div class="list-empty">No sites yet.<br>Click <strong>New</strong> to create one.</div>';
     return;
   }
-  sites.forEach(s => {
+  if (!shown.length) {
+    listEl.innerHTML = '<div class="list-empty">No sites match “' + esc(filter) + '”.</div>';
+    return;
+  }
+  shown.forEach((s) => {
     const el = document.createElement('div');
     el.className = 'site-item' + (sel && sel.id === s.id ? ' active' : '');
-    el.innerHTML = `<span class="site-dot ${dotClass(s.status)}"></span><span class="site-item-name">${esc(s.name)}</span>`;
+    el.innerHTML =
+      '<span class="dot ' + dotClass(s.status) + '"></span>' +
+      '<div class="si-text"><div class="si-name">' + esc(s.name) + '</div>' +
+      '<div class="si-sub">' + esc(s.domain) + '</div></div>';
     el.addEventListener('click', () => { sel = s; renderList(); renderDetail(); });
     listEl.appendChild(el);
   });
 }
 
-// ── Detail view ──
-const detailEmpty = document.getElementById('detailEmpty');
-const detailView  = document.getElementById('detailView');
-
+// ── Detail ──
 function renderDetail() {
   if (!sel) {
-    detailEmpty.style.display = '';
-    detailView.classList.remove('visible');
+    $('emptyState').style.display = '';
+    $('detailView').classList.remove('show');
     return;
   }
-  detailEmpty.style.display = 'none';
-  detailView.classList.add('visible');
+  $('emptyState').style.display = 'none';
+  $('detailView').classList.add('show');
 
   const s = sel;
   const running = s.status === 'running';
   const starting = s.status === 'starting';
 
-  document.getElementById('dvName').textContent = s.name;
-  document.getElementById('dvStatus').textContent =
-    running ? '● Running' : starting ? '◌ Starting…' : '';
+  $('dvName').textContent = s.name;
+  const pill = $('dvPill');
+  pill.textContent = statusText(s.status);
+  pill.className = 'pill ' + (dotClass(s.status) || 'stopped');
 
-  const toggleBtn   = document.getElementById('toggleBtn');
-  const toggleLabel = document.getElementById('toggleLabel');
-  const toggleIcon  = document.getElementById('toggleIcon');
+  const dom = $('dvDomain');
+  dom.textContent = s.domain;
+  dom.href = s.url;
+
+  const tb = $('toggleBtn'), ti = $('toggleIcon'), tl = $('toggleLabel');
   if (running) {
-    toggleBtn.className = 'dv-toggle-btn stop';
-    toggleLabel.textContent = 'Stop site';
-    toggleIcon.innerHTML = '<rect x="6" y="4" width="4" height="16" fill="currentColor"/><rect x="14" y="4" width="4" height="16" fill="currentColor"/>';
+    tb.className = 'btn btn-danger';
+    tl.textContent = 'Stop site';
+    ti.innerHTML = '<rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>';
   } else {
-    toggleBtn.className = 'dv-toggle-btn';
-    toggleLabel.textContent = starting ? 'Starting…' : 'Start site';
-    toggleIcon.innerHTML = '<polygon points="5,3 19,12 5,21" fill="currentColor" stroke="none"/>';
+    tb.className = 'btn btn-primary';
+    tl.textContent = starting ? 'Starting…' : 'Start site';
+    ti.innerHTML = '<polygon points="6,4 20,12 6,20" fill="currentColor"/>';
   }
-  toggleBtn.disabled = starting;
+  tb.disabled = starting;
 
-  // Overview
-  document.getElementById('ov-domain').textContent = s.domain;
-  document.getElementById('ov-ssl').textContent = s.domain + '.crt';
-  document.getElementById('ov-webserver').textContent = s.webServer || 'nginx';
-  document.getElementById('ov-php').textContent = s.phpVersion;
-  document.getElementById('ov-db').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
-  document.getElementById('ov-wp').textContent = s.wpVersion || '—';
-  const xdOn = !!s.xdebugEnabled;
-  document.getElementById('ov-xdebug').checked = xdOn;
-  document.getElementById('tools-xdebug').checked = xdOn;
+  $('ov-domain').textContent = s.domain;
+  $('ov-php').textContent = 'PHP ' + s.phpVersion;
+  $('ov-db').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+  $('ov-wp').textContent = (s.wpVersion && s.wpVersion !== '—') ? ('WordPress ' + s.wpVersion) : '—';
 
-  // Database tab
-  document.getElementById('db-name').textContent = s.name;
-  document.getElementById('db-ver').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+  const xd = !!s.xdebugEnabled;
+  $('ov-xdebug').checked = xd;
+  $('tools-xdebug').checked = xd;
+  $('ov-xdebug-label').textContent = xd ? 'On' : 'Off';
+
+  $('db-name').textContent = s.name;
+  $('db-ver').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
 }
 
-// ── Tab switching ──
-document.querySelectorAll('.dv-tab').forEach(btn => {
+// ── Tabs ──
+document.querySelectorAll('.tab').forEach((btn) => {
   btn.addEventListener('click', () => {
     activeTab = btn.dataset.tab;
-    document.querySelectorAll('.dv-tab').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-    document.getElementById('tab-' + activeTab).classList.add('active');
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + activeTab));
   });
 });
 
-// ── Start / Stop ──
-document.getElementById('toggleBtn').addEventListener('click', async () => {
+// ── Start / stop ──
+$('toggleBtn').addEventListener('click', async () => {
   if (!sel) return;
   const wasRunning = sel.status === 'running';
+  // optimistic "starting" feedback
+  if (!wasRunning) { sel.status = 'starting'; renderList(); renderDetail(); }
   try {
     const updated = await call(wasRunning ? 'stop_site' : 'start_site', { id: sel.id });
     patchSite(updated);
-    toast(wasRunning ? 'Site stopped' : 'Site started');
-  } catch (_) {}
+    toast(wasRunning ? 'Site stopped' : 'Site started', 'ok');
+  } catch (_) { await refresh(); }
 });
 
-// ── Open site / WP Admin ──
-document.getElementById('openSiteBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  await call('open_url', { url: sel.url }).catch(() => {});
-});
-document.getElementById('wpAdminBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  await call('open_url', { url: sel.adminUrl }).catch(() => {});
-});
+// ── Quick actions ──
+$('openSiteBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
+$('dvDomain').addEventListener('click', (e) => { e.preventDefault(); if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
+$('wpAdminBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.adminUrl }).catch(() => {}); });
+$('folderBtn').addEventListener('click', () => { if (sel) call('open_folder', { id: sel.id }).catch(() => {}); });
+$('shellBtn').addEventListener('click', () => { if (sel) call('open_shell', { id: sel.id }).catch(() => {}); });
 
-// ── Site folder / shell ──
-document.getElementById('folderBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  await call('open_folder', { id: sel.id }).catch(() => {});
-});
-document.getElementById('shellBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  await call('open_shell', { id: sel.id }).catch(() => {});
-});
-
-// ── Xdebug toggles ──
-function syncXdebug(value) {
-  document.getElementById('ov-xdebug').checked = value;
-  document.getElementById('tools-xdebug').checked = value;
-}
-
+// ── Xdebug ──
 async function applyXdebug(on) {
   if (!sel) return;
   const prev = !!sel.xdebugEnabled;
-  syncXdebug(on);
+  $('ov-xdebug').checked = on; $('tools-xdebug').checked = on; $('ov-xdebug-label').textContent = on ? 'On' : 'Off';
   try {
     await call('set_xdebug', { id: sel.id, on });
     sel.xdebugEnabled = on;
-    toast('Xdebug ' + (on ? 'enabled' : 'disabled'));
+    toast('Xdebug ' + (on ? 'enabled' : 'disabled'), 'ok');
   } catch (_) {
-    syncXdebug(prev);
+    $('ov-xdebug').checked = prev; $('tools-xdebug').checked = prev; $('ov-xdebug-label').textContent = prev ? 'On' : 'Off';
   }
 }
+$('ov-xdebug').addEventListener('change', (e) => applyXdebug(e.target.checked));
+$('tools-xdebug').addEventListener('change', (e) => applyXdebug(e.target.checked));
 
-document.getElementById('ov-xdebug').addEventListener('change', e => applyXdebug(e.target.checked));
-document.getElementById('tools-xdebug').addEventListener('change', e => applyXdebug(e.target.checked));
+// ── PHP version change ──
+async function changePhp() {
+  if (!sel) return;
+  const v = await selectDialog('Change PHP version', 'PHP version for ' + sel.name, PHP_VERSIONS, sel.phpVersion, 'Switch');
+  if (!v || v === sel.phpVersion) return;
+  toast('Switching to PHP ' + v + '…');
+  try {
+    const updated = await call('change_php_version', { id: sel.id, version: v });
+    patchSite(updated);
+    toast('Now running PHP ' + updated.phpVersion, 'ok');
+  } catch (_) {}
+}
+$('ovChangePhp').addEventListener('click', changePhp);
+
+// ── SSL trust ──
+$('ovTrustBtn').addEventListener('click', async () => {
+  const ok = await confirmDialog('Trust local certificate',
+    'Install WP Pond’s local certificate authority into the Windows trust store so https://*.local sites load without warnings. This may prompt for administrator approval.', 'Trust');
+  if (!ok) return;
+  toast('Installing certificate…');
+  try { await call('trust_ssl', {}); toast('Certificate trusted — restart your browser', 'ok'); } catch (_) {}
+});
+
+// ── Change domain (informational for MVP) ──
+$('ovChangeDomain').addEventListener('click', () => {
+  toast('Domain is fixed to <site>.local in this version');
+});
 
 // ── Mailpit / Adminer ──
-document.getElementById('mailpitBtn').addEventListener('click', async () => {
-  try {
-    await call('start_mailpit', {});
-    await call('open_url', { url: 'http://localhost:8025' });
-  } catch (_) {}
-});
-document.getElementById('adminerBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  try {
-    const url = await call('enable_adminer', { siteId: sel.id });
-    await call('open_url', { url });
-  } catch (_) {}
-});
+async function openMailpit() {
+  try { await call('start_mailpit', {}); await call('open_url', { url: 'http://localhost:8025' }); toast('Mailpit opened', 'ok'); }
+  catch (_) {}
+}
+$('mailpitBtn').addEventListener('click', openMailpit);
+$('navMail').addEventListener('click', openMailpit);
 
-// ── Context menu (more "•••") ──
-const ctxMenu = document.getElementById('ctxMenu');
+async function openAdminer() {
+  if (!sel) { toast('Select a site first'); return; }
+  try { const url = await call('enable_adminer', { siteId: sel.id }); await call('open_url', { url }); toast('Adminer opened', 'ok'); }
+  catch (_) {}
+}
+$('adminerBtn').addEventListener('click', openAdminer);
+$('adminerBtn2').addEventListener('click', openAdminer);
 
-document.getElementById('moreBtn').addEventListener('click', e => {
+$('navAbout').addEventListener('click', () =>
+  confirmDialog('WP Pond', 'A fast, native local WordPress development environment — PHP, MariaDB and nginx, no Docker.\n\nVersion 0.1.0', 'Close'));
+
+// ── Context menu ──
+const ctx = $('ctxMenu');
+$('moreBtn').addEventListener('click', (e) => {
   e.stopPropagation();
   const r = e.currentTarget.getBoundingClientRect();
-  ctxMenu.style.top  = (r.bottom + 4) + 'px';
-  ctxMenu.style.left = r.left + 'px';
-  ctxMenu.classList.add('open');
+  ctx.style.top = (r.bottom + 6) + 'px';
+  ctx.style.left = Math.max(8, r.right - 188) + 'px';
+  ctx.classList.add('show');
 });
-document.addEventListener('click', () => ctxMenu.classList.remove('open'));
+document.addEventListener('click', () => ctx.classList.remove('show'));
 
-document.getElementById('ctxClone').addEventListener('click', async () => {
+$('ctxClone').addEventListener('click', async () => {
   if (!sel) return;
-  const newName = prompt('Clone "' + sel.name + '" as (new site name):');
-  if (!newName || !newName.trim()) return;
+  const name = await promptDialog('Clone site', 'New site name', sel.name + '-copy', 'Clone');
+  if (!name || !name.trim()) return;
+  toast('Cloning…');
   try {
-    const cloned = await call('clone_site', { id: sel.id, newName: newName.trim() });
-    sites.push(cloned);
-    sel = cloned;
-    renderList();
-    renderDetail();
-    toast('Site cloned: ' + cloned.name);
+    const cloned = await call('clone_site', { id: sel.id, newName: name.trim() });
+    sites.push(cloned); sel = cloned; renderList(); renderDetail();
+    toast('Cloned as ' + cloned.name, 'ok');
   } catch (_) {}
 });
 
-document.getElementById('ctxExport').addEventListener('click', async () => {
+$('ctxExport').addEventListener('click', async () => {
   if (!sel) return;
-  const dest = prompt('Save export zip to path:');
-  if (!dest) return;
-  try {
-    const path = await call('export_site', { id: sel.id, dest });
-    toast('Exported to ' + path);
-  } catch (_) {}
+  const dest = await promptDialog('Export site', 'Save .zip to path', 'D:\\' + sel.name + '.zip', 'Export');
+  if (!dest || !dest.trim()) return;
+  toast('Exporting…');
+  try { const path = await call('export_site', { id: sel.id, dest: dest.trim() }); toast('Exported to ' + path, 'ok'); } catch (_) {}
 });
 
-document.getElementById('ctxDelete').addEventListener('click', async () => {
+$('ctxDelete').addEventListener('click', async () => {
   if (!sel) return;
-  if (!confirm('Delete "' + sel.name + '"? This cannot be undone.')) return;
+  const ok = await confirmDialog('Delete site', 'Permanently delete “' + sel.name + '” and all of its files? This cannot be undone.', 'Delete', true);
+  if (!ok) return;
   try {
     await call('delete_site', { id: sel.id });
-    sites = sites.filter(s => s.id !== sel.id);
+    sites = sites.filter((s) => s.id !== sel.id);
     sel = sites[0] || null;
-    renderList();
-    renderDetail();
-    toast('Site deleted');
+    renderList(); renderDetail();
+    toast('Site deleted', 'ok');
   } catch (_) {}
 });
 
-// ── Create site modal ──
-const createModal = document.getElementById('createModal');
-document.getElementById('addBtn').addEventListener('click', () => createModal.classList.add('open'));
-document.getElementById('closeModal').addEventListener('click', closeModal);
-document.getElementById('cancelCreate').addEventListener('click', closeModal);
-createModal.addEventListener('click', e => { if (e.target === createModal) closeModal(); });
+// ── Search ──
+$('searchInput').addEventListener('input', (e) => { filter = e.target.value.trim().toLowerCase(); renderList(); });
 
-function closeModal() {
-  createModal.classList.remove('open');
-  document.getElementById('createForm').reset();
+// ── Create modal ──
+const createModal = $('createModal');
+function openCreate() {
+  // populate version selects
+  $('f-php').innerHTML = PHP_VERSIONS.map((v) => '<option value="' + v + '">PHP ' + v + '</option>').join('');
+  $('f-wp').innerHTML = WP_VERSIONS.map((v) => '<option value="' + v + '">' + (v === 'latest' ? 'Latest' : v) + '</option>').join('');
+  createModal.classList.add('show');
+  setTimeout(() => $('f-name').focus(), 30);
 }
+function closeCreate() { createModal.classList.remove('show'); }
+$('addBtn').addEventListener('click', openCreate);
+$('addBtn2').addEventListener('click', openCreate);
+$('emptyCreate').addEventListener('click', openCreate);
+$('closeCreate').addEventListener('click', closeCreate);
+$('cancelCreate').addEventListener('click', closeCreate);
+createModal.addEventListener('click', (e) => { if (e.target === createModal) closeCreate(); });
 
-document.getElementById('submitCreate').addEventListener('click', async () => {
-  const nameVal = document.getElementById('f-name').value.trim();
-  if (!nameVal) { document.getElementById('f-name').focus(); return; }
-  const btn = document.getElementById('submitCreate');
+function slugify(s) { return s.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, ''); }
+$('f-name').addEventListener('input', (e) => {
+  const slug = slugify(e.target.value) || 'my-blog';
+  $('f-domain-preview').textContent = slug + '.local';
+});
+
+$('submitCreate').addEventListener('click', async () => {
+  const nameVal = $('f-name').value.trim();
+  if (!nameVal) { $('f-name').focus(); toast('Enter a site name'); return; }
+  const btn = $('submitCreate');
   btn.disabled = true;
-  btn.textContent = 'Creating…';
+  btn.innerHTML = '<span class="spin"></span> Creating…';
   try {
     const opts = {
       name: nameVal,
-      phpVersion: document.getElementById('f-php').value.trim() || null,
-      wpVersion: document.getElementById('f-wp').value.trim() || null,
-      title: document.getElementById('f-title').value.trim() || nameVal,
-      adminUser: document.getElementById('f-admin').value,
-      adminPassword: document.getElementById('f-pass').value,
-      adminEmail: document.getElementById('f-email').value,
+      phpVersion: $('f-php').value,
+      wpVersion: $('f-wp').value,
+      title: $('f-title').value.trim() || nameVal,
+      adminUser: $('f-admin').value,
+      adminPassword: $('f-pass').value,
+      adminEmail: $('f-email').value,
     };
     const created = await call('create_site', { opts });
-    sites.push(created);
-    sel = created;
-    closeModal();
-    renderList();
-    renderDetail();
-    toast('Site created: ' + created.name);
+    sites.push(created); sel = created; closeCreate(); renderList(); renderDetail();
+    toast('Site created: ' + created.name, 'ok');
   } catch (_) {
   } finally {
     btn.disabled = false;
@@ -278,74 +373,21 @@ document.getElementById('submitCreate').addEventListener('click', async () => {
   }
 });
 
-// ── PHP version change ──
-document.getElementById('ovPhpBtn').addEventListener('click', () => {
-  if (!sel) return;
-  const v = prompt('Enter new PHP version (e.g. 8.5.5, 7.4.33, 5.6.40):', sel.phpVersion);
-  if (!v || !v.trim()) return;
-  changePhp(v.trim());
-});
-document.getElementById('ovPhpUpdate').addEventListener('click', () => {
-  if (!sel) return;
-  const v = prompt('Enter PHP version to switch to:', sel.phpVersion);
-  if (!v || !v.trim()) return;
-  changePhp(v.trim());
-});
-
-async function changePhp(version) {
-  try {
-    toast('Switching PHP to ' + version + '…');
-    const updated = await call('change_php_version', { id: sel.id, version });
-    patchSite(updated);
-    toast('PHP switched to ' + updated.phpVersion);
-  } catch (_) {}
-}
-
-// ── SSL trust ──
-document.getElementById('ovTrustBtn').addEventListener('click', async () => {
-  try {
-    toast('Installing CA certificate…');
-    await call('trust_ssl', {});
-    toast('CA certificate trusted — browser restart may be needed');
-  } catch (_) {}
-});
-
-// ── Web server (nginx only — informational) ──
-document.getElementById('ovWebserverBtn').addEventListener('click', () => {
-  toast('Only nginx is supported as web server');
-});
-
-// ── One-click admin toggle ──
-document.getElementById('ov-oneclick').addEventListener('change', e => {
-  if (!sel) { e.target.checked = false; return; }
-  const on = e.target.checked;
-  sel.oneclickEnabled = on;
-  toast('One-click admin ' + (on ? 'enabled' : 'disabled'));
-});
-
 // ── Helpers ──
 function patchSite(updated) {
-  const i = sites.findIndex(s => s.id === updated.id);
+  const i = sites.findIndex((s) => s.id === updated.id);
   if (i !== -1) sites[i] = updated;
   if (sel && sel.id === updated.id) sel = updated;
-  renderList();
-  renderDetail();
+  renderList(); renderDetail();
 }
-
 function esc(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-// ── Initialise ──
+// ── Init ──
 async function refresh() {
-  try {
-    sites = await call('list_sites', {});
-  } catch (_) {
-    sites = [];
-  }
-  if (sel) sel = sites.find(s => s.id === sel.id) || null;
-  renderList();
-  renderDetail();
+  try { sites = await call('list_sites', {}); } catch (_) { sites = []; }
+  if (sel) sel = sites.find((s) => s.id === sel.id) || null;
+  renderList(); renderDetail();
 }
-
 refresh();

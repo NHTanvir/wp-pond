@@ -97,6 +97,9 @@ impl Ca {
             }
             fs::write(paths.ca_cert(), &cert_pem)?;
             fs::write(paths.ca_key(), key.serialize_pem())?;
+            // The CA private key is the root of trust for every local cert — lock it
+            // down to the current user only (best-effort; never ship/copy this file).
+            restrict_to_current_user(&paths.ca_key());
             (cert_pem, key)
         };
 
@@ -141,6 +144,30 @@ impl Ca {
         fs::write(paths.leaf_cert(domain), &out.cert_pem)?;
         fs::write(paths.leaf_key(domain), &out.key_pem)?;
         Ok(out)
+    }
+}
+
+/// Best-effort restriction of a private-key file to the current user.
+/// On Windows: `icacls /inheritance:r /grant:r <user>:F`. On Unix: chmod 600.
+fn restrict_to_current_user(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("{user}:F"))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
 }
 

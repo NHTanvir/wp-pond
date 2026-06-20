@@ -187,10 +187,7 @@ impl ManagedProcess {
     async fn ready_inner(&self) -> Result<(), SupervisorError> {
         match &self.readiness {
             Readiness::Immediate => Ok(()),
-            Readiness::TcpPort { host, port, .. } => {
-                poll_tcp(*host, *port).await;
-                Ok(())
-            }
+            Readiness::TcpPort { host, port, .. } => poll_tcp(*host, *port).await,
             Readiness::StdoutPattern { pattern, .. } => {
                 wait_pattern(self.tx.subscribe(), pattern).await
             }
@@ -202,8 +199,9 @@ impl ManagedProcess {
             } => {
                 let a = poll_tcp(*host, *port);
                 let b = wait_pattern(self.tx.subscribe(), pattern);
-                let (_, r) = tokio::join!(a, b);
-                r
+                // `Both` is ready only when the port accepts AND the pattern matches.
+                let (a_res, b_res) = tokio::join!(a, b);
+                a_res.and(b_res)
             }
         }
     }
@@ -254,10 +252,10 @@ where
     });
 }
 
-async fn poll_tcp(host: IpAddr, port: u16) {
+async fn poll_tcp(host: IpAddr, port: u16) -> Result<(), SupervisorError> {
     loop {
         if tokio::net::TcpStream::connect((host, port)).await.is_ok() {
-            return;
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }

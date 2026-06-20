@@ -67,6 +67,19 @@ fn edit(mutate: impl FnOnce(&mut Vec<Entry>), action: &str) -> HelperResponse {
         let _ = std::fs::remove_file(&tmp);
         return err(action, e.to_string());
     }
+
+    // The hosts file changed — flush the OS DNS cache so the new mapping takes
+    // effect immediately instead of waiting for the cache to expire.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("ipconfig")
+            .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
     ok(action, true)
 }
 

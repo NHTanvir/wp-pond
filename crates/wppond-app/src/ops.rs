@@ -41,8 +41,45 @@ fn read_wp_version(site_app: &std::path::Path) -> String {
         .unwrap_or_else(|| "\u{2014}".to_string())
 }
 
-pub fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
+/// Build the full set of front-router routes from every site in the store. The
+/// router regenerates its whole config from this slice, so it must always carry
+/// **all** sites — passing only one would drop the rest from routing.
+fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteRoute>> {
+    Ok(repo::sites::list_sites(&state.db)?
+        .iter()
+        .map(|s| wppond_router::SiteRoute {
+            site_id: s.id,
+            server_name: s.domain.clone(),
+            upstream_host: "127.0.0.1".into(),
+            upstream_http_port: s.http_port,
+            leaf_cert_path: state.tls_paths.leaf_cert(&s.domain),
+            leaf_key_path: state.tls_paths.leaf_key(&s.domain),
+            localhost_http_port: s.http_port,
+        })
+        .collect())
+}
+
+/// Regenerate the front-router config from all sites and reload nginx. Best-effort:
+/// a router failure (e.g. ports 80/443 busy) must not fail the site lifecycle op,
+/// since each site is still reachable through its own per-site nginx.
+async fn sync_router(state: &AppState) -> CmdResult<()> {
+    let routes = all_routes(state)?;
+    if let Err(e) = state.router.sync(&routes).await {
+        tracing::warn!("router sync deferred: {e}");
+    }
+    Ok(())
+}
+
+pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
+    // Best-effort: stop the site's services first so we don't orphan processes.
+    if let Some(site) = repo::sites::get_site(&state.db, id)? {
+        let rt = SiteRuntime::new(build_site_spec(state, &site));
+        let _ = rt.stop(&state.supervisor).await;
+        let _ = remove_hostname(id).await;
+    }
     repo::sites::delete_site(&state.db, id)?;
+    // Regenerate the router config from the remaining sites and remove the route.
+    sync_router(state).await?;
     Ok(())
 }
 
@@ -347,25 +384,16 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     })
     .await?;
 
-    // 5. Register the route with the front router; add the hosts entry (best-effort).
-    state
-        .router
-        .sync(&[wppond_router::SiteRoute {
-            site_id: site.id,
-            server_name: domain.clone(),
-            upstream_host: "127.0.0.1".into(),
-            upstream_http_port: site.http_port,
-            leaf_cert_path: state.tls_paths.leaf_cert(&domain),
-            leaf_key_path: state.tls_paths.leaf_key(&domain),
-            localhost_http_port: site.http_port,
-        }])
-        .await?;
+    // 5. Register routes for ALL sites with the front router (regenerates the whole
+    //    config), then add this site's hosts entry (best-effort, needs elevation).
+    sync_router(state).await?;
     if let Err(e) = register_hostname(site.id, &domain).await {
         tracing::warn!("hosts entry deferred (needs elevation): {e}");
     }
 
     repo::sites::update_site_status(&state.db, site.id, SiteStatus::Running)?;
-    let updated = repo::sites::get_site(&state.db, site.id)?.unwrap();
+    let updated = repo::sites::get_site(&state.db, site.id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {} was removed", site.id)))?;
     Ok(SiteDto::from(&updated))
 }
 
@@ -403,6 +431,15 @@ async fn register_hostname(site_id: i64, domain: &str) -> CmdResult<()> {
     }
 }
 
+/// Ask the elevated helper to remove a site's managed hosts entry (best-effort).
+async fn remove_hostname(site_id: i64) -> CmdResult<()> {
+    let _ = tokio::process::Command::new(helper_exe())
+        .args(["remove-hosts-entry", "--site-id", &site_id.to_string()])
+        .output()
+        .await;
+    Ok(())
+}
+
 pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
@@ -416,7 +453,9 @@ pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     }
 
     repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
-    let updated = repo::sites::get_site(&state.db, id)?.unwrap();
+    sync_router(state).await?;
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
     Ok(SiteDto::from(&updated))
 }
 
@@ -426,7 +465,9 @@ pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let rt = SiteRuntime::new(build_site_spec(state, &site));
     rt.stop(&state.supervisor).await?;
     repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
-    let updated = repo::sites::get_site(&state.db, id)?.unwrap();
+    sync_router(state).await?;
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
     Ok(SiteDto::from(&updated))
 }
 
@@ -486,7 +527,8 @@ pub async fn change_php_version(
     repo::sites::update_php_version(&state.db, id, &new_ver)?;
 
     if was_running {
-        let updated = repo::sites::get_site(&state.db, id)?.unwrap();
+        let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
         let bins = resolve_binaries(state, &updated);
         let rt = SiteRuntime::new(build_site_spec(state, &updated));
         if let Err(e) = rt.start(&state.supervisor, &bins).await {
@@ -496,7 +538,8 @@ pub async fn change_php_version(
         repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
     }
 
-    let final_site = repo::sites::get_site(&state.db, id)?.unwrap();
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
     let mut dto = SiteDto::from(&final_site);
     dto.wp_version = read_wp_version(&state.paths.site_app(&final_site.name));
     Ok(dto)

@@ -234,6 +234,24 @@ impl Manifest {
                     None,
                     "wp-cli.phar",
                 ),
+                // Mailpit — mail capture (SMTP + web UI). Zip with mailpit.exe at root.
+                spec(
+                    Tool::Mailpit,
+                    "1.28.0",
+                    "https://github.com/axllent/mailpit/releases/download/v1.28.0/mailpit-windows-amd64.zip",
+                    ArchiveKind::Zip,
+                    None,
+                    "mailpit.exe",
+                ),
+                // Adminer — single-file DB admin PHP script.
+                spec(
+                    Tool::Adminer,
+                    "5.4.2",
+                    "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php",
+                    ArchiveKind::RawPhp,
+                    None,
+                    "adminer.php",
+                ),
             ],
         }
     }
@@ -385,11 +403,15 @@ impl RuntimeManager {
             }
         }
 
-        // Sentinel marks the install complete & verified.
-        fs::write(
-            tmp.join(".complete"),
-            format!("{{\"version\":\"{}\"}}", spec.version),
-        )?;
+        // Sentinel marks the install complete & verified. fsync it so a power loss
+        // between the sentinel write and the rename can't leave a "complete" marker
+        // pointing at half-extracted files.
+        {
+            use std::io::Write as _;
+            let mut f = fs::File::create(tmp.join(".complete"))?;
+            f.write_all(format!("{{\"version\":\"{}\"}}", spec.version).as_bytes())?;
+            f.sync_all()?;
+        }
 
         // Atomic same-volume swap into place.
         let install_dir = self.resolver.install_dir(spec.tool, &spec.version);
@@ -459,10 +481,29 @@ fn setup_windows_php_ini(php_exe: &Path) -> Result<(), RuntimeError> {
     if ini_path.exists() {
         return Ok(());
     }
-    let content = format!(
-        "extension_dir={}\nextension=php_mysqli.dll\nextension=php_pdo.dll\nextension=php_pdo_mysql.dll\nextension=php_openssl.dll\n",
-        ext_dir.to_string_lossy()
-    );
+    // Enable the extensions WordPress needs, but only those whose DLL is actually
+    // present in ext/ (the gd DLL is `php_gd2.dll` on PHP 7.x, `php_gd.dll` on 8.x,
+    // and a few extensions vary by build) — writing a line for a missing DLL makes
+    // PHP emit a startup warning on every invocation.
+    let mut content = format!("extension_dir={}\n", ext_dir.to_string_lossy());
+    let candidates = [
+        "php_mysqli.dll",
+        "php_pdo_mysql.dll",
+        "php_mbstring.dll",
+        "php_curl.dll",
+        "php_openssl.dll",
+        "php_zip.dll",
+        "php_gd2.dll",
+        "php_gd.dll",
+        "php_fileinfo.dll",
+        "php_exif.dll",
+        "php_intl.dll",
+    ];
+    for dll in candidates {
+        if ext_dir.join(dll).exists() {
+            content.push_str(&format!("extension={dll}\n"));
+        }
+    }
     fs::write(&ini_path, content)?;
     Ok(())
 }
