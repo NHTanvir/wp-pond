@@ -280,12 +280,14 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     let wp_core_cache = wp_cli_cache.join("core");
     std::fs::create_dir_all(&wp_core_cache)
         .map_err(|e| CmdError::Internal(e.to_string()))?;
-    // WP-CLI caches zips as wordpress-{version}-{locale}.zip (not .tar.gz).
-    let wp_cache_file = wp_core_cache.join(format!("wordpress-{wp_version}-en_US.zip"));
-    if !wp_cache_file.exists() {
-        let wp_url = format!("https://wordpress.org/wordpress-{wp_version}.zip");
-        wppond_runtime::download::download_to(&wp_url, &wp_cache_file, |_, _| {})
-            .map_err(|e| CmdError::Internal(format!("WordPress download failed: {e}")))?;
+    // Pre-cache both .zip (PHP 8, ZipArchive) and .tar.gz (PHP 5.6 fallback).
+    for (ext, url_suffix) in &[("zip", ".zip"), ("tar.gz", ".tar.gz")] {
+        let f = wp_core_cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
+        if !f.exists() {
+            let url = format!("https://wordpress.org/wordpress-{wp_version}{url_suffix}");
+            wppond_runtime::download::download_to(&url, &f, |_, _| {})
+                .map_err(|e| CmdError::Internal(format!("WordPress download failed: {e}")))?;
+        }
     }
 
     // 3. Render config and start MariaDB -> php-cgi -> nginx.

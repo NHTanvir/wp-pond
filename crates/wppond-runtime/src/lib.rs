@@ -255,7 +255,8 @@ impl Manifest {
 /// This lets users type "5.6", "7.4", "8.3" etc. and get a real build.
 pub fn normalize_php_version(v: &str) -> &str {
     match v {
-        "5" | "5.6" => "5.6.40",
+        // PHP 5.0–5.5 had no x64 Windows builds; redirect to 5.6.40 (last PHP 5 with x64 support).
+        "5" | "5.0" | "5.1" | "5.2" | "5.3" | "5.4" | "5.5" | "5.6" => "5.6.40",
         "7" | "7.0" => "7.0.33",
         "7.1" => "7.1.33",
         "7.2" => "7.2.34",
@@ -418,19 +419,52 @@ impl RuntimeManager {
             None => dynamic_php_spec(tool, ver, platform)
                 .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?,
         };
-        if self.resolver.is_installed(&spec) {
-            return Ok(self.resolver.exe_path(&spec));
+        let exe = if self.resolver.is_installed(&spec) {
+            self.resolver.exe_path(&spec)
+        } else {
+            let tmp_archive = self.resolver.runtimes_dir().join(".tmp").join(format!(
+                "{}-{}.download",
+                tool_dir(spec.tool),
+                spec.version
+            ));
+            download::download_to(&spec.url, &tmp_archive, on_progress)?;
+            let path = self.install_from_archive(&spec, &tmp_archive)?;
+            let _ = fs::remove_file(&tmp_archive);
+            path
+        };
+        // For windows.php.net PHP (5.x/7.x), write a php.ini enabling database
+        // extensions if one does not already exist. static-php.dev builds (8.x)
+        // compile all extensions in statically and have no ext/ directory.
+        if tool == Tool::Php {
+            setup_windows_php_ini(&exe)?;
         }
-        let tmp_archive = self.resolver.runtimes_dir().join(".tmp").join(format!(
-            "{}-{}.download",
-            tool_dir(spec.tool),
-            spec.version
-        ));
-        download::download_to(&spec.url, &tmp_archive, on_progress)?;
-        let exe = self.install_from_archive(&spec, &tmp_archive)?;
-        let _ = fs::remove_file(&tmp_archive);
         Ok(exe)
     }
+}
+
+/// For windows.php.net PHP (5.x/7.x): write a minimal php.ini enabling the
+/// database extensions if one does not already exist. static-php.dev builds (8.x)
+/// compile everything in statically and have no ext/ directory, so this is a no-op
+/// for those. Idempotent: does nothing if php.ini already exists.
+fn setup_windows_php_ini(php_exe: &Path) -> Result<(), RuntimeError> {
+    let Some(php_dir) = php_exe.parent() else {
+        return Ok(());
+    };
+    let ext_dir = php_dir.join("ext");
+    // Only windows.php.net extracts have an ext/ directory with DLL extensions.
+    if !ext_dir.join("php_mysqli.dll").exists() {
+        return Ok(());
+    }
+    let ini_path = php_dir.join("php.ini");
+    if ini_path.exists() {
+        return Ok(());
+    }
+    let content = format!(
+        "extension_dir={}\nextension=php_mysqli.dll\nextension=php_pdo.dll\nextension=php_pdo_mysql.dll\nextension=php_openssl.dll\n",
+        ext_dir.to_string_lossy()
+    );
+    fs::write(&ini_path, content)?;
+    Ok(())
 }
 
 /// On Windows there is no php-fpm; the stack must use `php.exe` in FastCGI mode (`-b <addr>`).

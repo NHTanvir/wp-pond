@@ -129,7 +129,8 @@ pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
     let dl_ref: Vec<&str> = dl.iter().map(|s| s.as_str()).collect();
     seq.push(wp.args(&dl_ref));
 
-    // 2. config create
+    // 2. config create — --skip-salts generates salts locally, avoiding the
+    // api.wordpress.org/secret-key call that fails on old PHP/restricted networks.
     seq.push(wp.args(&[
         "config",
         "create",
@@ -139,6 +140,7 @@ pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
         &format!("--dbhost={}", spec.db_host),
         &format!("--dbprefix={}", spec.db_prefix),
         "--skip-check",
+        "--skip-salts",
         "--force",
     ]));
 
@@ -318,6 +320,7 @@ mod tests {
         assert!(seq[0].iter().any(|a| a == "--locale=en_US"));
         assert!(seq[1].iter().any(|a| a == "--dbhost=127.0.0.1:13306")); // never localhost
         assert!(seq[1].iter().any(|a| a == "--skip-check"));
+        assert!(seq[1].iter().any(|a| a == "--skip-salts"));
         assert!(seq[1].iter().any(|a| a == "--force"));
         assert!(seq[2].iter().any(|a| a == "--url=https://demo.local"));
         // every call is path-scoped and color-free

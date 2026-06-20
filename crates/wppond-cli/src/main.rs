@@ -192,19 +192,26 @@ async fn cmd_create(
     let wp_core_cache = wp_cli_cache.join("core");
     std::fs::create_dir_all(&wp_core_cache)
         .map_err(|e| anyhow::anyhow!("create wp-cli cache dir: {e}"))?;
-    // WP-CLI caches zips as wordpress-{version}-{locale}.zip (not .tar.gz).
-    let wp_cache_file = wp_core_cache.join(format!("wordpress-{wp}-en_US.zip"));
-    if !wp_cache_file.exists() {
-        println!("  WordPress {wp} (downloading)…");
-        let wp_url = format!("https://wordpress.org/wordpress-{wp}.zip");
-        wppond_runtime::download::download_to(&wp_url, &wp_cache_file, |dl, tot| {
-            if let Some(t) = tot {
-                eprint!("\r    {:.1} / {:.1} MB", dl as f64 / 1e6, t as f64 / 1e6);
-            }
-        })
-        .map_err(|e| anyhow::anyhow!("WordPress download failed: {e}"))?;
-        eprintln!();
-    } else {
+    // WP-CLI picks .zip when ZipArchive is available (PHP 8.x) and falls back to
+    // .tar.gz when it isn't (PHP 5.6). Pre-cache both so WP-CLI never hits the
+    // network regardless of PHP version.
+    let mut wp_already_cached = true;
+    for (ext, url_suffix) in &[("zip", ".zip"), ("tar.gz", ".tar.gz")] {
+        let f = wp_core_cache.join(format!("wordpress-{wp}-en_US.{ext}"));
+        if !f.exists() {
+            wp_already_cached = false;
+            println!("  WordPress {wp} ({ext}) (downloading)…");
+            let url = format!("https://wordpress.org/wordpress-{wp}{url_suffix}");
+            wppond_runtime::download::download_to(&url, &f, |dl, tot| {
+                if let Some(t) = tot {
+                    eprint!("\r    {:.1} / {:.1} MB", dl as f64 / 1e6, t as f64 / 1e6);
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("WordPress download failed: {e}"))?;
+            eprintln!();
+        }
+    }
+    if wp_already_cached {
         println!("  WordPress {wp} (cached)");
     }
 
