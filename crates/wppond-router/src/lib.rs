@@ -172,14 +172,15 @@ impl NginxRouter {
     }
 
     async fn nginx_ctl(&self, extra: &[&str]) -> Result<(), RouterError> {
-        let out = tokio::process::Command::new(&self.nginx_exe)
-            .arg("-p")
+        let mut cmd = tokio::process::Command::new(&self.nginx_exe);
+        cmd.arg("-p")
             .arg(&self.prefix_dir)
             .arg("-c")
             .arg(self.conf_path())
-            .args(extra)
-            .output()
-            .await?;
+            .args(extra);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().await?;
         if !out.status.success() {
             return Err(RouterError::NginxReload(
                 String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -208,13 +209,15 @@ impl Router for NginxRouter {
         }
         self.render_and_write(routes)?;
         self.validate_conf().await?;
-        let child = tokio::process::Command::new(&self.nginx_exe)
-            .arg("-p")
+        let mut cmd = tokio::process::Command::new(&self.nginx_exe);
+        cmd.arg("-p")
             .arg(&self.prefix_dir)
             .arg("-c")
             .arg(self.conf_path())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let child = cmd.spawn()?;
         *self.child.lock().await = Some(child);
         Ok(mode)
     }
@@ -246,13 +249,15 @@ impl Router for NginxRouter {
             }
             self.render_and_write(routes)?;
             self.validate_conf().await?;
-            let child = tokio::process::Command::new(&self.nginx_exe)
-                .arg("-p")
+            let mut cmd = tokio::process::Command::new(&self.nginx_exe);
+            cmd.arg("-p")
                 .arg(&self.prefix_dir)
                 .arg("-c")
                 .arg(self.conf_path())
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let child = cmd.spawn()?;
             *self.child.lock().await = Some(child);
             return Ok(());
         }

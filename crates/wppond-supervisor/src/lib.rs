@@ -142,6 +142,10 @@ impl ManagedProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // CREATE_NO_WINDOW: bundled services (mariadbd/php/nginx) must not flash a
+        // console window on the desktop when the GUI starts a site.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }

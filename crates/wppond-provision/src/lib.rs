@@ -253,14 +253,15 @@ impl Provisioner {
         // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
         let mut full_args = vec!["-d".to_string(), "memory_limit=-1".to_string()];
         full_args.extend_from_slice(args);
-        let out = tokio::process::Command::new(&self.php_bin)
-            .args(&full_args)
+        let mut cmd = tokio::process::Command::new(&self.php_bin);
+        cmd.args(&full_args)
             .current_dir(cwd)
             .env("XDEBUG_MODE", "off")
-            .env("PATH", &new_path)
-            .output()
-            .await
-            .map_err(|e| (-1, e.to_string()))?;
+            .env("PATH", &new_path);
+        // No console window flash for each WP-CLI invocation during provisioning.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().await.map_err(|e| (-1, e.to_string()))?;
         if out.status.success() {
             Ok(())
         } else {

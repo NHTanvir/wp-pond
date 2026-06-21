@@ -151,8 +151,11 @@ impl SiteRuntime {
         // The bundled MariaDB 11.8 Windows `mariadb-install-db.exe` accepts ONLY
         // `--datadir` — it rejects `--no-defaults`/`--auth-root-authentication-method`
         // (verified live: "unknown option"). basedir is auto-detected from the exe.
-        let status = tokio::process::Command::new(&install_db)
-            .arg(format!("--datadir={}", fwd(&datadir)))
+        let mut cmd = tokio::process::Command::new(&install_db);
+        cmd.arg(format!("--datadir={}", fwd(&datadir)));
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let status = cmd
             .status()
             .await
             .map_err(|e| ServiceError::Other(format!("mariadb-install-db: {e}")))?;
@@ -179,14 +182,17 @@ impl SiteRuntime {
             user = self.spec.db_user,
             pass = self.spec.db_pass,
         );
-        let status = tokio::process::Command::new(&client)
-            .args([
-                "--host=127.0.0.1",
-                &format!("--port={}", self.spec.mariadb_port),
-                "--user=root",
-                "--execute",
-                &sql,
-            ])
+        let mut cmd = tokio::process::Command::new(&client);
+        cmd.args([
+            "--host=127.0.0.1",
+            &format!("--port={}", self.spec.mariadb_port),
+            "--user=root",
+            "--execute",
+            &sql,
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let status = cmd
             .status()
             .await
             .map_err(|e| ServiceError::Other(format!("mariadb provision: {e}")))?;

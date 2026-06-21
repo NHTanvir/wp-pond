@@ -408,16 +408,19 @@ fn helper_exe() -> std::path::PathBuf {
 /// Ask the elevated helper to add the `*.local` hosts entry. Failure surfaces as
 /// [`CmdError::ElevationRequired`] (the GUI offers a "re-run as admin" prompt).
 async fn register_hostname(site_id: i64, domain: &str) -> CmdResult<()> {
-    let out = tokio::process::Command::new(helper_exe())
-        .args([
-            "add-hosts-entry",
-            "--site-id",
-            &site_id.to_string(),
-            "--hostname",
-            domain,
-            "--ip",
-            "127.0.0.1",
-        ])
+    let mut cmd = tokio::process::Command::new(helper_exe());
+    cmd.args([
+        "add-hosts-entry",
+        "--site-id",
+        &site_id.to_string(),
+        "--hostname",
+        domain,
+        "--ip",
+        "127.0.0.1",
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd
         .output()
         .await
         .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
@@ -433,10 +436,11 @@ async fn register_hostname(site_id: i64, domain: &str) -> CmdResult<()> {
 
 /// Ask the elevated helper to remove a site's managed hosts entry (best-effort).
 async fn remove_hostname(site_id: i64) -> CmdResult<()> {
-    let _ = tokio::process::Command::new(helper_exe())
-        .args(["remove-hosts-entry", "--site-id", &site_id.to_string()])
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new(helper_exe());
+    cmd.args(["remove-hosts-entry", "--site-id", &site_id.to_string()]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let _ = cmd.output().await;
     Ok(())
 }
 
@@ -548,14 +552,17 @@ pub async fn change_php_version(
 /// Install the local CA into the Windows trust store via the privileged helper.
 pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
     let ca_cert = state.tls_paths.ca_cert();
-    let out = tokio::process::Command::new(helper_exe())
-        .args([
-            "install-ca",
-            "--cert-path",
-            &ca_cert.to_string_lossy(),
-            "--friendly-name",
-            "WP Pond Development CA",
-        ])
+    let mut cmd = tokio::process::Command::new(helper_exe());
+    cmd.args([
+        "install-ca",
+        "--cert-path",
+        &ca_cert.to_string_lossy(),
+        "--friendly-name",
+        "WP Pond Development CA",
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd
         .output()
         .await
         .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
