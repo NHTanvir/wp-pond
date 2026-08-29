@@ -29,13 +29,20 @@ pub struct GlobalConfig {
     pub https_port_base: u16,
 }
 
+/// nginx ships an official Windows binary for 1.30.2; on Linux we use the
+/// statically linked builds, whose 1.30.x line starts at 1.30.3.
+#[cfg(windows)]
+pub const DEFAULT_NGINX: &str = "1.30.2";
+#[cfg(not(windows))]
+pub const DEFAULT_NGINX: &str = "1.30.4";
+
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             router_mode: RouterMode::SiteDomains,
             default_php: "8.5.5".into(),
             default_mariadb: "11.8.8".into(),
-            default_nginx: "1.30.2".into(),
+            default_nginx: DEFAULT_NGINX.into(),
             mailpit_smtp_port: 1025,
             mailpit_ui_port: 8025,
             http_port_base: 10000,
@@ -84,6 +91,6 @@ mod tests {
         let p = std::env::temp_dir().join("wppond-no-such-config-xyz.toml");
         let _ = std::fs::remove_file(&p);
         let c = GlobalConfig::load(&p).unwrap();
-        assert_eq!(c.default_nginx, "1.30.2");
+        assert_eq!(c.default_nginx, DEFAULT_NGINX);
     }
 }

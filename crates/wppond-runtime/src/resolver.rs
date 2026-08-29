@@ -40,6 +40,7 @@ impl Resolver {
 pub fn tool_dir(tool: Tool) -> &'static str {
     match tool {
         Tool::Php => "php",
+        Tool::PhpFpm => "php-fpm",
         Tool::MariaDb => "mariadb",
         Tool::Nginx => "nginx",
         Tool::WpCli => "wp-cli",

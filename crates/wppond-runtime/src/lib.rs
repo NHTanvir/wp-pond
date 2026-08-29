@@ -20,6 +20,10 @@ pub use resolver::{tool_dir, Resolver};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     Php,
+    /// The FastCGI process manager. Separate from `Php` because the static-php
+    /// builds ship `php` (CLI) and `php-fpm` as two independent artifacts, and
+    /// both are needed: WP-CLI drives the CLI, nginx talks FastCGI to the FPM.
+    PhpFpm,
     MariaDb,
     Nginx,
     WpCli,
@@ -157,6 +161,19 @@ impl Manifest {
                 exe_rel: exe_rel.to_string(),
                 license_files: Vec::new(),
             };
+        let lspec =
+            |tool, version: &str, url: &str, kind, strip: Option<&str>, exe_rel: &str| ToolSpec {
+                tool,
+                version: version.to_string(),
+                platform: Platform::LinuxX64,
+                url: url.to_string(),
+                sha256: String::new(),
+                size: None,
+                kind,
+                strip_prefix: strip.map(str::to_string),
+                exe_rel: exe_rel.to_string(),
+                license_files: Vec::new(),
+            };
         Manifest {
             specs: vec![
                 // PHP 8.5 (latest stable)
@@ -282,6 +299,68 @@ impl Manifest {
                     None,
                     "adminer.php",
                 ),
+                // ---- Linux x86_64 ----
+                // static-php-cli "bulk" builds: single relocatable binary with
+                // mysqli/intl/imagick compiled in. The "common" build omits
+                // mysqli, which WordPress requires, so bulk is the right tier.
+                lspec(
+                    Tool::Php,
+                    "8.5.5",
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-8.5.5-cli-linux-x86_64.tar.gz",
+                    ArchiveKind::TarGz,
+                    None,
+                    "php",
+                ),
+                lspec(
+                    Tool::PhpFpm,
+                    "8.5.5",
+                    "https://dl.static-php.dev/static-php-cli/bulk/php-8.5.5-fpm-linux-x86_64.tar.gz",
+                    ArchiveKind::TarGz,
+                    None,
+                    "php-fpm",
+                ),
+                lspec(
+                    Tool::MariaDb,
+                    "11.8.8",
+                    "https://archive.mariadb.org/mariadb-11.8.8/bintar-linux-systemd-x86_64/mariadb-11.8.8-linux-systemd-x86_64.tar.gz",
+                    ArchiveKind::TarGz,
+                    Some("mariadb-11.8.8-linux-systemd-x86_64/"),
+                    "bin/mariadbd",
+                ),
+                // nginx publishes no official Linux binary; these are the
+                // statically linked builds from jirutka/nginx-binaries.
+                lspec(
+                    Tool::Nginx,
+                    "1.30.4",
+                    "https://jirutka.github.io/nginx-binaries/nginx-1.30.4-x86_64-linux",
+                    ArchiveKind::RawExe,
+                    None,
+                    "nginx",
+                ),
+                lspec(
+                    Tool::WpCli,
+                    "2.12.0",
+                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    ArchiveKind::RawPhar,
+                    None,
+                    "wp-cli.phar",
+                ),
+                lspec(
+                    Tool::Mailpit,
+                    "1.28.0",
+                    "https://github.com/axllent/mailpit/releases/download/v1.28.0/mailpit-linux-amd64.tar.gz",
+                    ArchiveKind::TarGz,
+                    None,
+                    "mailpit",
+                ),
+                lspec(
+                    Tool::Adminer,
+                    "5.4.2",
+                    "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php",
+                    ArchiveKind::RawPhp,
+                    None,
+                    "adminer.php",
+                ),
             ],
         }
     }
@@ -325,11 +404,39 @@ pub fn normalize_php_version(v: &str) -> &str {
 /// PHP 7.x / 5.6 → official windows.php.net NTS x64 archives.
 /// Returns `None` if the tool is not PHP.
 fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
-    if tool != Tool::Php || platform != Platform::WindowsX64 {
+    if !matches!(tool, Tool::Php | Tool::PhpFpm) {
         return None;
     }
     let major: u32 = version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor: u32 = version.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    if platform == Platform::LinuxX64 {
+        // static-php-cli publishes Linux builds for 8.0+ only; there are no
+        // static PHP 7.x/5.6 Linux artifacts to fall back to.
+        if major < 8 {
+            return None;
+        }
+        let sapi = if tool == Tool::PhpFpm { "fpm" } else { "cli" };
+        let exe = if tool == Tool::PhpFpm { "php-fpm" } else { "php" };
+        return Some(ToolSpec {
+            tool,
+            version: version.to_string(),
+            platform,
+            url: format!(
+                "https://dl.static-php.dev/static-php-cli/bulk/php-{version}-{sapi}-linux-x86_64.tar.gz"
+            ),
+            sha256: String::new(),
+            size: None,
+            kind: ArchiveKind::TarGz,
+            strip_prefix: None,
+            exe_rel: exe.to_string(),
+            license_files: Vec::new(),
+        });
+    }
+
+    if tool != Tool::Php || platform != Platform::WindowsX64 {
+        return None;
+    }
 
     let url = if major >= 8 {
         format!("https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip")
@@ -382,9 +489,10 @@ impl RuntimeManager {
     /// Path to an already-installed tool, if its `.complete` sentinel is present.
     /// For PHP, falls back to the dynamic-URL spec if the version is not in the manifest.
     pub fn resolve(&self, tool: Tool, ver: &str) -> Option<PathBuf> {
-        let spec = match self.manifest.find(tool, ver, Platform::WindowsX64) {
+        let platform = Platform::current();
+        let spec = match self.manifest.find(tool, ver, platform) {
             Some(s) => s.clone(),
-            None => dynamic_php_spec(tool, ver, Platform::WindowsX64)?,
+            None => dynamic_php_spec(tool, ver, platform)?,
         };
         if self.resolver.is_installed(&spec) {
             Some(self.resolver.exe_path(&spec))
@@ -616,6 +724,9 @@ mod tests {
             .join("conf/nginx.conf")
             .exists());
         assert!(rm.resolver().is_installed(&spec));
+        // resolve() answers for the *host* platform, so it only sees this
+        // Windows row when the tests themselves run on Windows.
+        #[cfg(windows)]
         assert_eq!(rm.resolve(Tool::Nginx, "1.30.2"), Some(exe));
 
         let _ = fs::remove_dir_all(&base);
