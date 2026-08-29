@@ -119,7 +119,11 @@ pub fn provisioning_sequence(spec: &SiteSpec, wp: &WpCli) -> Vec<Vec<String>> {
     let mut seq = Vec::new();
 
     // 1. core download
-    let mut dl = vec!["core".to_string(), "download".to_string(), "--force".to_string()];
+    let mut dl = vec![
+        "core".to_string(),
+        "download".to_string(),
+        "--force".to_string(),
+    ];
     if spec.wp_version != "latest" {
         dl.push(format!("--version={}", spec.wp_version));
     }
@@ -370,7 +374,10 @@ mod tests {
         let joined = prepend_path(Path::new("/opt/mariadb/bin"), &base);
 
         let entries: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        assert_eq!(entries.first().map(PathBuf::as_path), Some(Path::new("/opt/mariadb/bin")));
+        assert_eq!(
+            entries.first().map(PathBuf::as_path),
+            Some(Path::new("/opt/mariadb/bin"))
+        );
         assert!(entries.contains(&PathBuf::from("/usr/bin")));
         assert!(entries.contains(&PathBuf::from("/bin")));
     }

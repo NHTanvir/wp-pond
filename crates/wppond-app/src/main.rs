@@ -158,10 +158,7 @@ fn open_url(url: String) -> Result<(), CmdError> {
 }
 
 #[tauri::command]
-async fn open_folder(
-    state: tauri::State<'_, AppStateHandle>,
-    id: i64,
-) -> Result<(), CmdError> {
+async fn open_folder(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
     let s = state.lock().await;
     let site = wppond_store::repo::sites::get_site(&s.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
@@ -170,10 +167,7 @@ async fn open_folder(
 }
 
 #[tauri::command]
-async fn open_shell(
-    state: tauri::State<'_, AppStateHandle>,
-    id: i64,
-) -> Result<(), CmdError> {
+async fn open_shell(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
     let s = state.lock().await;
     let site = wppond_store::repo::sites::get_site(&s.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;

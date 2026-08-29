@@ -33,7 +33,9 @@ impl AppState {
         let supervisor = Supervisor::new();
         let tls_paths = TlsPaths::new(paths.ca_dir());
         let ca = Ca::ensure_ca(&tls_paths)?;
-        let nginx_exe = paths.nginx_dir(&config.default_nginx).join(wppond_services::exe_name("nginx"));
+        let nginx_exe = paths
+            .nginx_dir(&config.default_nginx)
+            .join(wppond_services::exe_name("nginx"));
         let router = NginxRouter::new(nginx_exe, paths.router_dir());
         Ok(Self {
             paths,

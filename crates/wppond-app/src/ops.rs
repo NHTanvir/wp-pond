@@ -277,7 +277,9 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     .map_err(|_| CmdError::PortBusy)?;
 
     let php_version = wppond_runtime::normalize_php_version(
-        opts.php_version.as_deref().unwrap_or(&state.config.default_php),
+        opts.php_version
+            .as_deref()
+            .unwrap_or(&state.config.default_php),
     )
     .to_string();
     let site_root = state.paths.site_dir(&name);
@@ -323,10 +325,9 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
             .ensure(wppond_runtime::Tool::WpCli, "2.12.0", platform, |_, _| {})?;
 
     // Normalize WP version early so the pre-download and provisioning use the same value.
-    let wp_version = wppond_provision::normalize_wp_version(
-        opts.wp_version.as_deref().unwrap_or("latest"),
-    )
-    .to_string();
+    let wp_version =
+        wppond_provision::normalize_wp_version(opts.wp_version.as_deref().unwrap_or("latest"))
+            .to_string();
 
     // Pre-download WordPress archive into WP-CLI's local cache (avoids PHP curl timeout).
     let wp_cli_cache = std::env::var("WP_CLI_CACHE_DIR")
@@ -339,8 +340,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
             home.join(".wp-cli").join("cache")
         });
     let wp_core_cache = wp_cli_cache.join("core");
-    std::fs::create_dir_all(&wp_core_cache)
-        .map_err(|e| CmdError::Internal(e.to_string()))?;
+    std::fs::create_dir_all(&wp_core_cache).map_err(|e| CmdError::Internal(e.to_string()))?;
     // Pre-cache both .zip (PHP 8, ZipArchive) and .tar.gz (PHP 5.6 fallback).
     for (ext, url_suffix) in &[("zip", ".zip"), ("tar.gz", ".tar.gz")] {
         let f = wp_core_cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
@@ -361,7 +361,10 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     // 4. Provision WordPress via the bundled WP-CLI.
     let mariadb_bin_dir = state.paths.mariadb_dir(&site.db_version).join("bin");
     let prov = wppond_provision::Provisioner::new(
-        state.paths.php_dir(&site.php_version).join(wppond_services::exe_name("php")),
+        state
+            .paths
+            .php_dir(&site.php_version)
+            .join(wppond_services::exe_name("php")),
         wp_phar,
         state.paths.downloads_dir(),
         mariadb_bin_dir,
@@ -401,7 +404,10 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
 fn helper_exe() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(wppond_services::exe_name("wppond-helper"))))
+        .and_then(|p| {
+            p.parent()
+                .map(|d| d.join(wppond_services::exe_name("wppond-helper")))
+        })
         .unwrap_or_else(|| std::path::PathBuf::from(wppond_services::exe_name("wppond-helper")))
 }
 
@@ -500,11 +506,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
 
 /// Change a site's PHP version. Downloads the new PHP binary if needed,
 /// stops the site (if running), updates the DB, then restarts it.
-pub async fn change_php_version(
-    state: &AppState,
-    id: i64,
-    version: &str,
-) -> CmdResult<SiteDto> {
+pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let new_ver = wppond_runtime::normalize_php_version(version).to_string();
@@ -527,7 +529,7 @@ pub async fn change_php_version(
 
     if was_running {
         let updated = repo::sites::get_site(&state.db, id)?
-        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+            .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
         let bins = resolve_binaries(state, &updated);
         let rt = SiteRuntime::new(build_site_spec(state, &updated));
         if let Err(e) = rt.start(&state.supervisor, &bins).await {

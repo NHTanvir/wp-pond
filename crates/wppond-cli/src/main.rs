@@ -45,9 +45,7 @@ enum Cmd {
         admin_email: String,
     },
     /// Delete a site record by name.
-    Delete {
-        name: String,
-    },
+    Delete { name: String },
 }
 
 #[tokio::main]
@@ -77,14 +75,33 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Create {
-            name, php, wp, title, admin_user, admin_pass, admin_email,
+            name,
+            php,
+            wp,
+            title,
+            admin_user,
+            admin_pass,
+            admin_email,
         } => {
-            cmd_create(&paths, &cfg, &name, &php, &wp, &title, &admin_user, &admin_pass, &admin_email).await?;
+            cmd_create(
+                &paths,
+                &cfg,
+                &name,
+                &php,
+                &wp,
+                &title,
+                &admin_user,
+                &admin_pass,
+                &admin_email,
+            )
+            .await?;
         }
         Cmd::Delete { name } => {
             let db = wppond_store::Db::open(&paths.db_path())?;
             let sites = wppond_store::repo::sites::list_sites(&db)?;
-            let site = sites.into_iter().find(|s| s.name == name)
+            let site = sites
+                .into_iter()
+                .find(|s| s.name == name)
                 .ok_or_else(|| anyhow::anyhow!("site '{name}' not found"))?;
             wppond_store::repo::sites::delete_site(&db, site.id)?;
             println!("deleted site '{name}'");
@@ -93,6 +110,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the CLI's create flags one-for-one
 async fn cmd_create(
     paths: &Paths,
     cfg: &GlobalConfig,
@@ -118,7 +136,9 @@ async fn cmd_create(
     // Reject duplicates by domain
     let domain = format!("{name}.local");
     if repo::sites::get_site_by_domain(&db, &domain)?.is_some() {
-        anyhow::bail!("domain '{domain}' already exists — delete it first with: wppond delete {name}");
+        anyhow::bail!(
+            "domain '{domain}' already exists — delete it first with: wppond delete {name}"
+        );
     }
 
     let (http, https) = repo::ports::allocate_ports(&db, cfg.http_port_base, cfg.https_port_base)

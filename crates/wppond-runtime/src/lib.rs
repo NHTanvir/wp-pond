@@ -395,8 +395,16 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
     if tool != Tool::Php {
         return None;
     }
-    let major: u32 = version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minor: u32 = version.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let minor: u32 = version
+        .split('.')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     if platform == Platform::LinuxX64 {
         // static-php-cli publishes Linux builds for 8.0+ only; there are no
@@ -425,14 +433,16 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
     }
 
     let url = if major >= 8 {
-        format!("https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip")
+        format!(
+            "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
+        )
     } else {
         // Official PHP Windows NTS x64 archive; VC string varies by major.minor.
         let vc = match (major, minor) {
             (7, 4) => "vs16",
             (7, 2) | (7, 3) => "VC15",
-            (7, _) => "VC14",  // 7.0, 7.1
-            _ => "VC11",        // 5.x
+            (7, _) => "VC14", // 7.0, 7.1
+            _ => "VC11",      // 5.x
         };
         format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-x64.zip")
     };

@@ -72,7 +72,7 @@ impl SiteRuntime {
     /// Write all per-site config files under `<site_root>/conf` and `<site_root>/app`.
     pub fn render_all_config(&self, bins: &Binaries) -> Result<(), ServiceError> {
         let conf = self.spec.site_root.join("conf");
-        let app  = self.spec.site_root.join("app");
+        let app = self.spec.site_root.join("app");
         std::fs::create_dir_all(conf.join("nginx"))?;
         std::fs::create_dir_all(conf.join("php"))?;
         std::fs::create_dir_all(conf.join("mariadb"))?;
@@ -102,10 +102,7 @@ impl SiteRuntime {
             config::render_my_cnf(&self.spec),
         )?;
         // WordPress URL-routing script for PHP's built-in server.
-        std::fs::write(
-            app.join("router.php"),
-            config::render_wp_router(),
-        )?;
+        std::fs::write(app.join("router.php"), config::render_wp_router())?;
         Ok(())
     }
 
@@ -175,7 +172,9 @@ impl SiteRuntime {
 
     /// Connect to the running MariaDB and create the site database + user.
     async fn provision_mariadb(&self, bins: &Binaries) -> Result<(), ServiceError> {
-        let client = bins.mariadbd.parent()
+        let client = bins
+            .mariadbd
+            .parent()
             .map(|p| p.join(exe_name("mariadb")))
             .unwrap_or_else(|| PathBuf::from(exe_name("mariadb")));
         let sql = format!(
@@ -386,7 +385,10 @@ pub mod config {
         s.push_str(&format!("        server_name {};\n", spec.domain));
         s.push_str("        client_max_body_size 256M;\n");
         s.push_str("        location / {\n");
-        s.push_str(&format!("            proxy_pass http://127.0.0.1:{};\n", spec.php_port));
+        s.push_str(&format!(
+            "            proxy_pass http://127.0.0.1:{};\n",
+            spec.php_port
+        ));
         s.push_str("            proxy_set_header Host $host;\n");
         s.push_str("            proxy_set_header X-Real-IP $remote_addr;\n");
         s.push_str("            proxy_set_header X-Forwarded-Proto https;\n");
@@ -420,7 +422,10 @@ require __DIR__ . '/index.php';
     /// PHP 8.x uses static-php-cli builds (extensions compiled in, no DLL loading).
     /// PHP 5.6–7.4 uses official windows.php.net NTS builds (extensions are DLLs in ext/).
     pub fn render_php_ini(spec: &SiteSpec, php_install_dir: Option<&std::path::Path>) -> String {
-        let major: u32 = spec.php_version.split('.').next()
+        let major: u32 = spec
+            .php_version
+            .split('.')
+            .next()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8);
         let mut s = String::new();
@@ -431,11 +436,18 @@ require __DIR__ . '/index.php';
                 let ext_dir = fwd(&dir.join("ext"));
                 s.push_str(&format!("extension_dir = \"{ext_dir}\"\n"));
             }
-            let gd = if major <= 5 { "php_gd2.dll" } else { "php_gd2.dll" };
+            let gd = "php_gd2.dll";
             for ext in &[
-                "php_curl.dll", gd, "php_mbstring.dll", "php_mysqli.dll",
-                "php_openssl.dll", "php_zip.dll", "php_fileinfo.dll",
-                "php_pdo.dll", "php_pdo_mysql.dll", "php_exif.dll",
+                "php_curl.dll",
+                gd,
+                "php_mbstring.dll",
+                "php_mysqli.dll",
+                "php_openssl.dll",
+                "php_zip.dll",
+                "php_fileinfo.dll",
+                "php_pdo.dll",
+                "php_pdo_mysql.dll",
+                "php_exif.dll",
             ] {
                 s.push_str(&format!("extension={ext}\n"));
             }
