@@ -48,6 +48,7 @@ flate2 = "1"
 tar = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 windows = "0.62"
+libc = "0.2"
 tauri = { version = "2", features = [] }
 tauri-build = "2"
 hyper = "1"

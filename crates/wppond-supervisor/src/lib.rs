@@ -125,6 +125,8 @@ fn readiness_timeout(r: &Readiness) -> Duration {
 pub struct ManagedProcess {
     id: ServiceId,
     readiness: Readiness,
+    /// Grace period allowed after a polite stop request before a forced kill.
+    stop_timeout: Duration,
     child: Mutex<tokio::process::Child>,
     job: std::sync::Mutex<Option<JobGroup>>,
     tx: broadcast::Sender<ProcEvent>,
@@ -146,6 +148,10 @@ impl ManagedProcess {
         // console window on the desktop when the GUI starts a site.
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
+        // Become the leader of a new process group so the whole service tree can
+        // be signalled at once; without this, nginx workers survive the master.
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -170,6 +176,7 @@ impl ManagedProcess {
         Ok(Self {
             id: spec.id,
             readiness: spec.readiness,
+            stop_timeout: spec.stop_timeout,
             child: Mutex::new(child),
             job: std::sync::Mutex::new(Some(job)),
             tx,
@@ -213,12 +220,31 @@ impl ManagedProcess {
     /// Stop the process tree: closing the job handle triggers kill-on-close,
     /// then we reap the child.
     pub async fn stop(&self) -> Result<ExitStatus, SupervisorError> {
+        // Ask the tree to exit cleanly first. On Unix that is SIGTERM to the
+        // process group, which lets mariadbd flush and close InnoDB properly;
+        // on Windows there is no such signal, so this reports false and we go
+        // straight to the forced path below.
+        let asked = {
+            let g = self.job.lock().expect("job mutex poisoned");
+            g.as_ref().is_some_and(|j| j.request_terminate())
+        };
+
+        let mut child = self.child.lock().await;
+        let mut exited = None;
+        if asked {
+            if let Ok(res) = tokio::time::timeout(self.stop_timeout, child.wait()).await {
+                exited = Some(res?);
+            }
+        }
+
         {
             let mut g = self.job.lock().expect("job mutex poisoned");
-            *g = None; // drop -> CloseHandle -> KILL_ON_JOB_CLOSE
+            *g = None; // drop -> KILL_ON_JOB_CLOSE (Windows) / SIGKILL group (Unix)
         }
-        let mut child = self.child.lock().await;
-        let status = child.wait().await?;
+        let status = match exited {
+            Some(s) => s,
+            None => child.wait().await?,
+        };
         let _ = self.tx.send(ProcEvent::Exited {
             id: self.id.0.clone(),
             code: status.code(),
@@ -350,6 +376,86 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A service that forks a grandchild and records its pid. If the group kill
+    /// works, stopping the service must reap the grandchild too — that is the
+    /// exact failure mode where nginx workers outlived the master.
+    #[cfg(unix)]
+    fn forks_a_grandchild(pidfile: &std::path::Path) -> ServiceSpec {
+        ServiceSpec {
+            id: ServiceId("test-tree".into()),
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "sleep 300 & echo $! > '{}'; echo READY_WPPOND; wait",
+                    pidfile.display()
+                ),
+            ],
+            cwd: std::env::temp_dir(),
+            env: vec![],
+            readiness: Readiness::Immediate,
+            restart: RestartPolicy::Never,
+            stop_timeout: Duration::from_secs(3),
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // Signal 0 performs the permission/existence check without delivering.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_the_whole_process_group() {
+        let pidfile = std::env::temp_dir().join(format!("wppond-sup-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+
+        let (tx, mut rx) = broadcast::channel(256);
+        let mp = ManagedProcess::spawn(forks_a_grandchild(&pidfile), tx)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while tokio::time::Instant::now() < deadline && !ready {
+            if let Ok(Ok(ProcEvent::Stdout { line, .. })) =
+                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                ready = line.contains("READY_WPPOND");
+            }
+        }
+        assert!(ready, "service should have reported readiness on stdout");
+
+        let grandchild: i32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        assert!(pid_alive(grandchild), "grandchild should be running");
+
+        // Bound the stop: if the group signal misses, sh sits in `wait` until the
+        // grandchild finishes on its own and this hangs for the sleep's full
+        // duration instead of failing.
+        tokio::time::timeout(Duration::from_secs(15), mp.stop())
+            .await
+            .expect("stop must not block on a child it failed to signal")
+            .unwrap();
+
+        // The grandchild is reparented to init on death, so allow a moment for
+        // it to be reaped before asserting it is gone.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && pid_alive(grandchild) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !pid_alive(grandchild),
+            "stopping the service must kill its whole process group, not just the direct child"
+        );
+
+        let _ = std::fs::remove_file(&pidfile);
+    }
 
     #[cfg(windows)]
     fn echo_then_sleep(marker: &str) -> ServiceSpec {

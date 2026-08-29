@@ -1,7 +1,8 @@
 //! Platform-specific child-tree termination. On Windows a Job Object with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` guarantees the whole tree dies when the
-//! job handle closes. On Unix this is a no-op placeholder (process groups land
-//! with the cross-platform port).
+//! job handle closes. On Unix the equivalent is a process group: each service is
+//! spawned as its own group leader, so a single `killpg` reaches every
+//! descendant — nginx forks workers that outlive the master otherwise.
 
 use crate::SupervisorError;
 
@@ -58,6 +59,14 @@ mod imp {
         }
     }
 
+    impl JobGroup {
+        /// Windows has no SIGTERM equivalent for a job, so there is nothing to
+        /// ask politely; the caller escalates straight to closing the job.
+        pub fn request_terminate(&self) -> bool {
+            false
+        }
+    }
+
     impl Drop for JobGroup {
         fn drop(&mut self) {
             unsafe {
@@ -69,16 +78,50 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
     use crate::SupervisorError;
 
-    pub struct JobGroup;
+    /// A Unix process group that is signalled as a unit. The child is spawned
+    /// with `process_group(0)`, making it the leader of a new group whose id
+    /// equals its pid, so `killpg` reaches the service and everything it forked.
+    pub struct JobGroup {
+        pgid: AtomicI32,
+    }
 
     impl JobGroup {
         pub fn new() -> Result<Self, SupervisorError> {
-            Ok(JobGroup)
+            Ok(JobGroup {
+                pgid: AtomicI32::new(0),
+            })
         }
-        pub fn assign(&self, _child: &tokio::process::Child) -> Result<(), SupervisorError> {
-            Ok(()) // process-group kill lands with the Unix port
+
+        pub fn assign(&self, child: &tokio::process::Child) -> Result<(), SupervisorError> {
+            let pid = child.id().ok_or(SupervisorError::NoHandle)?;
+            self.pgid.store(pid as i32, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn signal(&self, sig: i32) -> bool {
+            let pgid = self.pgid.load(Ordering::SeqCst);
+            if pgid <= 0 {
+                return false;
+            }
+            // SAFETY: killpg on a group we created; a dead group just returns ESRCH.
+            unsafe { libc::killpg(pgid, sig) == 0 }
+        }
+
+        /// Ask the whole group to shut down cleanly. Returns true if the signal
+        /// was delivered, so the caller knows a graceful wait is worthwhile.
+        pub fn request_terminate(&self) -> bool {
+            self.signal(libc::SIGTERM)
+        }
+    }
+
+    impl Drop for JobGroup {
+        fn drop(&mut self) {
+            // The escalation that mirrors JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            self.signal(libc::SIGKILL);
         }
     }
 }
