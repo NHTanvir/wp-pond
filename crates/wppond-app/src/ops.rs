@@ -194,7 +194,7 @@ pub async fn start_mailpit(state: &AppState) -> CmdResult<()> {
     let exe = state.runtime.ensure(
         wppond_runtime::Tool::Mailpit,
         "1.28.0",
-        wppond_runtime::Platform::WindowsX64,
+        wppond_runtime::Platform::current(),
         |_, _| {},
     )?;
     let spec = wppond_supervisor::ServiceSpec {
@@ -240,7 +240,7 @@ pub async fn enable_adminer(state: &AppState, site_id: i64) -> CmdResult<String>
     let adminer = state.runtime.ensure(
         wppond_runtime::Tool::Adminer,
         "5.4.2",
-        wppond_runtime::Platform::WindowsX64,
+        wppond_runtime::Platform::current(),
         |_, _| {},
     )?;
     let dest = state.paths.site_app(&site.name).join("adminer.php");
@@ -298,7 +298,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     state.ca.issue_leaf(&state.tls_paths, &domain)?;
 
     // 2. Acquire the bundled runtimes (download-on-demand, cached by version).
-    let platform = wppond_runtime::Platform::WindowsX64;
+    let platform = wppond_runtime::Platform::current();
     state.runtime.ensure(
         wppond_runtime::Tool::Php,
         &site.php_version,
@@ -518,7 +518,7 @@ pub async fn change_php_version(
     state.runtime.ensure(
         wppond_runtime::Tool::Php,
         &new_ver,
-        wppond_runtime::Platform::WindowsX64,
+        wppond_runtime::Platform::current(),
         |_, _| {},
     )?;
 

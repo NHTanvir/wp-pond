@@ -35,6 +35,36 @@ pub enum Platform {
     LinuxX64,
 }
 
+impl Platform {
+    /// The platform this build is running on.
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::WindowsX64
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::LinuxX64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::MacArm64
+        }
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        {
+            Self::MacX64
+        }
+    }
+
+    /// Executable file extension for this platform (`.exe` on Windows, empty elsewhere).
+    pub fn exe_suffix(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => ".exe",
+            _ => "",
+        }
+    }
+}
+
 /// Single-file artifacts (`Raw*`) are copied into place rather than extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchiveKind {

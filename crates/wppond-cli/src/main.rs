@@ -146,7 +146,7 @@ async fn cmd_create(
 
     // Download runtimes
     let runtime = RuntimeManager::new(paths.data_dir().to_path_buf())?;
-    let platform = Platform::WindowsX64;
+    let platform = Platform::current();
 
     println!("  PHP {php}…");
     runtime.ensure(Tool::Php, php, platform, |dl, tot| {
