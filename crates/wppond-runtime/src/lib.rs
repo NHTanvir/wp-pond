@@ -20,10 +20,6 @@ pub use resolver::{tool_dir, Resolver};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     Php,
-    /// The FastCGI process manager. Separate from `Php` because the static-php
-    /// builds ship `php` (CLI) and `php-fpm` as two independent artifacts, and
-    /// both are needed: WP-CLI drives the CLI, nginx talks FastCGI to the FPM.
-    PhpFpm,
     MariaDb,
     Nginx,
     WpCli,
@@ -312,14 +308,6 @@ impl Manifest {
                     "php",
                 ),
                 lspec(
-                    Tool::PhpFpm,
-                    "8.5.5",
-                    "https://dl.static-php.dev/static-php-cli/bulk/php-8.5.5-fpm-linux-x86_64.tar.gz",
-                    ArchiveKind::TarGz,
-                    None,
-                    "php-fpm",
-                ),
-                lspec(
                     Tool::MariaDb,
                     "11.8.8",
                     "https://archive.mariadb.org/mariadb-11.8.8/bintar-linux-systemd-x86_64/mariadb-11.8.8-linux-systemd-x86_64.tar.gz",
@@ -404,7 +392,7 @@ pub fn normalize_php_version(v: &str) -> &str {
 /// PHP 7.x / 5.6 → official windows.php.net NTS x64 archives.
 /// Returns `None` if the tool is not PHP.
 fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
-    if !matches!(tool, Tool::Php | Tool::PhpFpm) {
+    if tool != Tool::Php {
         return None;
     }
     let major: u32 = version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -416,20 +404,18 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
         if major < 8 {
             return None;
         }
-        let sapi = if tool == Tool::PhpFpm { "fpm" } else { "cli" };
-        let exe = if tool == Tool::PhpFpm { "php-fpm" } else { "php" };
         return Some(ToolSpec {
             tool,
             version: version.to_string(),
             platform,
             url: format!(
-                "https://dl.static-php.dev/static-php-cli/bulk/php-{version}-{sapi}-linux-x86_64.tar.gz"
+                "https://dl.static-php.dev/static-php-cli/bulk/php-{version}-cli-linux-x86_64.tar.gz"
             ),
             sha256: String::new(),
             size: None,
             kind: ArchiveKind::TarGz,
             strip_prefix: None,
-            exe_rel: exe.to_string(),
+            exe_rel: "php".to_string(),
             license_files: Vec::new(),
         });
     }
