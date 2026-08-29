@@ -4,11 +4,15 @@ A native, **host-based (non-Docker)** local WordPress development tool, written 
 
 WP Pond supervises bundled **PHP, MariaDB, and nginx** binaries directly on the host (no Docker, no VM), routes `*.local` domains through a reverse proxy on ports 80/443, terminates TLS with a locally-trusted CA, and provisions WordPress with WP-CLI — all from a single desktop app. The goals are fast cold-start, a small footprint, single-binary distribution, and zero daemons.
 
-> **Status: early scaffold (Phase 0).** The foundation crates (`wppond-core`, `wppond-store`, `wppond-proto`) and the privileged helper are implemented; the remaining subsystem crates are typed contracts whose bodies are filled in per their phase. See the implementation plan (kept locally, not committed) for the full design.
+> **Status: feature-complete on Windows, verified live end-to-end.** All thirteen crates are implemented — no stubbed bodies remain — and the Tauri 2 desktop GUI ships with the app. Site create/start/stop, clone, export/import, blueprints, one-click WP admin login, Xdebug toggle, Adminer, and Mailpit mail capture all work against real bundled binaries.
+>
+> Working today: any PHP from **5.6 through 8.5** and any WordPress version, chosen per site and downloaded on demand; nginx reverse proxy on 80/443 with a locally-trusted CA; hosts-file and CA-trust changes brokered through the elevated helper.
 
 ## Platform
 
-Windows-first (development target). macOS and Linux are designed-for and arrive in a later port phase. Note: there is **no php-fpm on Windows**, so the PHP stack runs as `php-cgi.exe` FastCGI workers behind nginx.
+**Windows** is the supported and tested platform. Note: there is **no php-fpm on Windows**, so the PHP stack runs as `php-cgi.exe` FastCGI workers behind nginx.
+
+macOS and Linux are not yet supported: the privileged helper has CA-trust arms for both, but the rest of the workspace has no platform arms and neither target has been built or verified.
 
 ## Workspace layout
 
@@ -24,7 +28,7 @@ Windows-first (development target). macOS and Linux are designed-for and arrive 
 | `wppond-router` | front reverse-proxy router on 80/443 (`Router` trait; nginx impl) |
 | `wppond-provision` | WordPress provisioning via the bundled WP-CLI |
 | `wppond-helper` | tiny elevated helper: hosts-file edits + CA trust (enumerated actions only) |
-| `wppond-app` | the desktop app (Tauri 2 GUI lands in Phase 3) |
+| `wppond-app` | the desktop app — Tauri 2 GUI, command handlers, site orchestration |
 | `wppond-cli` | headless CLI over the core libraries |
 | `xtask` | developer task runner |
 
