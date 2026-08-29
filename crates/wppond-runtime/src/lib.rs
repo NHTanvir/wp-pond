@@ -538,6 +538,10 @@ impl RuntimeManager {
                     fs::create_dir_all(p)?;
                 }
                 fs::copy(archive, &dest)?;
+                // A downloaded file is 0644; a raw binary must be made runnable.
+                if spec.kind == ArchiveKind::RawExe {
+                    extract::set_executable(&dest)?;
+                }
             }
         }
 

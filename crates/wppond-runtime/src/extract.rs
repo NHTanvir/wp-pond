@@ -29,6 +29,38 @@ fn unsafe_path(name: &str) -> RuntimeError {
     RuntimeError::Other(format!("unsafe archive path rejected: {name}"))
 }
 
+/// Apply a Unix mode captured from an archive entry. Zip stores the mode in an
+/// extra field that `fs::File::create` cannot reproduce, so without this every
+/// extracted binary lands at 0644 and fails to exec with EACCES.
+#[cfg(unix)]
+pub fn apply_unix_mode(path: &Path, mode: Option<u32>) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(m) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(m & 0o7777))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn apply_unix_mode(_path: &Path, _mode: Option<u32>) -> Result<(), RuntimeError> {
+    Ok(())
+}
+
+/// Mark `path` executable by its owner (Unix only; a no-op on Windows, where
+/// executability comes from the file extension).
+pub fn set_executable(path: &Path) -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(perms.mode() | 0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Extract a zip into `dest`, applying `strip_prefix` and rejecting unsafe paths.
 pub fn extract_zip(
     archive: &Path,
@@ -54,8 +86,11 @@ pub fn extract_zip(
         if let Some(p) = out.parent() {
             fs::create_dir_all(p)?;
         }
+        let mode = entry.unix_mode();
         let mut of = fs::File::create(&out)?;
         io::copy(&mut entry, &mut of)?;
+        drop(of);
+        apply_unix_mode(&out, mode)?;
     }
     Ok(())
 }
