@@ -473,8 +473,17 @@ require __DIR__ . '/index.php';
         s.push_str(&format!("port={}\n", spec.mariadb_port));
         s.push_str(&format!("datadir=\"{datadir}\"\n"));
         s.push_str("bind-address=127.0.0.1\n");
-        s.push_str("named_pipe=ON\n");
-        s.push_str("lower_case_table_names=2\n");
+        // named_pipe is a Windows-only transport; mariadbd aborts with
+        // "unknown variable" if it appears on Linux. lower_case_table_names=2
+        // (store as given, compare case-insensitively) likewise requires a
+        // case-insensitive filesystem — on Linux it must be 0, or the server
+        // silently downgrades it and warns on every start.
+        if cfg!(windows) {
+            s.push_str("named_pipe=ON\n");
+            s.push_str("lower_case_table_names=2\n");
+        } else {
+            s.push_str("lower_case_table_names=0\n");
+        }
         s.push_str("innodb_buffer_pool_size=256M\n");
         s.push_str("skip-name-resolve=ON\n");
         s
@@ -520,12 +529,25 @@ mod tests {
     }
 
     #[test]
-    fn my_cnf_binds_loopback_with_named_pipe() {
+    fn my_cnf_binds_loopback() {
         let c = config::render_my_cnf(&spec());
         assert!(c.contains("port=13306"));
         assert!(c.contains("bind-address=127.0.0.1"));
-        assert!(c.contains("named_pipe=ON"));
         assert!(c.contains("D:/wppond/data/sites/demo/db"));
+    }
+
+    #[test]
+    fn my_cnf_omits_windows_only_settings_off_windows() {
+        let c = config::render_my_cnf(&spec());
+        if cfg!(windows) {
+            assert!(c.contains("named_pipe=ON"));
+            assert!(c.contains("lower_case_table_names=2"));
+        } else {
+            // mariadbd aborts on an unknown variable, and lower_case_table_names=2
+            // is invalid on a case-sensitive filesystem.
+            assert!(!c.contains("named_pipe"));
+            assert!(c.contains("lower_case_table_names=0"));
+        }
     }
 
     #[test]
