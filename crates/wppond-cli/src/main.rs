@@ -249,7 +249,7 @@ async fn cmd_create(
 
     // Provision WordPress
     println!("  provisioning WordPress {wp}…");
-    let php_exe = paths.php_dir(php).join("php.exe");
+    let php_exe = paths.php_dir(php).join(wppond_services::exe_name("php"));
     let prov = wppond_provision::Provisioner::new(
         php_exe,
         wp_phar,

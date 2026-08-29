@@ -361,7 +361,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     // 4. Provision WordPress via the bundled WP-CLI.
     let mariadb_bin_dir = state.paths.mariadb_dir(&site.db_version).join("bin");
     let prov = wppond_provision::Provisioner::new(
-        state.paths.php_dir(&site.php_version).join("php.exe"),
+        state.paths.php_dir(&site.php_version).join(wppond_services::exe_name("php")),
         wp_phar,
         state.paths.downloads_dir(),
         mariadb_bin_dir,
@@ -401,8 +401,8 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
 fn helper_exe() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("wppond-helper.exe")))
-        .unwrap_or_else(|| std::path::PathBuf::from("wppond-helper.exe"))
+        .and_then(|p| p.parent().map(|d| d.join(wppond_services::exe_name("wppond-helper"))))
+        .unwrap_or_else(|| std::path::PathBuf::from(wppond_services::exe_name("wppond-helper")))
 }
 
 /// Ask the elevated helper to add the `*.local` hosts entry. Failure surfaces as
