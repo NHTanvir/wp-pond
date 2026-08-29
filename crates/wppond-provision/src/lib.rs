@@ -248,8 +248,8 @@ impl Provisioner {
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
     /// MariaDB's bin dir is prepended to PATH so WP-CLI can find `mysql`/`mariadb`.
     async fn run_wp(&self, args: &[String], cwd: &Path) -> Result<(), (i32, String)> {
-        let base_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{};{}", self.mariadb_bin_dir.to_string_lossy(), base_path);
+        let base_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = prepend_path(&self.mariadb_bin_dir, &base_path);
         // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
         let mut full_args = vec!["-d".to_string(), "memory_limit=-1".to_string()];
         full_args.extend_from_slice(args);
@@ -271,6 +271,17 @@ impl Provisioner {
             Err((out.status.code().unwrap_or(-1), combined))
         }
     }
+}
+
+/// Prepend `dir` to a PATH-style variable using the platform's separator.
+///
+/// `join_paths` applies ';' on Windows and ':' elsewhere; hardcoding ';' fused
+/// the MariaDB bin directory onto the first existing entry on Unix, leaving both
+/// unusable, so WP-CLI could not find `mysql`/`mariadb`.
+fn prepend_path(dir: &Path, base: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(std::env::split_paths(base));
+    std::env::join_paths(dirs).unwrap_or_else(|_| base.to_os_string())
 }
 
 /// A 32-hex-char token derived from the wall clock. Local-dev magic-login only;
@@ -350,6 +361,18 @@ mod tests {
             "https://wordpress.org/wordpress-6.9.4.zip"
         );
         assert!(versioned_sha1_url("6.9.4").ends_with(".zip.sha1"));
+    }
+
+    #[test]
+    fn prepend_path_uses_the_platform_separator() {
+        let base = std::env::join_paths([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
+            .expect("join base");
+        let joined = prepend_path(Path::new("/opt/mariadb/bin"), &base);
+
+        let entries: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(entries.first().map(PathBuf::as_path), Some(Path::new("/opt/mariadb/bin")));
+        assert!(entries.contains(&PathBuf::from("/usr/bin")));
+        assert!(entries.contains(&PathBuf::from("/bin")));
     }
 
     #[test]
