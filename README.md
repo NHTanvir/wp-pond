@@ -10,9 +10,22 @@ WP Pond supervises bundled **PHP, MariaDB, and nginx** binaries directly on the 
 
 ## Platform
 
-**Windows** is the supported and tested platform. Note: there is **no php-fpm on Windows**, so the PHP stack runs as `php-cgi.exe` FastCGI workers behind nginx.
+**Windows** is the primary platform, verified end-to-end.
 
-macOS and Linux are not yet supported: the privileged helper has CA-trust arms for both, but the rest of the workspace has no platform arms and neither target has been built or verified.
+**Linux (x86_64)** now builds and runs natively. Every crate except the GUI
+compiles, the test suite passes, and `wppond create` was verified live on
+Ubuntu 26.04: it downloads the bundled PHP/MariaDB/nginx/WP-CLI, bootstraps the
+database, provisions WordPress, and serves it through nginx → PHP → MariaDB.
+Not yet exercised on Linux: the desktop GUI (needs the system libraries below),
+and the two privileged paths — `/etc/hosts` edits and CA trust — which the
+helper implements but which need root to try.
+
+**macOS** has CA-trust arms in the helper but no runtime artifacts yet.
+
+PHP is not run under php-fpm on any platform. The static PHP builds are
+CLI-only, so nginx reverse-proxies to PHP's built-in web server (`php -S`).
+On Linux, static PHP builds exist for **8.0+ only** — the 7.x/5.6 versions
+available on Windows have no static Linux equivalent.
 
 ## Workspace layout
 
@@ -41,7 +54,19 @@ cargo run -p wppond-cli -- info      # show resolved paths/config
 cargo run -p wppond-app              # initialize the environment
 ```
 
-Requires a stable Rust toolchain on the `x86_64-pc-windows-msvc` target (MSVC build tools, for the bundled SQLite C compile).
+On Windows this requires a stable Rust toolchain on the `x86_64-pc-windows-msvc`
+target (MSVC build tools, for the bundled SQLite C compile).
+
+On Linux the CLI and libraries need only a stable toolchain and a C compiler.
+The Tauri GUI additionally needs its system libraries — on Ubuntu:
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev \
+  libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf
+```
+
+Without them `cargo build -p wppond-app` stops at `libdbus-sys`; the rest of the
+workspace still builds, so use `--exclude wppond-app` to skip the GUI.
 
 ## License
 
