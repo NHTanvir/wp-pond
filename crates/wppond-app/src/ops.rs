@@ -481,6 +481,25 @@ pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     Ok(SiteDto::from(&updated))
 }
 
+/// Every PHP version installable on this platform, newest first.
+///
+/// Blocking network work, so it runs on the blocking pool rather than stalling
+/// the UI thread. A failure is not fatal to the caller: the frontend falls back
+/// to its built-in list so the picker always has something to show.
+pub async fn list_php_versions(state: &AppState) -> Result<Vec<String>, CmdError> {
+    let cache_dir = state.paths.cache_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        wppond_runtime::versions::php_versions(
+            wppond_runtime::Platform::current(),
+            &cache_dir,
+            wppond_runtime::versions::DEFAULT_TTL,
+        )
+    })
+    .await
+    .map_err(|e| CmdError::Internal(e.to_string()))?
+    .map_err(CmdError::from)
+}
+
 fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     let php = state.paths.php_dir(&site.php_version);
     let mariadb = state.paths.mariadb_dir(&site.db_version);

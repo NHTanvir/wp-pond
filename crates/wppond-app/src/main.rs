@@ -23,6 +23,14 @@ use state::AppState;
 type AppStateHandle = Arc<Mutex<AppState>>;
 
 #[tauri::command]
+async fn list_php_versions(
+    state: tauri::State<'_, AppStateHandle>,
+) -> Result<Vec<String>, CmdError> {
+    let s = state.lock().await;
+    ops::list_php_versions(&s).await
+}
+
+#[tauri::command]
 async fn list_sites(state: tauri::State<'_, AppStateHandle>) -> Result<Vec<SiteDto>, CmdError> {
     let s = state.lock().await;
     ops::list_sites(&s)
@@ -204,6 +212,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_sites,
+            list_php_versions,
             create_site,
             start_site,
             stop_site,

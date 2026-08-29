@@ -2,10 +2,13 @@
 const invoke = window.__TAURI__.core.invoke;
 
 // ── Version option lists (also used to populate the create form) ──
-const PHP_VERSIONS = [
+// Fallback only. The real list is fetched from upstream at startup (hundreds of
+// releases); these are used if that request fails so the picker is never empty.
+const PHP_VERSIONS_FALLBACK = [
   '8.5.5', '8.4.20', '8.3.30', '8.2.28', '8.1.32',
   '8.0.30', '7.4.33', '7.3.33', '7.2.34', '7.1.33', '7.0.33', '5.6.40',
 ];
+let PHP_VERSIONS = PHP_VERSIONS_FALLBACK.slice();
 const WP_VERSIONS = [
   'latest', '6.8.1', '6.7.2', '6.6.2', '6.5.5', '6.4.3',
   '6.3.4', '6.0.9', '5.9.10', '5.8.10', '5.6.14', '5.0.21', '4.9.26',
@@ -84,6 +87,148 @@ function promptDialog(title, label, value, okLabel) {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeDialog(input.value); });
     dlg.classList.add('show');
     setTimeout(() => { input.focus(); input.select(); }, 30);
+  });
+}
+
+// ── Searchable version picker ──────────────────────────────────────────────
+// A plain <select> of 340 PHP releases is unusable, so this filters as you type:
+// "8.1" narrows to every 8.1.x, "8.1.2" narrows further. Any exact x.y.z may be
+// typed even if it is absent from the index — provisioning builds the download
+// URL from the string, so unlisted versions still resolve.
+const isExactVersion = (v) => /^\d+\.\d+\.\d+$/.test(v.trim());
+
+function matchVersions(list, query) {
+  const q = query.trim();
+  if (!q) return list;
+  const starts = [];
+  const contains = [];
+  for (const v of list) {
+    if (v.startsWith(q)) starts.push(v);
+    else if (v.includes(q)) contains.push(v);
+  }
+  return starts.concat(contains);
+}
+
+function attachCombo(input, listEl, getOptions, opts) {
+  const onPick = (opts && opts.onPick) || (() => {});
+  let active = -1;
+  let shown = [];
+
+  const close = () => {
+    listEl.hidden = true;
+    active = -1;
+  };
+
+  const render = () => {
+    shown = matchVersions(getOptions(), input.value);
+    if (!shown.length) {
+      const typed = input.value.trim();
+      listEl.innerHTML =
+        '<div class="combo-empty">' +
+        (isExactVersion(typed)
+          ? 'Not in the index — will be downloaded directly if it exists.'
+          : 'No matching version.') +
+        '</div>';
+      listEl.hidden = false;
+      return;
+    }
+    if (active >= shown.length) active = shown.length - 1;
+    listEl.innerHTML = shown
+      .map((v, i) => {
+        const tag = v === getOptions()[0] ? '<span class="combo-tag">newest</span>' : '';
+        return (
+          '<div class="combo-item' + (i === active ? ' is-active' : '') +
+          '" data-v="' + esc(v) + '"><span>' + esc(v) + '</span>' + tag + '</div>'
+        );
+      })
+      .join('');
+    listEl.hidden = false;
+    const cur = listEl.children[active];
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  };
+
+  const commit = (v) => {
+    input.value = v;
+    close();
+    onPick(v);
+  };
+
+  input.addEventListener('focus', render);
+  input.addEventListener('input', () => {
+    active = -1;
+    render();
+    onPick(input.value);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (listEl.hidden) return render();
+      active += e.key === 'ArrowDown' ? 1 : -1;
+      if (active < 0) active = shown.length - 1;
+      if (active >= shown.length) active = 0;
+      render();
+    } else if (e.key === 'Enter') {
+      if (!listEl.hidden && active >= 0 && shown[active]) {
+        e.preventDefault();
+        commit(shown[active]);
+      }
+    } else if (e.key === 'Escape') {
+      close();
+    }
+  });
+  listEl.addEventListener('mousedown', (e) => {
+    const item = e.target.closest('.combo-item');
+    if (!item) return;
+    e.preventDefault();
+    commit(item.dataset.v);
+  });
+  input.addEventListener('blur', () => setTimeout(close, 120));
+
+  return { render, close };
+}
+
+// Pull the real version index from the engine. Non-fatal: on failure the
+// hardcoded fallback stays in place.
+async function loadPhpVersions() {
+  try {
+    const list = await invoke('list_php_versions');
+    if (Array.isArray(list) && list.length) PHP_VERSIONS = list;
+  } catch (e) {
+    console.warn('PHP version index unavailable, using fallback list:', e);
+  }
+  const hint = $('f-php-hint');
+  if (hint) {
+    hint.textContent =
+      PHP_VERSIONS.length + ' versions available — type to filter (e.g. 8.1)';
+  }
+}
+
+function searchSelectDialog(title, label, getOptions, current, okLabel, hint) {
+  return new Promise((resolve) => {
+    dlgResolve = resolve;
+    $('dlg-title').textContent = title;
+    $('dlg-body').innerHTML =
+      '<div class="field"><label>' + esc(label) + '</label>' +
+      '<div class="combo"><input id="dlg-combo" type="text" autocomplete="off" spellcheck="false" ' +
+      'placeholder="Search, e.g. 8.1" value="' + esc(current || '') + '"/>' +
+      '<div class="combo-list" id="dlg-combo-list" hidden></div></div>' +
+      (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') +
+      '</div>';
+    const input = $('dlg-combo');
+    const ok = $('dlg-ok');
+    ok.textContent = okLabel || 'Apply';
+    ok.className = 'btn btn-primary';
+    const sync = () => {
+      // Only a full x.y.z can be provisioned, so a partial filter must not apply.
+      ok.disabled = !isExactVersion(input.value);
+    };
+    attachCombo(input, $('dlg-combo-list'), getOptions, { onPick: sync });
+    sync();
+    ok.onclick = () => {
+      if (isExactVersion(input.value)) closeDialog(input.value.trim());
+    };
+    dlg.classList.add('show');
+    setTimeout(() => input.focus(), 30);
   });
 }
 
@@ -233,7 +378,14 @@ $('tools-xdebug').addEventListener('change', (e) => applyXdebug(e.target.checked
 // ── PHP version change ──
 async function changePhp() {
   if (!sel) return;
-  const v = await selectDialog('Change PHP version', 'PHP version for ' + sel.name, PHP_VERSIONS, sel.phpVersion, 'Switch');
+  const v = await searchSelectDialog(
+    'Change PHP version',
+    'PHP version for ' + sel.name,
+    () => PHP_VERSIONS,
+    sel.phpVersion,
+    'Switch',
+    PHP_VERSIONS.length + ' versions available — type to filter (e.g. 8.1)'
+  );
   if (!v || v === sel.phpVersion) return;
   toast('Switching to PHP ' + v + '…');
   try {
@@ -328,7 +480,7 @@ $('searchInput').addEventListener('input', (e) => { filter = e.target.value.trim
 const createModal = $('createModal');
 function openCreate() {
   // populate version selects
-  $('f-php').innerHTML = PHP_VERSIONS.map((v) => '<option value="' + v + '">PHP ' + v + '</option>').join('');
+  $('f-php').value = PHP_VERSIONS[0] || '8.5.5';
   $('f-wp').innerHTML = WP_VERSIONS.map((v) => '<option value="' + v + '">' + (v === 'latest' ? 'Latest' : v) + '</option>').join('');
   createModal.classList.add('show');
   setTimeout(() => $('f-name').focus(), 30);
@@ -350,6 +502,13 @@ $('f-name').addEventListener('input', (e) => {
 $('submitCreate').addEventListener('click', async () => {
   const nameVal = $('f-name').value.trim();
   if (!nameVal) { $('f-name').focus(); toast('Enter a site name'); return; }
+  // The picker filters as you type, so the field can still hold a partial
+  // query like "8.1" when the user submits without choosing a match.
+  if (!isExactVersion($('f-php').value)) {
+    $('f-php').focus();
+    toast('Pick a full PHP version, e.g. 8.1.32');
+    return;
+  }
   const btn = $('submitCreate');
   btn.disabled = true;
   btn.innerHTML = '<span class="spin"></span> Creating…';
@@ -390,4 +549,6 @@ async function refresh() {
   if (sel) sel = sites.find((s) => s.id === sel.id) || null;
   renderList(); renderDetail();
 }
+attachCombo($('f-php'), $('f-php-list'), () => PHP_VERSIONS);
+loadPhpVersions();
 refresh();
