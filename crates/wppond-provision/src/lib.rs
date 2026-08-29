@@ -175,6 +175,12 @@ pub struct Provisioner {
     cache_dir: PathBuf,
     /// MariaDB `bin/` directory — prepended to PATH so WP-CLI can invoke `mysql`/`mariadb`.
     mariadb_bin_dir: PathBuf,
+    /// `LD_LIBRARY_PATH` for a package-based PHP, which must run against the
+    /// libraries bundled with it. `None` for a static build.
+    php_lib_path: Option<String>,
+    /// php.ini to run WP-CLI under. Required when the build loads extensions
+    /// from disk: WP-CLI is a .phar, so without Phar it cannot even start.
+    php_ini: Option<PathBuf>,
 }
 
 impl Provisioner {
@@ -189,7 +195,22 @@ impl Provisioner {
             wp_phar,
             cache_dir,
             mariadb_bin_dir,
+            php_lib_path: None,
+            php_ini: None,
         }
+    }
+
+    /// Run WP-CLI under `php_ini`, so a package-based build loads its
+    /// extensions (Phar above all) instead of starting bare.
+    pub fn with_php_ini(mut self, ini: Option<PathBuf>) -> Self {
+        self.php_ini = ini;
+        self
+    }
+
+    /// Run PHP against the libraries bundled with it (5.6/7.x on Linux).
+    pub fn with_php_lib_path(mut self, lib_path: Option<String>) -> Self {
+        self.php_lib_path = lib_path;
+        self
     }
 
     /// core download → config create → db create → core install (plan §9),
@@ -256,12 +277,19 @@ impl Provisioner {
         let new_path = prepend_path(&self.mariadb_bin_dir, &base_path);
         // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
         let mut full_args = vec!["-d".to_string(), "memory_limit=-1".to_string()];
+        if let Some(ini) = &self.php_ini {
+            full_args.push("-c".to_string());
+            full_args.push(ini.to_string_lossy().into_owned());
+        }
         full_args.extend_from_slice(args);
         let mut cmd = tokio::process::Command::new(&self.php_bin);
         cmd.args(&full_args)
             .current_dir(cwd)
             .env("XDEBUG_MODE", "off")
             .env("PATH", &new_path);
+        if let Some(libs) = &self.php_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
+        }
         // No console window flash for each WP-CLI invocation during provisioning.
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);

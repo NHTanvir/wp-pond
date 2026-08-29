@@ -360,15 +360,21 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
 
     // 4. Provision WordPress via the bundled WP-CLI.
     let mariadb_bin_dir = state.paths.mariadb_dir(&site.db_version).join("bin");
+    let layout = php_layout(state, &site);
     let prov = wppond_provision::Provisioner::new(
-        state
-            .paths
-            .php_dir(&site.php_version)
-            .join(wppond_services::exe_name("php")),
+        layout.bin,
         wp_phar,
         state.paths.downloads_dir(),
         mariadb_bin_dir,
-    );
+    )
+    .with_php_lib_path(layout.lib_path)
+    .with_php_ini(layout.ext_dir.as_ref().map(|_| {
+        state
+            .paths
+            .site_conf(&site.name)
+            .join("php")
+            .join("php.ini")
+    }));
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.clone(),
         url: format!("https://{domain}"),
@@ -500,11 +506,24 @@ pub async fn list_php_versions(state: &AppState) -> Result<Vec<String>, CmdError
     .map_err(CmdError::from)
 }
 
+/// Layout of the PHP this site runs: a static single binary, or a package
+/// bundle (5.6/7.x on Linux) that must run against its own libraries.
+fn php_layout(state: &AppState, site: &Site) -> wppond_runtime::debbundle::PhpLayout {
+    wppond_runtime::debbundle::php_layout(
+        &state.paths.php_dir(&site.php_version),
+        &site.php_version,
+    )
+}
+
 fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     let php = state.paths.php_dir(&site.php_version);
     let mariadb = state.paths.mariadb_dir(&site.db_version);
     let nginx = state.paths.nginx_dir(&state.config.default_nginx);
-    Binaries::resolve(&php, &mariadb, &nginx)
+    let layout = php_layout(state, site);
+    let mut bins = Binaries::resolve(&php, &mariadb, &nginx);
+    bins.php_cgi = layout.bin;
+    bins.php_lib_path = layout.lib_path;
+    bins
 }
 
 fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
@@ -520,6 +539,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         http_port: site.http_port,
         mariadb_port: site.http_port.wrapping_add(2000),
         php_port: site.http_port.wrapping_add(1000),
+        php_ext_dir: php_layout(state, site).ext_dir,
     }
 }
 

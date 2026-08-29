@@ -36,6 +36,9 @@ pub struct SiteSpec {
     pub http_port: u16,
     pub mariadb_port: u16,
     pub php_port: u16,
+    /// Extension directory for a package-based PHP (5.6/7.x on Linux), whose
+    /// extensions are loadable `.so` files rather than compiled in.
+    pub php_ext_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -226,6 +229,9 @@ pub struct Binaries {
     pub mariadb_install_db: PathBuf,
     pub php_cgi: PathBuf,
     pub nginx: PathBuf,
+    /// `LD_LIBRARY_PATH` for a package-based PHP, which runs against the
+    /// libraries bundled with it rather than the host's.
+    pub php_lib_path: Option<String>,
 }
 
 impl Binaries {
@@ -237,6 +243,7 @@ impl Binaries {
             mariadb_install_db: mariadb_install_db_path(mariadb_dir),
             php_cgi: php_dir.join(exe_name("php")),
             nginx: nginx_dir.join(exe_name("nginx")),
+            php_lib_path: None,
         }
     }
 }
@@ -311,16 +318,23 @@ pub fn build_service_specs(
         id: ServiceId(format!("site:{}/php-cgi", spec.slug)),
         program: bins.php_cgi.clone(),
         args: vec![
+            // -c must precede the router script: PHP stops parsing its own
+            // options at the first positional argument, so anything after
+            // router.php is passed to the script and the ini is silently
+            // ignored — taking upload limits, memory_limit and timezone with it.
+            "-c".into(),
+            disp(&conf.join("php")),
             "-S".into(),
             format!("127.0.0.1:{}", spec.php_port),
             "-t".into(),
             disp(&app_dir),
             disp(&router_php),
-            "-c".into(),
-            disp(&conf.join("php")),
         ],
         cwd: spec.site_root.clone(),
-        env: vec![],
+        env: match &bins.php_lib_path {
+            Some(p) => vec![("LD_LIBRARY_PATH".to_string(), p.clone())],
+            None => vec![],
+        },
         readiness: Readiness::TcpPort {
             host: loopback,
             port: spec.php_port,
@@ -430,7 +444,51 @@ require __DIR__ . '/index.php';
             .unwrap_or(8);
         let mut s = String::new();
         s.push_str(&format!("; WP Pond php.ini for {}\n", spec.slug));
-        if major < 8 {
+        if let Some(ext_dir) = &spec.php_ext_dir {
+            // Package-based PHP (5.6/7.x on Linux): extensions are loadable .so
+            // files. Order matters — mysqlnd backs mysqli/pdo_mysql, and pdo
+            // must be present before its drivers.
+            s.push_str(&format!("extension_dir = \"{}\"\n", fwd(ext_dir)));
+            for ext in &[
+                // WP-CLI ships as a .phar and WordPress requires JSON, so
+                // these two are what make provisioning work at all.
+                "phar.so",
+                "json.so",
+                "mysqlnd.so",
+                "mysqli.so",
+                "pdo.so",
+                "pdo_mysql.so",
+                "mbstring.so",
+                "ctype.so",
+                "iconv.so",
+                "tokenizer.so",
+                "curl.so",
+                "gd.so",
+                "xml.so",
+                "dom.so",
+                "simplexml.so",
+                "xmlreader.so",
+                "xmlwriter.so",
+                "zip.so",
+                "exif.so",
+                "fileinfo.so",
+                "sockets.so",
+                "ftp.so",
+                "intl.so",
+                "bcmath.so",
+            ] {
+                // Only enable what this bundle actually shipped; a missing
+                // extension is a startup warning on every request otherwise.
+                if ext_dir.join(ext).exists() {
+                    s.push_str(&format!("extension={ext}\n"));
+                }
+            }
+            // OPcache is a Zend extension; loading it with `extension=` warns
+            // on every startup and leaves it disabled.
+            if ext_dir.join("opcache.so").exists() {
+                s.push_str("zend_extension=opcache.so\n");
+            }
+        } else if major < 8 {
             // Official PHP Windows build: extensions live in ext/ as DLLs.
             if let Some(dir) = php_install_dir {
                 let ext_dir = fwd(&dir.join("ext"));
@@ -519,6 +577,7 @@ mod tests {
             http_port: 10000,
             mariadb_port: 13306,
             php_port: 19000,
+            php_ext_dir: None,
         }
     }
 
@@ -538,6 +597,31 @@ mod tests {
         let c = config::render_php_ini(&spec(), None);
         assert!(c.contains("cgi.fix_pathinfo=1"));
         assert!(!c.contains("extension="));
+    }
+
+    #[test]
+    fn php_ini_flag_precedes_the_router_script() {
+        let spec = spec();
+        let bins = Binaries {
+            mariadbd: PathBuf::from("mariadbd"),
+            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            php_cgi: PathBuf::from("php"),
+            nginx: PathBuf::from("nginx"),
+            php_lib_path: None,
+        };
+        let specs = build_service_specs(&spec, &bins);
+        let php = specs
+            .iter()
+            .find(|s| s.id.0.ends_with("/php-cgi"))
+            .expect("php service");
+        let c = php.args.iter().position(|a| a == "-c").expect("-c passed");
+        let script = php
+            .args
+            .iter()
+            .position(|a| a.ends_with("router.php"))
+            .expect("router script passed");
+        // PHP stops parsing options at the first positional argument.
+        assert!(c < script, "-c must come before the script: {:?}", php.args);
     }
 
     #[test]
@@ -571,6 +655,7 @@ mod tests {
     #[test]
     fn service_specs_target_correct_ports_and_binaries() {
         let bins = Binaries {
+            php_lib_path: None,
             mariadbd: PathBuf::from("mariadbd.exe"),
             mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
             php_cgi: PathBuf::from("php.exe"),

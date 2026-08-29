@@ -135,6 +135,23 @@ fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
     }
 }
 
+/// Fold in versions that come from somewhere other than the scraped index.
+///
+/// On Linux, PHP 5.6 and 7.x have no static build and are installed from the
+/// pinned package bundle instead; they belong in the same list, since from the
+/// user's side they are simply installable versions.
+fn merge_extra(platform: Platform, versions: &mut Vec<String>) {
+    if platform != Platform::LinuxX64 {
+        return;
+    }
+    for v in crate::debbundle::available_versions() {
+        if !versions.contains(&v) {
+            versions.push(v);
+        }
+    }
+    sort_desc(versions);
+}
+
 /// Every PHP version upstream publishes a binary for on `platform`, newest first.
 ///
 /// Served from `<cache_dir>` when the cached copy is younger than `ttl`. If the
@@ -153,7 +170,9 @@ pub fn php_versions(
     if let Some(c) = &cached {
         let age = now_secs().saturating_sub(c.fetched_at);
         if age < ttl.as_secs() && !c.versions.is_empty() {
-            return Ok(c.versions.clone());
+            let mut v = c.versions.clone();
+            merge_extra(platform, &mut v);
+            return Ok(v);
         }
     }
 
@@ -167,7 +186,8 @@ pub fn php_versions(
 
     match download::fetch_text(url) {
         Ok(body) => {
-            let versions = scrape_for(platform, &body);
+            let mut versions = scrape_for(platform, &body);
+            merge_extra(platform, &mut versions);
             if versions.is_empty() {
                 // Upstream reachable but unparseable (layout changed). Prefer a
                 // stale list over pretending nothing exists.
@@ -263,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn linux_list_includes_the_package_based_releases() {
+        let mut v = vec!["8.5.5".to_string()];
+        merge_extra(Platform::LinuxX64, &mut v);
+        for want in ["7.4.33", "7.0.33", "5.6.40"] {
+            assert!(v.contains(&want.to_string()), "missing {want}");
+        }
+        // Still newest-first after merging.
+        assert_eq!(v.first().map(String::as_str), Some("8.5.5"));
+        assert_eq!(v.last().map(String::as_str), Some("5.6.40"));
+    }
+
+    #[test]
+    fn windows_list_is_left_alone() {
+        let mut v = vec!["8.5.5".to_string()];
+        merge_extra(Platform::WindowsX64, &mut v);
+        assert_eq!(v, vec!["8.5.5"]);
+    }
+
+    #[test]
     fn fresh_cache_is_served_without_network() {
         let dir = std::env::temp_dir().join(format!("wppond-ver-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -278,7 +317,10 @@ mod tests {
         .unwrap();
 
         let got = php_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
-        assert_eq!(got, vec!["8.4.1"]);
+        // Served from cache without a fetch, with the package-based releases
+        // folded in — those are pinned locally, not part of the scraped index.
+        assert!(got.contains(&"8.4.1".to_string()));
+        assert!(got.contains(&"7.4.33".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

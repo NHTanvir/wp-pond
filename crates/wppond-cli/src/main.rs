@@ -237,11 +237,16 @@ async fn cmd_create(
 
     // Start services
     let mariadb_base = paths.mariadb_dir(&cfg.default_mariadb);
-    let bins = Binaries::resolve(
+    // PHP 5.6/7.x on Linux is a package bundle: its binary sits inside the
+    // install prefix and it must run against its own libraries.
+    let php_layout = wppond_runtime::debbundle::php_layout(&paths.php_dir(php), php);
+    let mut bins = Binaries::resolve(
         &paths.php_dir(php),
         &mariadb_base,
         &paths.nginx_dir(&cfg.default_nginx),
     );
+    bins.php_cgi = php_layout.bin.clone();
+    bins.php_lib_path = php_layout.lib_path.clone();
     let spec = SiteSpec {
         slug: name.to_string(),
         domain: domain.clone(),
@@ -254,6 +259,7 @@ async fn cmd_create(
         http_port: http,
         mariadb_port: http.wrapping_add(2000),
         php_port: http.wrapping_add(1000),
+        php_ext_dir: php_layout.ext_dir.clone(),
     };
     let supervisor = Supervisor::new();
     println!("  starting services…");
@@ -269,12 +275,18 @@ async fn cmd_create(
 
     // Provision WordPress
     println!("  provisioning WordPress {wp}…");
-    let php_exe = paths.php_dir(php).join(wppond_services::exe_name("php"));
     let prov = wppond_provision::Provisioner::new(
-        php_exe,
+        php_layout.bin.clone(),
         wp_phar,
         paths.downloads_dir(),
         mariadb_base.join("bin"),
+    )
+    .with_php_lib_path(php_layout.lib_path.clone())
+    .with_php_ini(
+        php_layout
+            .ext_dir
+            .as_ref()
+            .map(|_| paths.site_conf(name).join("php").join("php.ini")),
     );
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.to_string(),

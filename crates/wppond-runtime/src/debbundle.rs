@@ -195,6 +195,45 @@ pub fn extension_dir(install_dir: &Path) -> Option<PathBuf> {
     best
 }
 
+/// Where a PHP installation keeps its binary, libraries and extensions.
+///
+/// A static build is one self-contained file; a package bundle is a small
+/// filesystem tree that must be run with its own libraries. Callers should not
+/// have to know which they got, so this answers for both.
+#[derive(Debug, Clone)]
+pub struct PhpLayout {
+    /// The `php` executable to run.
+    pub bin: PathBuf,
+    /// `LD_LIBRARY_PATH` value, when the build needs its bundled libraries.
+    pub lib_path: Option<String>,
+    /// Directory of loadable extensions, when they are not compiled in.
+    pub ext_dir: Option<PathBuf>,
+}
+
+/// Resolve the layout of the PHP installed at `install_dir` for `version`.
+pub fn php_layout(install_dir: &Path, version: &str) -> PhpLayout {
+    match bundle_for(version) {
+        Some(b) => {
+            let paths = library_paths(install_dir)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(":");
+            PhpLayout {
+                bin: install_dir.join(&b.exe),
+                lib_path: Some(paths),
+                ext_dir: extension_dir(install_dir),
+            }
+        }
+        // static-php builds compile every extension in and link statically.
+        None => PhpLayout {
+            bin: install_dir.join(format!("php{}", std::env::consts::EXE_SUFFIX)),
+            lib_path: None,
+            ext_dir: None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +298,34 @@ mod tests {
             "extension dir should be found"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layout_differs_between_static_and_bundled_builds() {
+        let dir = Path::new("/runtimes/php/8.5.5");
+        let stat = php_layout(dir, "8.5.5");
+        assert_eq!(
+            stat.bin,
+            dir.join(format!("php{}", std::env::consts::EXE_SUFFIX))
+        );
+        assert!(
+            stat.lib_path.is_none(),
+            "a static build needs no library path"
+        );
+        assert!(
+            stat.ext_dir.is_none(),
+            "a static build has no loadable extensions"
+        );
+
+        let dir = Path::new("/runtimes/php/7.4.33");
+        let bundled = php_layout(dir, "7.4.33");
+        assert!(bundled.bin.ends_with("usr/bin/php7.4"));
+        let libs = bundled
+            .lib_path
+            .expect("bundled build needs its own libraries");
+        assert!(libs.contains("usr/lib/x86_64-linux-gnu"));
+        // libpcre3 installs to /lib, not /usr/lib, so both must be searched.
+        assert!(libs.contains(":/runtimes/php/7.4.33/lib/x86_64-linux-gnu"));
     }
 
     #[test]
