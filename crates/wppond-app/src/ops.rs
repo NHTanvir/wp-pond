@@ -479,12 +479,7 @@ fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     let php = state.paths.php_dir(&site.php_version);
     let mariadb = state.paths.mariadb_dir(&site.db_version);
     let nginx = state.paths.nginx_dir(&state.config.default_nginx);
-    Binaries {
-        mariadbd: mariadb.join("bin").join("mariadbd.exe"),
-        mariadb_install_db: mariadb.join("bin").join("mariadb-install-db.exe"),
-        php_cgi: php.join("php.exe"),
-        nginx: nginx.join("nginx.exe"),
-    }
+    Binaries::resolve(&php, &mariadb, &nginx)
 }
 
 fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {

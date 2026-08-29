@@ -145,14 +145,19 @@ impl SiteRuntime {
             std::fs::remove_dir_all(&datadir)?;
         }
         std::fs::create_dir_all(&datadir)?;
-        let install_db = bins.mariadbd.parent()
-            .map(|p| p.join("mariadb-install-db.exe"))
-            .unwrap_or_else(|| PathBuf::from("mariadb-install-db.exe"));
+        let install_db = &bins.mariadb_install_db;
         // The bundled MariaDB 11.8 Windows `mariadb-install-db.exe` accepts ONLY
         // `--datadir` — it rejects `--no-defaults`/`--auth-root-authentication-method`
         // (verified live: "unknown option"). basedir is auto-detected from the exe.
-        let mut cmd = tokio::process::Command::new(&install_db);
+        let mut cmd = tokio::process::Command::new(install_db);
         cmd.arg(format!("--datadir={}", fwd(&datadir)));
+        // The Linux script lives in scripts/, not next to mariadbd, so it cannot
+        // infer the install root and must be told where it is.
+        #[cfg(not(windows))]
+        if let Some(basedir) = install_db.parent().and_then(|p| p.parent()) {
+            cmd.arg(format!("--basedir={}", fwd(basedir)));
+            cmd.arg("--auth-root-authentication-method=normal");
+        }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let status = cmd
@@ -171,8 +176,8 @@ impl SiteRuntime {
     /// Connect to the running MariaDB and create the site database + user.
     async fn provision_mariadb(&self, bins: &Binaries) -> Result<(), ServiceError> {
         let client = bins.mariadbd.parent()
-            .map(|p| p.join("mariadb.exe"))
-            .unwrap_or_else(|| PathBuf::from("mariadb.exe"));
+            .map(|p| p.join(exe_name("mariadb")))
+            .unwrap_or_else(|| PathBuf::from(exe_name("mariadb")));
         let sql = format!(
             "CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\
              CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{pass}';\
@@ -222,6 +227,36 @@ pub struct Binaries {
     pub mariadb_install_db: PathBuf,
     pub php_cgi: PathBuf,
     pub nginx: PathBuf,
+}
+
+impl Binaries {
+    /// Resolve the bundled binaries from their runtime install roots, applying
+    /// the per-platform layout so callers do not hardcode `.exe`.
+    pub fn resolve(php_dir: &Path, mariadb_dir: &Path, nginx_dir: &Path) -> Self {
+        Binaries {
+            mariadbd: mariadb_dir.join("bin").join(exe_name("mariadbd")),
+            mariadb_install_db: mariadb_install_db_path(mariadb_dir),
+            php_cgi: php_dir.join(exe_name("php")),
+            nginx: nginx_dir.join(exe_name("nginx")),
+        }
+    }
+}
+
+/// Append the platform's executable suffix (`.exe` on Windows, nothing elsewhere).
+pub fn exe_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The data-directory bootstrapper moves between distributions: the Windows
+/// package ships `bin/mariadb-install-db.exe`, while the Linux bintar ships
+/// `scripts/mariadb-install-db`, a shell script that needs an explicit
+/// `--basedir` because it does not sit next to the server binary.
+pub fn mariadb_install_db_path(mariadb_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        mariadb_dir.join("bin").join("mariadb-install-db.exe")
+    } else {
+        mariadb_dir.join("scripts").join("mariadb-install-db")
+    }
 }
 
 fn default_backoff() -> wppond_supervisor::Backoff {

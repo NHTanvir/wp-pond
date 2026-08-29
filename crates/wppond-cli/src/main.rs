@@ -217,12 +217,11 @@ async fn cmd_create(
 
     // Start services
     let mariadb_base = paths.mariadb_dir(&cfg.default_mariadb);
-    let bins = Binaries {
-        php_cgi: paths.php_dir(php).join("php.exe"),
-        mariadbd: mariadb_base.join("bin").join("mariadbd.exe"),
-        mariadb_install_db: mariadb_base.join("bin").join("mariadb-install-db.exe"),
-        nginx: paths.nginx_dir(&cfg.default_nginx).join("nginx.exe"),
-    };
+    let bins = Binaries::resolve(
+        &paths.php_dir(php),
+        &mariadb_base,
+        &paths.nginx_dir(&cfg.default_nginx),
+    );
     let spec = SiteSpec {
         slug: name.to_string(),
         domain: domain.clone(),
