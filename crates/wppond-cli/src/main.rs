@@ -247,6 +247,7 @@ async fn cmd_create(
     );
     bins.php_cgi = php_layout.bin.clone();
     bins.php_lib_path = php_layout.lib_path.clone();
+    bins.php_fcgi = php_layout.fcgi.clone();
     let spec = SiteSpec {
         slug: name.to_string(),
         domain: domain.clone(),
@@ -260,6 +261,7 @@ async fn cmd_create(
         mariadb_port: http.wrapping_add(2000),
         php_port: http.wrapping_add(1000),
         php_ext_dir: php_layout.ext_dir.clone(),
+        php_fastcgi: php_layout.fcgi.is_some(),
     };
     let supervisor = Supervisor::new();
     println!("  starting services…");
@@ -282,6 +284,10 @@ async fn cmd_create(
         mariadb_base.join("bin"),
     )
     .with_php_lib_path(php_layout.lib_path.clone())
+    .with_legacy_support(
+        php,
+        wppond_provision::legacy::cached_core(&wp_core_cache, wp),
+    )
     .with_php_ini(
         php_layout
             .ext_dir

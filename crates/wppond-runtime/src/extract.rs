@@ -17,8 +17,23 @@ pub fn safe_rel(name: &str, strip_prefix: Option<&str>) -> Option<PathBuf> {
         if comp.is_empty() || comp == "." {
             continue;
         }
-        if comp == ".." || comp.contains(':') {
-            return None; // path traversal / absolute / NTFS ADS
+        if comp == ".." {
+            return None; // path traversal
+        }
+        // A drive-qualified first component ("C:", "C:foo") escapes the
+        // destination on Windows and is never legitimate in an archive.
+        if rel.as_os_str().is_empty()
+            && comp.len() >= 2
+            && comp.as_bytes()[1] == b':'
+            && comp.as_bytes()[0].is_ascii_alphabetic()
+        {
+            return None;
+        }
+        // Elsewhere a colon only means something on Windows, where it opens an
+        // NTFS alternate data stream. On Unix it is an ordinary filename
+        // character — Perl man pages ship names like "Defoma::Common.3pm".
+        if cfg!(windows) && comp.contains(':') {
+            return None;
         }
         rel.push(comp);
     }
@@ -118,4 +133,40 @@ pub fn extract_tar_gz(
         entry.unpack(&out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_and_drive_letters() {
+        assert!(safe_rel("../etc/passwd", None).is_none());
+        assert!(safe_rel("a/../../b", None).is_none());
+        assert!(safe_rel("C:/windows/system32", None).is_none());
+        assert!(safe_rel("C:evil", None).is_none());
+    }
+
+    #[test]
+    fn keeps_colons_in_ordinary_unix_names() {
+        // Perl man pages ship names like this; rejecting them aborted the
+        // extraction of packages that merely happened to include docs.
+        let rel = safe_rel("./usr/share/man/man3/Defoma::Common.3pm.gz", None);
+        if cfg!(windows) {
+            assert!(rel.is_none(), "a colon is not a legal filename on Windows");
+        } else {
+            assert_eq!(
+                rel.unwrap(),
+                PathBuf::from("usr/share/man/man3/Defoma::Common.3pm.gz")
+            );
+        }
+    }
+
+    #[test]
+    fn strips_the_leading_directory() {
+        assert_eq!(
+            safe_rel("nginx-1.30.2/conf/nginx.conf", Some("nginx-1.30.2/")).unwrap(),
+            PathBuf::from("conf/nginx.conf")
+        );
+    }
 }

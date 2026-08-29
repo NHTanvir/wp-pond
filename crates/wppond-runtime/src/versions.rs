@@ -286,12 +286,12 @@ mod tests {
     fn linux_list_includes_the_package_based_releases() {
         let mut v = vec!["8.5.5".to_string()];
         merge_extra(Platform::LinuxX64, &mut v);
-        for want in ["7.4.33", "7.0.33", "5.6.40"] {
+        for want in ["7.4.33", "7.0.33", "5.6.40", "5.4.45", "5.2.0"] {
             assert!(v.contains(&want.to_string()), "missing {want}");
         }
         // Still newest-first after merging.
         assert_eq!(v.first().map(String::as_str), Some("8.5.5"));
-        assert_eq!(v.last().map(String::as_str), Some("5.6.40"));
+        assert_eq!(v.last().map(String::as_str), Some("5.2.0"));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! `create_site` lands with the supervisor (Phase 3). See plan §9.
 #![allow(dead_code, unused_variables)]
 
+pub mod legacy;
+
 use std::path::{Path, PathBuf};
 
 pub const WP_LATEST_ZIP: &str = "https://wordpress.org/latest.zip";
@@ -60,6 +62,8 @@ pub enum ProvisionError {
     DbUnreachable(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +185,11 @@ pub struct Provisioner {
     /// php.ini to run WP-CLI under. Required when the build loads extensions
     /// from disk: WP-CLI is a .phar, so without Phar it cannot even start.
     php_ini: Option<PathBuf>,
+    /// The site's PHP version, which decides whether WP-CLI can be used at all.
+    php_version: String,
+    /// Cached WordPress archive, used by the legacy path in place of
+    /// `wp core download`.
+    wp_archive: Option<PathBuf>,
 }
 
 impl Provisioner {
@@ -197,7 +206,18 @@ impl Provisioner {
             mariadb_bin_dir,
             php_lib_path: None,
             php_ini: None,
+            php_version: String::new(),
+            wp_archive: None,
         }
+    }
+
+    /// The site's PHP version and its cached WordPress archive. Below PHP 5.6
+    /// the bundled WP-CLI cannot run, and provisioning falls back to driving
+    /// WordPress's own installer with the site's PHP.
+    pub fn with_legacy_support(mut self, php_version: &str, wp_archive: Option<PathBuf>) -> Self {
+        self.php_version = php_version.to_string();
+        self.wp_archive = wp_archive;
+        self
     }
 
     /// Run WP-CLI under `php_ini`, so a package-based build loads its
@@ -218,6 +238,9 @@ impl Provisioner {
     /// `XDEBUG_MODE=off`. Requires the bundled PHP, WP-CLI, and a running MariaDB.
     pub async fn create_site(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
         std::fs::create_dir_all(&spec.site_path)?;
+        if !self.php_version.is_empty() && !legacy::can_run_wp_cli(&self.php_version) {
+            return self.create_site_legacy(spec).await;
+        }
         let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
         let steps = [
             ProvisionStep::Download,
@@ -268,6 +291,78 @@ impl Provisioner {
             "{}/?wppond_magic={token}",
             spec.url.trim_end_matches('/')
         ))
+    }
+
+    /// Provision without WP-CLI, for PHP too old to run it.
+    ///
+    /// Does what WP-CLI would: unpack core, write wp-config.php, then run
+    /// WordPress's own installer through the site's PHP — so the WordPress code
+    /// executed is always a version that PHP can actually parse.
+    async fn create_site_legacy(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
+        let archive = self.wp_archive.as_ref().ok_or_else(|| {
+            legacy::step_error(
+                ProvisionStep::Download,
+                -1,
+                format!(
+                    "no cached WordPress {} archive for the legacy installer",
+                    spec.wp_version
+                ),
+            )
+        })?;
+        legacy::unpack_core(archive, &spec.site_path)?;
+
+        std::fs::write(
+            spec.site_path.join("wp-config.php"),
+            legacy::render_wp_config(spec),
+        )?;
+
+        let script = spec.site_path.join(legacy::INSTALL_SCRIPT);
+        std::fs::write(&script, legacy::render_install_script(spec))?;
+        let result = self
+            .run_php(&[script.to_string_lossy().into_owned()], &spec.site_path)
+            .await;
+        // The installer embeds the admin password, so it must not outlive the
+        // install regardless of the outcome.
+        let _ = std::fs::remove_file(&script);
+        let out = result.map_err(|(c, e)| legacy::step_error(ProvisionStep::CoreInstall, c, e))?;
+        if !out.contains("installed") {
+            return Err(legacy::step_error(ProvisionStep::CoreInstall, -1, out));
+        }
+
+        let mu = spec.site_path.join("wp-content").join("mu-plugins");
+        std::fs::create_dir_all(&mu)?;
+        std::fs::write(
+            mu.join("wppond-magic-login.php"),
+            magic_login_plugin_source(),
+        )?;
+        Ok(())
+    }
+
+    /// Run the site's PHP on a script, returning its stdout.
+    async fn run_php(&self, args: &[String], cwd: &Path) -> Result<String, (i32, String)> {
+        let mut full = Vec::new();
+        if let Some(ini) = &self.php_ini {
+            full.push("-c".to_string());
+            full.push(ini.to_string_lossy().into_owned());
+        }
+        full.extend_from_slice(args);
+        let mut cmd = tokio::process::Command::new(&self.php_bin);
+        cmd.args(&full).current_dir(cwd).env("XDEBUG_MODE", "off");
+        if let Some(libs) = &self.php_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().await.map_err(|e| (-1, e.to_string()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            Ok(stdout)
+        } else {
+            Err((
+                out.status.code().unwrap_or(-1),
+                format!("{stdout}{}", String::from_utf8_lossy(&out.stderr)),
+            ))
+        }
     }
 
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
@@ -393,6 +488,22 @@ mod tests {
             "https://wordpress.org/wordpress-6.9.4.zip"
         );
         assert!(versioned_sha1_url("6.9.4").ends_with(".zip.sha1"));
+    }
+
+    #[test]
+    fn magic_login_plugin_parses_on_php_52() {
+        let src = magic_login_plugin_source();
+        // mu-plugins load on every request, so a construct newer than the
+        // site's PHP is a fatal parse error for the whole site.
+        assert!(
+            !src.contains("function ()"),
+            "closures require PHP 5.3; use a named function"
+        );
+        assert!(
+            !src.contains("['response'"),
+            "short array syntax requires PHP 5.4; use array()"
+        );
+        assert!(src.contains("add_action('init', 'wppond_magic_login_handler')"));
     }
 
     #[test]

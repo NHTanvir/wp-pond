@@ -9,6 +9,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+# Archive extraction for the legacy install path (PHP too old for WP-CLI).
+wppond-runtime.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true

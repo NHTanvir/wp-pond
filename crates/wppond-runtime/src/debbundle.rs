@@ -24,6 +24,10 @@ const MANIFEST_JSON: &str = include_str!("../../../dist/manifests/php-linux-deb.
 pub struct DebBundle {
     /// Path of the PHP binary inside the extracted prefix, e.g. `usr/bin/php7.4`.
     pub exe: String,
+    /// The CGI binary, used for releases older than PHP 5.4, which predate the
+    /// built-in web server and can only be served over FastCGI.
+    #[serde(default)]
+    pub cgi: Option<String>,
     pub debs: Vec<String>,
 }
 
@@ -168,7 +172,10 @@ pub fn library_paths(install_dir: &Path) -> Vec<PathBuf> {
     vec![
         install_dir.join("usr/lib").join(triplet),
         install_dir.join("lib").join(triplet),
+        // Packages from before multiarch (the PHP 5.2/5.3 era) install straight
+        // into usr/lib and lib, with no triplet directory.
         install_dir.join("usr/lib"),
+        install_dir.join("lib"),
     ]
 }
 
@@ -177,9 +184,18 @@ pub fn library_paths(install_dir: &Path) -> Vec<PathBuf> {
 /// Packages install them under `usr/lib/php/<api-version>`, where the API
 /// number varies per PHP release, so it is discovered rather than hardcoded.
 pub fn extension_dir(install_dir: &Path) -> Option<PathBuf> {
-    let base = install_dir.join("usr/lib/php");
+    // Modern packages use usr/lib/php; the PHP 5 era used usr/lib/php5.
+    for base in ["usr/lib/php", "usr/lib/php5"] {
+        if let Some(d) = api_dir(&install_dir.join(base)) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn api_dir(base: &Path) -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
-    for entry in fs::read_dir(&base).ok()? {
+    for entry in fs::read_dir(base).ok()? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         if !path.is_dir() {
@@ -195,6 +211,14 @@ pub fn extension_dir(install_dir: &Path) -> Option<PathBuf> {
     best
 }
 
+/// Whether this PHP has the built-in web server (`php -S`), added in 5.4.
+/// Older releases print their usage banner and exit, so they must be served
+/// over FastCGI instead.
+pub fn has_builtin_server(version: &str) -> bool {
+    let v = crate::versions::parse_semver(version);
+    (v.0, v.1) >= (5, 4)
+}
+
 /// Where a PHP installation keeps its binary, libraries and extensions.
 ///
 /// A static build is one self-contained file; a package bundle is a small
@@ -204,6 +228,8 @@ pub fn extension_dir(install_dir: &Path) -> Option<PathBuf> {
 pub struct PhpLayout {
     /// The `php` executable to run.
     pub bin: PathBuf,
+    /// FastCGI binary for builds with no built-in web server (before 5.4).
+    pub fcgi: Option<PathBuf>,
     /// `LD_LIBRARY_PATH` value, when the build needs its bundled libraries.
     pub lib_path: Option<String>,
     /// Directory of loadable extensions, when they are not compiled in.
@@ -221,6 +247,9 @@ pub fn php_layout(install_dir: &Path, version: &str) -> PhpLayout {
                 .join(":");
             PhpLayout {
                 bin: install_dir.join(&b.exe),
+                fcgi: (!has_builtin_server(version))
+                    .then(|| b.cgi.as_ref().map(|c| install_dir.join(c)))
+                    .flatten(),
                 lib_path: Some(paths),
                 ext_dir: extension_dir(install_dir),
             }
@@ -228,6 +257,7 @@ pub fn php_layout(install_dir: &Path, version: &str) -> PhpLayout {
         // static-php builds compile every extension in and link statically.
         None => PhpLayout {
             bin: install_dir.join(format!("php{}", std::env::consts::EXE_SUFFIX)),
+            fcgi: None,
             lib_path: None,
             ext_dir: None,
         },
@@ -241,7 +271,10 @@ mod tests {
     #[test]
     fn manifest_parses_and_covers_the_old_releases() {
         let v = available_versions();
-        for want in ["5.6.40", "7.0.33", "7.1.33", "7.2.34", "7.3.33", "7.4.33"] {
+        for want in [
+            "5.2.0", "5.2.6", "5.3.2", "5.3.3", "5.3.10", "5.4.45", "5.6.40", "7.0.33", "7.1.33",
+            "7.2.34", "7.3.33", "7.4.33",
+        ] {
             assert!(v.contains(&want.to_string()), "missing {want} in {v:?}");
         }
         // Newest first.
@@ -326,6 +359,28 @@ mod tests {
         assert!(libs.contains("usr/lib/x86_64-linux-gnu"));
         // libpcre3 installs to /lib, not /usr/lib, so both must be searched.
         assert!(libs.contains(":/runtimes/php/7.4.33/lib/x86_64-linux-gnu"));
+        // Pre-multiarch packages use bare lib/ and usr/lib/.
+        assert!(libs.ends_with("/runtimes/php/7.4.33/lib"));
+    }
+
+    #[test]
+    fn builtin_server_starts_at_5_4() {
+        assert!(!has_builtin_server("5.2.0"));
+        assert!(!has_builtin_server("5.3.10"));
+        assert!(has_builtin_server("5.4.45"));
+        assert!(has_builtin_server("5.6.40"));
+        assert!(has_builtin_server("8.5.5"));
+    }
+
+    #[test]
+    fn pre_5_4_layouts_carry_a_fastcgi_binary() {
+        let old = php_layout(Path::new("/r/php/5.2.0"), "5.2.0");
+        assert!(
+            old.fcgi.is_some(),
+            "5.2 has no built-in server, so it needs FastCGI"
+        );
+        let new = php_layout(Path::new("/r/php/7.4.33"), "7.4.33");
+        assert!(new.fcgi.is_none(), "7.4 serves via `php -S`");
     }
 
     #[test]

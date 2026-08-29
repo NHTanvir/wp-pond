@@ -39,6 +39,9 @@ pub struct SiteSpec {
     /// Extension directory for a package-based PHP (5.6/7.x on Linux), whose
     /// extensions are loadable `.so` files rather than compiled in.
     pub php_ext_dir: Option<PathBuf>,
+    /// Serve over FastCGI rather than proxying to PHP's built-in web server,
+    /// which does not exist before PHP 5.4.
+    pub php_fastcgi: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +235,9 @@ pub struct Binaries {
     /// `LD_LIBRARY_PATH` for a package-based PHP, which runs against the
     /// libraries bundled with it rather than the host's.
     pub php_lib_path: Option<String>,
+    /// FastCGI binary, set only for PHP older than 5.4, which has no built-in
+    /// web server. When present it is served over FastCGI instead of `php -S`.
+    pub php_fcgi: Option<PathBuf>,
 }
 
 impl Binaries {
@@ -244,6 +250,7 @@ impl Binaries {
             php_cgi: php_dir.join(exe_name("php")),
             nginx: nginx_dir.join(exe_name("nginx")),
             php_lib_path: None,
+            php_fcgi: None,
         }
     }
 }
@@ -314,10 +321,16 @@ pub fn build_service_specs(
     // Use PHP's built-in web server mode: `php -S addr:port -t webroot router.php`
     let app_dir = spec.site_root.join("app");
     let router_php = app_dir.join("router.php");
-    let php = ServiceSpec {
-        id: ServiceId(format!("site:{}/php-cgi", spec.slug)),
-        program: bins.php_cgi.clone(),
-        args: vec![
+    // PHP before 5.4 has no built-in web server, so it is run as a FastCGI
+    // responder and nginx speaks FastCGI to it instead of proxying HTTP.
+    let php_args = match &bins.php_fcgi {
+        Some(_) => vec![
+            "-c".into(),
+            disp(&conf.join("php")),
+            "-b".into(),
+            format!("127.0.0.1:{}", spec.php_port),
+        ],
+        None => vec![
             // -c must precede the router script: PHP stops parsing its own
             // options at the first positional argument, so anything after
             // router.php is passed to the script and the ini is silently
@@ -330,10 +343,28 @@ pub fn build_service_specs(
             disp(&app_dir),
             disp(&router_php),
         ],
+    };
+    let php = ServiceSpec {
+        id: ServiceId(format!("site:{}/php-cgi", spec.slug)),
+        program: bins
+            .php_fcgi
+            .clone()
+            .unwrap_or_else(|| bins.php_cgi.clone()),
+        args: php_args,
         cwd: spec.site_root.clone(),
-        env: match &bins.php_lib_path {
-            Some(p) => vec![("LD_LIBRARY_PATH".to_string(), p.clone())],
-            None => vec![],
+        env: {
+            let mut e = match &bins.php_lib_path {
+                Some(p) => vec![("LD_LIBRARY_PATH".to_string(), p.clone())],
+                None => vec![],
+            };
+            if bins.php_fcgi.is_some() {
+                // Without a child count php-cgi serves one request at a time,
+                // and PHP_FCGI_MAX_REQUESTS would otherwise retire the worker
+                // mid-session after 500 requests.
+                e.push(("PHP_FCGI_CHILDREN".to_string(), "4".to_string()));
+                e.push(("PHP_FCGI_MAX_REQUESTS".to_string(), "0".to_string()));
+            }
+            e
         },
         readiness: Readiness::TcpPort {
             host: loopback,
@@ -398,17 +429,62 @@ pub mod config {
         s.push_str(&format!("        listen 127.0.0.1:{};\n", spec.http_port));
         s.push_str(&format!("        server_name {};\n", spec.domain));
         s.push_str("        client_max_body_size 256M;\n");
-        s.push_str("        location / {\n");
-        s.push_str(&format!(
-            "            proxy_pass http://127.0.0.1:{};\n",
-            spec.php_port
-        ));
-        s.push_str("            proxy_set_header Host $host;\n");
-        s.push_str("            proxy_set_header X-Real-IP $remote_addr;\n");
-        s.push_str("            proxy_set_header X-Forwarded-Proto https;\n");
-        s.push_str("            proxy_connect_timeout 10s;\n");
-        s.push_str("            proxy_read_timeout    300s;\n");
-        s.push_str("        }\n");
+        if spec.php_fastcgi {
+            // PHP before 5.4 has no built-in server, so nginx serves the files
+            // itself and speaks FastCGI for .php. The bundled nginx is a bare
+            // binary with no conf/fastcgi_params, so each parameter is written
+            // out here rather than included.
+            let app = fwd(&spec.site_root.join("app"));
+            s.push_str(&format!("        root \"{app}\";\n"));
+            s.push_str("        index index.php;\n");
+            s.push_str("        location / {\n");
+            s.push_str("            try_files $uri $uri/ /index.php?$args;\n");
+            s.push_str("        }\n");
+            s.push_str("        location ~ \\.php$ {\n");
+            s.push_str(&format!(
+                "            fastcgi_pass 127.0.0.1:{};\n",
+                spec.php_port
+            ));
+            s.push_str("            fastcgi_index index.php;\n");
+            for (k, v) in [
+                ("SCRIPT_FILENAME", "$document_root$fastcgi_script_name"),
+                ("SCRIPT_NAME", "$fastcgi_script_name"),
+                ("QUERY_STRING", "$query_string"),
+                ("REQUEST_METHOD", "$request_method"),
+                ("CONTENT_TYPE", "$content_type"),
+                ("CONTENT_LENGTH", "$content_length"),
+                ("REQUEST_URI", "$request_uri"),
+                ("DOCUMENT_URI", "$document_uri"),
+                ("DOCUMENT_ROOT", "$document_root"),
+                ("SERVER_PROTOCOL", "$server_protocol"),
+                ("GATEWAY_INTERFACE", "CGI/1.1"),
+                ("SERVER_SOFTWARE", "nginx"),
+                ("REMOTE_ADDR", "$remote_addr"),
+                ("REMOTE_PORT", "$remote_port"),
+                ("SERVER_ADDR", "$server_addr"),
+                ("SERVER_PORT", "$server_port"),
+                ("SERVER_NAME", "$server_name"),
+                // WordPress builds its URLs from these; the site is https.
+                ("HTTPS", "on"),
+                ("REDIRECT_STATUS", "200"),
+            ] {
+                s.push_str(&format!("            fastcgi_param {k} {v};\n"));
+            }
+            s.push_str("            fastcgi_read_timeout 300s;\n");
+            s.push_str("        }\n");
+        } else {
+            s.push_str("        location / {\n");
+            s.push_str(&format!(
+                "            proxy_pass http://127.0.0.1:{};\n",
+                spec.php_port
+            ));
+            s.push_str("            proxy_set_header Host $host;\n");
+            s.push_str("            proxy_set_header X-Real-IP $remote_addr;\n");
+            s.push_str("            proxy_set_header X-Forwarded-Proto https;\n");
+            s.push_str("            proxy_connect_timeout 10s;\n");
+            s.push_str("            proxy_read_timeout    300s;\n");
+            s.push_str("        }\n");
+        }
         s.push_str("    }\n");
         s.push_str("}\n");
         s
@@ -455,6 +531,9 @@ require __DIR__ . '/index.php';
                 "phar.so",
                 "json.so",
                 "mysqlnd.so",
+                // WordPress before 3.9 talks to ext/mysql, which PHP 7 removed;
+                // it is the only driver those releases can use.
+                "mysql.so",
                 "mysqli.so",
                 "pdo.so",
                 "pdo_mysql.so",
@@ -578,6 +657,7 @@ mod tests {
             mariadb_port: 13306,
             php_port: 19000,
             php_ext_dir: None,
+            php_fastcgi: false,
         }
     }
 
@@ -608,6 +688,7 @@ mod tests {
             php_cgi: PathBuf::from("php"),
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
+            php_fcgi: None,
         };
         let specs = build_service_specs(&spec, &bins);
         let php = specs
@@ -622,6 +703,36 @@ mod tests {
             .expect("router script passed");
         // PHP stops parsing options at the first positional argument.
         assert!(c < script, "-c must come before the script: {:?}", php.args);
+    }
+
+    #[test]
+    fn pre_5_4_php_is_served_over_fastcgi() {
+        let mut spec = spec();
+        spec.php_fastcgi = true;
+        let bins = Binaries {
+            mariadbd: PathBuf::from("mariadbd"),
+            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            php_cgi: PathBuf::from("php"),
+            nginx: PathBuf::from("nginx"),
+            php_lib_path: None,
+            php_fcgi: Some(PathBuf::from("php-cgi")),
+        };
+        let specs = build_service_specs(&spec, &bins);
+        let php = specs
+            .iter()
+            .find(|s| s.id.0.ends_with("/php-cgi"))
+            .expect("php service");
+        // -b is the FastCGI responder flag; -S would be the built-in server,
+        // which does not exist before 5.4.
+        assert!(php.args.iter().any(|a| a == "-b"), "{:?}", php.args);
+        assert!(!php.args.iter().any(|a| a == "-S"), "{:?}", php.args);
+        assert_eq!(php.program, PathBuf::from("php-cgi"));
+
+        let conf = config::render_nginx_site(&spec);
+        assert!(conf.contains("fastcgi_pass 127.0.0.1:19000;"));
+        // The bundled nginx has no conf/fastcgi_params to include.
+        assert!(conf.contains("fastcgi_param SCRIPT_FILENAME"));
+        assert!(!conf.contains("proxy_pass"));
     }
 
     #[test]
@@ -656,6 +767,7 @@ mod tests {
     fn service_specs_target_correct_ports_and_binaries() {
         let bins = Binaries {
             php_lib_path: None,
+            php_fcgi: None,
             mariadbd: PathBuf::from("mariadbd.exe"),
             mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
             php_cgi: PathBuf::from("php.exe"),

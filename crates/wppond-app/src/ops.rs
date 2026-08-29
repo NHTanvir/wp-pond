@@ -368,6 +368,10 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
         mariadb_bin_dir,
     )
     .with_php_lib_path(layout.lib_path)
+    .with_legacy_support(
+        &site.php_version,
+        wppond_provision::legacy::cached_core(&wp_core_cache, &wp_version),
+    )
     .with_php_ini(layout.ext_dir.as_ref().map(|_| {
         state
             .paths
@@ -523,6 +527,7 @@ fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     let mut bins = Binaries::resolve(&php, &mariadb, &nginx);
     bins.php_cgi = layout.bin;
     bins.php_lib_path = layout.lib_path;
+    bins.php_fcgi = layout.fcgi;
     bins
 }
 
@@ -540,6 +545,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         mariadb_port: site.http_port.wrapping_add(2000),
         php_port: site.http_port.wrapping_add(1000),
         php_ext_dir: php_layout(state, site).ext_dir,
+        php_fastcgi: php_layout(state, site).fcgi.is_some(),
     }
 }
 
