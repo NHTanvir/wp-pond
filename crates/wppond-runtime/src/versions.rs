@@ -53,7 +53,7 @@ fn sort_desc(versions: &mut [String]) {
     versions.sort_by_key(|v| std::cmp::Reverse(parse_semver(v)));
 }
 
-fn parse_semver(v: &str) -> (u32, u32, u32) {
+pub(crate) fn parse_semver(v: &str) -> (u32, u32, u32) {
     let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
     (
         it.next().unwrap_or(0),

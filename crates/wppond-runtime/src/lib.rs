@@ -5,6 +5,7 @@
 //! implemented and tested here; the network downloader is wired separately.
 
 pub mod archive;
+pub mod debbundle;
 pub mod download;
 pub mod extract;
 pub mod resolver;
@@ -487,6 +488,15 @@ impl RuntimeManager {
     /// For PHP, falls back to the dynamic-URL spec if the version is not in the manifest.
     pub fn resolve(&self, tool: Tool, ver: &str) -> Option<PathBuf> {
         let platform = Platform::current();
+        if tool == Tool::Php && platform == Platform::LinuxX64 {
+            if let Some(bundle) = debbundle::bundle_for(ver) {
+                let dir = self.resolver.install_dir(tool, ver);
+                return dir
+                    .join(".complete")
+                    .exists()
+                    .then(|| dir.join(&bundle.exe));
+            }
+        }
         let spec = match self.manifest.find(tool, ver, platform) {
             Some(s) => s.clone(),
             None => dynamic_php_spec(tool, ver, platform)?,
@@ -496,6 +506,63 @@ impl RuntimeManager {
         } else {
             None
         }
+    }
+
+    /// Install a package-based PHP: download every pinned `.deb`, extract them
+    /// into one prefix, and swap it into place atomically.
+    ///
+    /// Progress is reported across the whole set rather than per package, since
+    /// a bundle is ~90 files and per-file bars would be useless.
+    fn ensure_php_deb_bundle(
+        &self,
+        ver: &str,
+        bundle: &debbundle::DebBundle,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, RuntimeError> {
+        let install_dir = self.resolver.install_dir(Tool::Php, ver);
+        let exe = install_dir.join(&bundle.exe);
+        if install_dir.join(".complete").exists() {
+            return Ok(exe);
+        }
+
+        let tmp = self
+            .resolver
+            .runtimes_dir()
+            .join(".tmp")
+            .join(format!("php-{ver}-deb"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+
+        let total = bundle.debs.len() as u64;
+        for (i, url) in bundle.debs.iter().enumerate() {
+            let name = url.rsplit('/').next().unwrap_or("package.deb");
+            let deb = tmp.join(format!(".{name}"));
+            download::download_to(url, &deb, |_, _| {})?;
+            debbundle::extract_deb(&deb, &tmp)?;
+            let _ = fs::remove_file(&deb);
+            on_progress(i as u64 + 1, Some(total));
+        }
+
+        if !tmp.join(&bundle.exe).exists() {
+            return Err(RuntimeError::Other(format!(
+                "php {ver}: {} missing after extracting {} packages",
+                bundle.exe, total
+            )));
+        }
+        extract::set_executable(&tmp.join(&bundle.exe))?;
+
+        {
+            use std::io::Write as _;
+            let mut f = fs::File::create(tmp.join(".complete"))?;
+            f.write_all(format!("{{\"version\":\"{ver}\"}}").as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Some(p) = install_dir.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let _ = fs::remove_dir_all(&install_dir);
+        fs::rename(&tmp, &install_dir)?;
+        Ok(exe)
     }
 
     /// Verify, extract, and atomically install a **local** archive for `spec`.
@@ -575,6 +642,13 @@ impl RuntimeManager {
         platform: Platform,
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, RuntimeError> {
+        // PHP 5.6/7.x on Linux has no static build and is assembled from a
+        // pinned set of packages instead.
+        if tool == Tool::Php && platform == Platform::LinuxX64 {
+            if let Some(bundle) = debbundle::bundle_for(ver) {
+                return self.ensure_php_deb_bundle(ver, &bundle, on_progress);
+            }
+        }
         let spec = match self.manifest.find(tool, ver, platform) {
             Some(s) => s.clone(),
             None => dynamic_php_spec(tool, ver, platform)

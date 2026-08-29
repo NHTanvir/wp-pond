@@ -15,6 +15,11 @@ sha2.workspace = true
 zip.workspace = true
 flate2.workspace = true
 tar.workspace = true
+# .deb payloads are zstd-compressed on current Ubuntu and PPA packages.
+zstd = "0.13"
+# Pure-Rust xz decoder: older .deb payloads are xz, and this avoids the
+# liblzma C build that the rest of this crate is deliberately free of.
+lzma-rs = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
 # HTTP downloader: native-tls uses Windows SChannel (no aws-lc/CMake/asm build deps).

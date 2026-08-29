@@ -1,0 +1,278 @@
+//! Installing a PHP runtime from a bundle of Debian packages.
+//!
+//! PHP 5.6 and 7.x have no static Linux build, so they are installed from the
+//! ondrej/php packages together with their full dependency closure. Everything
+//! lands under one prefix and is run with `LD_LIBRARY_PATH` pointed inside it,
+//! so the runtime never depends on what the host distribution happens to ship.
+//!
+//! The package set is pinned by `dist/manifests/php-linux-deb.json`; see
+//! `scripts/gen-php-linux-manifest.py`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::RuntimeError;
+
+/// The pinned manifest, embedded so no apt index is fetched at runtime.
+const MANIFEST_JSON: &str = include_str!("../../../dist/manifests/php-linux-deb.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebBundle {
+    /// Path of the PHP binary inside the extracted prefix, e.g. `usr/bin/php7.4`.
+    pub exe: String,
+    pub debs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Manifest {
+    versions: BTreeMap<String, DebBundle>,
+}
+
+fn manifest() -> Result<Manifest, RuntimeError> {
+    serde_json::from_str(MANIFEST_JSON)
+        .map_err(|e| RuntimeError::Other(format!("php deb manifest: {e}")))
+}
+
+/// The bundle for `version`, if this PHP is installed from packages.
+pub fn bundle_for(version: &str) -> Option<DebBundle> {
+    manifest().ok()?.versions.get(version).cloned()
+}
+
+/// Every PHP version installable from packages, newest first.
+pub fn available_versions() -> Vec<String> {
+    let Ok(m) = manifest() else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = m.versions.keys().cloned().collect();
+    v.sort_by_key(|s| std::cmp::Reverse(crate::versions::parse_semver(s)));
+    v
+}
+
+/// Read one member out of an `ar` archive.
+///
+/// A `.deb` is an ar archive of `debian-binary`, `control.tar.*` and
+/// `data.tar.*`. The format is plain enough to walk directly: a global magic,
+/// then fixed 60-byte headers each followed by the payload, padded to even.
+fn ar_member(archive: &[u8], want_prefix: &str) -> Option<Vec<u8>> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    if !archive.starts_with(MAGIC) {
+        return None;
+    }
+    let mut pos = MAGIC.len();
+    while pos + 60 <= archive.len() {
+        let header = &archive[pos..pos + 60];
+        let name = std::str::from_utf8(&header[0..16]).ok()?.trim().to_string();
+        let size: usize = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let start = pos + 60;
+        let end = start.checked_add(size)?;
+        if end > archive.len() {
+            return None;
+        }
+        if name.starts_with(want_prefix) {
+            return Some(archive[start..end].to_vec());
+        }
+        // Members are padded to an even offset.
+        pos = end + (end % 2);
+    }
+    None
+}
+
+/// Extract a `.deb`'s payload into `dest`.
+///
+/// Paths are checked the same way archive extraction is elsewhere: a package
+/// that tries to escape the prefix is rejected rather than trusted.
+pub fn extract_deb(deb: &Path, dest: &Path) -> Result<(), RuntimeError> {
+    let bytes = fs::read(deb)?;
+    let data = ar_member(&bytes, "data.tar")
+        .ok_or_else(|| RuntimeError::Other(format!("{}: no data.tar member", deb.display())))?;
+
+    // Current Ubuntu and PPA packages use zstd; older ones use xz or gzip.
+    let name_hint = ar_member_name(&bytes).unwrap_or_default();
+    let decoded: Box<dyn Read> = if name_hint.ends_with(".zst") {
+        Box::new(zstd::stream::read::Decoder::new(&data[..])?)
+    } else if name_hint.ends_with(".gz") {
+        Box::new(flate2::read::GzDecoder::new(&data[..]))
+    } else if name_hint.ends_with(".xz") {
+        // lzma-rs decodes whole-buffer rather than streaming, so the payload is
+        // expanded up front; package payloads are tens of MB at most.
+        let mut plain = Vec::new();
+        lzma_rs::xz_decompress(&mut std::io::BufReader::new(&data[..]), &mut plain)
+            .map_err(|e| RuntimeError::Other(format!("{}: xz: {e}", deb.display())))?;
+        Box::new(std::io::Cursor::new(plain))
+    } else {
+        return Err(RuntimeError::Other(format!(
+            "{}: unsupported data compression '{name_hint}'",
+            deb.display()
+        )));
+    };
+
+    let mut ar = tar::Archive::new(decoded);
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.to_string_lossy().into_owned();
+        let Some(rel) = crate::extract::safe_rel(&name, None) else {
+            return Err(RuntimeError::Other(format!(
+                "unsafe path in {}: {name}",
+                deb.display()
+            )));
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = dest.join(&rel);
+        if let Some(p) = out.parent() {
+            fs::create_dir_all(p)?;
+        }
+        // Packages overlap (many ship the same directories); a conflicting
+        // regular file is simply overwritten, matching dpkg's last-one-wins.
+        let _ = entry.unpack(&out);
+    }
+    Ok(())
+}
+
+/// Name of the `data.tar.*` member, used to pick the decompressor.
+fn ar_member_name(archive: &[u8]) -> Option<String> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    let mut pos = MAGIC.len();
+    while pos + 60 <= archive.len() {
+        let header = &archive[pos..pos + 60];
+        let name = std::str::from_utf8(&header[0..16]).ok()?.trim().to_string();
+        let size: usize = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let end = pos + 60 + size;
+        if name.starts_with("data.tar") {
+            return Some(name);
+        }
+        pos = end + (end % 2);
+    }
+    None
+}
+
+/// Directories to put on `LD_LIBRARY_PATH` for a bundled PHP.
+///
+/// Packages split libraries across `/lib` and `/usr/lib` (libpcre3 installs to
+/// the former, most others to the latter), so both must be searched.
+pub fn library_paths(install_dir: &Path) -> Vec<PathBuf> {
+    let triplet = "x86_64-linux-gnu";
+    vec![
+        install_dir.join("usr/lib").join(triplet),
+        install_dir.join("lib").join(triplet),
+        install_dir.join("usr/lib"),
+    ]
+}
+
+/// The directory holding this bundle's loadable extensions (`mysqli.so`, ...).
+///
+/// Packages install them under `usr/lib/php/<api-version>`, where the API
+/// number varies per PHP release, so it is discovered rather than hardcoded.
+pub fn extension_dir(install_dir: &Path) -> Option<PathBuf> {
+    let base = install_dir.join("usr/lib/php");
+    let mut best: Option<PathBuf> = None;
+    for entry in fs::read_dir(&base).ok()? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // The API directory is a bare date-like number (e.g. 20190902); the
+        // sibling "7.4" directory holds config, not extensions.
+        if name.len() >= 8 && name.chars().all(|c| c.is_ascii_digit()) {
+            best = Some(path);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_parses_and_covers_the_old_releases() {
+        let v = available_versions();
+        for want in ["5.6.40", "7.0.33", "7.1.33", "7.2.34", "7.3.33", "7.4.33"] {
+            assert!(v.contains(&want.to_string()), "missing {want} in {v:?}");
+        }
+        // Newest first.
+        assert_eq!(v.first().map(String::as_str), Some("7.4.33"));
+    }
+
+    #[test]
+    fn every_bundle_has_a_binary_and_packages() {
+        for ver in available_versions() {
+            let b = bundle_for(&ver).expect("bundle");
+            assert!(b.exe.starts_with("usr/bin/php"), "{ver}: {}", b.exe);
+            assert!(b.debs.len() > 10, "{ver}: only {} debs", b.debs.len());
+            assert!(b.debs.iter().all(|u| u.ends_with(".deb")));
+        }
+    }
+
+    /// Downloads ~33 MB and installs a real bundle. Ignored by default;
+    /// run with `cargo test -p wppond-runtime -- --ignored`.
+    #[test]
+    #[ignore]
+    fn installs_php_74_and_it_runs() {
+        let base = std::env::temp_dir().join(format!("wppond-deb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rm = crate::RuntimeManager::new(base.clone()).unwrap();
+        let exe = rm
+            .ensure(
+                crate::Tool::Php,
+                "7.4.33",
+                crate::Platform::LinuxX64,
+                |_, _| {},
+            )
+            .expect("install php 7.4.33");
+        assert!(exe.exists(), "{} should exist", exe.display());
+
+        let install = exe.parent().unwrap().parent().unwrap().parent().unwrap();
+        let libs = library_paths(install)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        let out = std::process::Command::new(&exe)
+            .arg("-v")
+            .env("LD_LIBRARY_PATH", &libs)
+            .output()
+            .expect("run php");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("7.4.33"),
+            "unexpected: {text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            extension_dir(install).is_some(),
+            "extension dir should be found"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ar_member_reads_a_named_entry() {
+        // Minimal ar archive with one member.
+        let mut a = b"!<arch>\n".to_vec();
+        let payload = b"hello";
+        let mut header = vec![b' '; 60];
+        header[0..8].copy_from_slice(b"data.tar");
+        header[48..58].copy_from_slice(b"5         ");
+        header[58..60].copy_from_slice(b"`\n");
+        a.extend_from_slice(&header);
+        a.extend_from_slice(payload);
+        assert_eq!(ar_member(&a, "data.tar").as_deref(), Some(&payload[..]));
+        assert_eq!(ar_member(&a, "control.tar"), None);
+    }
+}
