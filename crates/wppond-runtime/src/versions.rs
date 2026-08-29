@@ -1,0 +1,284 @@
+//! Discovery of the PHP versions that upstream actually publishes as prebuilt
+//! binaries for a platform.
+//!
+//! Provisioning accepts any version string — the download URL is built from it —
+//! but nothing told the user *which* versions exist. This module fetches the
+//! upstream directory index once, caches it, and hands back the full list so the
+//! UI can offer a searchable picker instead of a short hardcoded dropdown.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{download, Platform, RuntimeError};
+
+/// How long a cached index stays fresh. New PHP patches appear every few weeks,
+/// so a day avoids hammering upstream while never being meaningfully stale.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60 * 24);
+
+/// Directory index listing the static Linux builds (single relocatable binaries).
+const LINUX_INDEX: &str = "https://dl.static-php.dev/static-php-cli/bulk/";
+/// Directory index listing the official Windows NTS x64 archives.
+const WINDOWS_INDEX: &str = "https://windows.php.net/downloads/releases/archives/";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedIndex {
+    /// Unix seconds; compared against the TTL to decide on a refetch.
+    fetched_at: u64,
+    versions: Vec<String>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache_file(cache_dir: &Path, platform: Platform) -> PathBuf {
+    let slug = match platform {
+        Platform::WindowsX64 => "windows-x64",
+        Platform::LinuxX64 => "linux-x64",
+        Platform::MacArm64 => "mac-arm64",
+        Platform::MacX64 => "mac-x64",
+    };
+    cache_dir.join(format!("php-versions-{slug}.json"))
+}
+
+/// Sort newest-first by numeric component, so "8.10.1" ranks above "8.9.1"
+/// (a lexicographic sort would get that backwards).
+fn sort_desc(versions: &mut [String]) {
+    versions.sort_by_key(|v| std::cmp::Reverse(parse_semver(v)));
+}
+
+fn parse_semver(v: &str) -> (u32, u32, u32) {
+    let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
+
+/// Pull every `x.y.z` that appears between `prefix` and `suffix` in `haystack`.
+/// The upstream pages are plain directory listings, so scanning for the release
+/// filename pattern is enough and avoids parsing HTML.
+fn scrape(haystack: &str, prefix: &str, suffix: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (start, _) in haystack.match_indices(prefix) {
+        let rest = &haystack[start + prefix.len()..];
+        // A version is digits and dots up to the suffix; anything else means
+        // this was a different artifact (a debug build, another arch, ...).
+        let Some(end) = rest.find(suffix) else {
+            continue;
+        };
+        let candidate = &rest[..end];
+        if candidate.is_empty()
+            || candidate.len() > 12
+            || !candidate.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || candidate.split('.').count() != 3
+        {
+            continue;
+        }
+        if seen.insert(candidate.to_string()) {
+            out.push(candidate.to_string());
+        }
+    }
+    sort_desc(&mut out);
+    out
+}
+
+fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
+    match platform {
+        Platform::LinuxX64 => scrape(body, "php-", "-cli-linux-x86_64.tar.gz"),
+        Platform::WindowsX64 => {
+            // The VC/VS toolchain token varies by branch (VC11 … vs16), so match
+            // the two halves around it and keep only x64 non-thread-safe builds.
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (start, _) in body.match_indices("php-") {
+                let rest = &body[start + 4..];
+                let Some(end) = rest.find("-nts-Win32-") else {
+                    continue;
+                };
+                let candidate = &rest[..end];
+                let tail = &rest[end..];
+                if !tail.starts_with("-nts-Win32-") {
+                    continue;
+                }
+                let after = &tail["-nts-Win32-".len()..];
+                let Some(dash) = after.find('-') else {
+                    continue;
+                };
+                if !after[dash..].starts_with("-x64.zip") {
+                    continue;
+                }
+                if candidate.is_empty()
+                    || candidate.len() > 12
+                    || !candidate.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    || candidate.split('.').count() != 3
+                {
+                    continue;
+                }
+                if seen.insert(candidate.to_string()) {
+                    out.push(candidate.to_string());
+                }
+            }
+            sort_desc(&mut out);
+            out
+        }
+        // No prebuilt macOS artifacts are wired up yet.
+        Platform::MacArm64 | Platform::MacX64 => Vec::new(),
+    }
+}
+
+/// Every PHP version upstream publishes a binary for on `platform`, newest first.
+///
+/// Served from `<cache_dir>` when the cached copy is younger than `ttl`. If the
+/// network fails, a stale cache is returned rather than an error — an outdated
+/// list is far more useful here than none.
+pub fn php_versions(
+    platform: Platform,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
+    let path = cache_file(cache_dir, platform);
+    let cached: Option<CachedIndex> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    if let Some(c) = &cached {
+        let age = now_secs().saturating_sub(c.fetched_at);
+        if age < ttl.as_secs() && !c.versions.is_empty() {
+            return Ok(c.versions.clone());
+        }
+    }
+
+    let url = match platform {
+        Platform::LinuxX64 => LINUX_INDEX,
+        Platform::WindowsX64 => WINDOWS_INDEX,
+        Platform::MacArm64 | Platform::MacX64 => {
+            return Ok(Vec::new());
+        }
+    };
+
+    match download::fetch_text(url) {
+        Ok(body) => {
+            let versions = scrape_for(platform, &body);
+            if versions.is_empty() {
+                // Upstream reachable but unparseable (layout changed). Prefer a
+                // stale list over pretending nothing exists.
+                if let Some(c) = cached {
+                    return Ok(c.versions);
+                }
+                return Err(RuntimeError::Other(format!(
+                    "no PHP versions found in the index at {url}"
+                )));
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let entry = CachedIndex {
+                fetched_at: now_secs(),
+                versions: versions.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&entry) {
+                let _ = fs::write(&path, json);
+            }
+            Ok(versions)
+        }
+        Err(e) => match cached {
+            Some(c) if !c.versions.is_empty() => Ok(c.versions),
+            _ => Err(e),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrapes_linux_release_filenames() {
+        let body = "php-8.3.12-cli-linux-x86_64.tar.gz php-8.1.31-cli-linux-x86_64.tar.gz \
+                    php-8.3.12-fpm-linux-x86_64.tar.gz php-8.3.12-cli-linux-aarch64.tar.gz";
+        let v = scrape_for(Platform::LinuxX64, body);
+        // aarch64 is a different arch and the fpm entry is the same version.
+        assert_eq!(v, vec!["8.3.12", "8.1.31"]);
+    }
+
+    #[test]
+    fn scrapes_windows_release_filenames() {
+        let body = "php-8.3.12-nts-Win32-vs16-x64.zip php-7.4.33-nts-Win32-vc15-x64.zip \
+                    php-8.3.12-Win32-vs16-x64.zip php-8.3.12-nts-Win32-vs16-x86.zip";
+        let v = scrape_for(Platform::WindowsX64, body);
+        // The thread-safe build and the x86 build must not be offered.
+        assert_eq!(v, vec!["8.3.12", "7.4.33"]);
+    }
+
+    #[test]
+    fn sorts_numerically_not_lexicographically() {
+        let mut v = vec![
+            "8.9.1".to_string(),
+            "8.10.1".to_string(),
+            "8.2.0".to_string(),
+        ];
+        sort_desc(&mut v);
+        assert_eq!(v, vec!["8.10.1", "8.9.1", "8.2.0"]);
+    }
+
+    #[test]
+    fn rejects_non_version_tokens() {
+        let body = "php-src-cli-linux-x86_64.tar.gz php-8.3-cli-linux-x86_64.tar.gz";
+        // "src" is not numeric and "8.3" is not a full x.y.z release.
+        assert!(scrape_for(Platform::LinuxX64, body).is_empty());
+    }
+
+    /// Hits the real upstream indexes. Ignored by default so the suite stays
+    /// offline-safe; run with `cargo test -p wppond-runtime -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_indexes_parse() {
+        let dir = std::env::temp_dir().join(format!("wppond-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for platform in [Platform::LinuxX64, Platform::WindowsX64] {
+            let v = php_versions(platform, &dir, Duration::from_secs(0)).unwrap();
+            assert!(v.len() > 50, "{platform:?}: only got {} versions", v.len());
+            assert!(v.iter().all(|s| s.split('.').count() == 3));
+            // Newest first.
+            assert_eq!(parse_semver(&v[0]).0, 8);
+            eprintln!(
+                "{platform:?}: {} versions, newest {}, oldest {}",
+                v.len(),
+                v[0],
+                v[v.len() - 1]
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_cache_is_served_without_network() {
+        let dir = std::env::temp_dir().join(format!("wppond-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = CachedIndex {
+            fetched_at: now_secs(),
+            versions: vec!["8.4.1".into()],
+        };
+        fs::write(
+            cache_file(&dir, Platform::LinuxX64),
+            serde_json::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+
+        let got = php_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
+        assert_eq!(got, vec!["8.4.1"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

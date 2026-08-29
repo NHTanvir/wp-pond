@@ -15,6 +15,18 @@ fn agent() -> Result<ureq::Agent, RuntimeError> {
         .build())
 }
 
+/// Fetch a URL as text. Used for the upstream directory indexes that list which
+/// runtime versions exist; the body is a listing, not a payload, so it is read
+/// into memory rather than streamed to disk.
+pub fn fetch_text(url: &str) -> Result<String, RuntimeError> {
+    agent()?
+        .get(url)
+        .call()
+        .map_err(|e| RuntimeError::Other(format!("fetch {url}: {e}")))?
+        .into_string()
+        .map_err(|e| RuntimeError::Other(format!("read {url}: {e}")))
+}
+
 /// Stream a URL to `dest`, invoking `on_progress(downloaded, total)` as bytes arrive.
 pub fn download_to(
     url: &str,

@@ -9,6 +9,7 @@ pub mod download;
 pub mod extract;
 pub mod resolver;
 pub mod verify;
+pub mod versions;
 
 use std::fs;
 use std::path::{Path, PathBuf};
