@@ -113,9 +113,100 @@ pub fn update_php_version(db: &Db, id: i64, php_version: &str) -> Result<()> {
     })
 }
 
+pub fn update_db_version(db: &Db, id: i64, db_version: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET db_version=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, db_version],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn update_web_server(db: &Db, id: i64, web_server: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET web_server=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, web_server],
+        )?;
+        Ok(())
+    })
+}
+
+/// Mark every site stopped.
+///
+/// Run at start-up: the supervisor's registry lives in memory, so after the app
+/// restarts it owns no processes, and a row still claiming "running" makes the
+/// UI offer Stop (which reaches nothing) instead of Start.
+pub fn mark_all_stopped(db: &Db) -> Result<usize> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET status='stopped', updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE status<>'stopped'",
+            [],
+        )
+    })
+}
+
 pub fn delete_site(db: &Db, id: i64) -> Result<()> {
     db.with_conn(|c| {
         c.execute("DELETE FROM sites WHERE id=?1", [id])?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::NewSite;
+
+    fn seed(db: &Db) -> Site {
+        create_site(
+            db,
+            &NewSite {
+                name: "demo".into(),
+                domain: "demo.local".into(),
+                path: "/sites/demo".into(),
+                php_version: "8.5.5".into(),
+                web_server: "nginx".into(),
+                db_version: "11.8.8".into(),
+                db_name: "demo".into(),
+                http_port: 10000,
+                https_port: 20000,
+            },
+        )
+        .expect("create")
+    }
+
+    #[test]
+    fn the_switchable_fields_persist() {
+        let db = Db::open_in_memory().unwrap();
+        let site = seed(&db);
+
+        update_php_version(&db, site.id, "7.4.33").unwrap();
+        update_db_version(&db, site.id, "10.6.21").unwrap();
+        update_web_server(&db, site.id, "apache").unwrap();
+
+        let got = get_site(&db, site.id).unwrap().expect("site");
+        assert_eq!(got.php_version, "7.4.33");
+        assert_eq!(got.db_version, "10.6.21");
+        assert_eq!(got.web_server, "apache");
+        // Every switch is a change worth recording.
+        assert!(got.updated_at >= site.updated_at);
+    }
+
+    #[test]
+    fn start_up_reconcile_clears_stale_running_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let a = seed(&db);
+        update_site_status(&db, a.id, SiteStatus::Running).unwrap();
+
+        assert_eq!(mark_all_stopped(&db).unwrap(), 1);
+        assert_eq!(
+            get_site(&db, a.id).unwrap().unwrap().status,
+            SiteStatus::Stopped
+        );
+        // Idempotent: a second pass has nothing left to change.
+        assert_eq!(mark_all_stopped(&db).unwrap(), 0);
+    }
 }

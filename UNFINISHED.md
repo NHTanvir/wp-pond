@@ -100,6 +100,21 @@ has the matching `bind() to 127.0.0.1:10000 failed (98: Address in use)`.
   files itself (`Server: Apache/2.4.52`) and proxies PHP to the site's
   `php -S` backend.
 
+### Second batch (commit 2)
+- `router.php` rewritten: https is forced before the static-file bail-out, and a
+  `.php` request is executed by the router itself with `SCRIPT_FILENAME`,
+  `SCRIPT_NAME` and `PHP_SELF` corrected — previously those requests skipped the
+  router entirely, so WordPress saw a plain-http request and emitted `http://`
+  URLs and canonical redirects out of https.
+- Store: `update_db_version`, `update_web_server`, `mark_all_stopped`, with tests.
+- Ops: the WordPress pre-download and the provisioner construction are factored
+  into `precache_wordpress`, `resolve_wp_version` and `provisioner_for`, ready
+  for the change commands to reuse. `resolve_wp_version` resolves "latest"
+  through the live index instead of the build-time constant.
+- Tests for the Apache config renderer and for web-server selection in
+  `build_service_specs` (including the case where Apache is selected but not
+  installed, which falls back to nginx rather than failing to start).
+
 ---
 
 ## 4. Left to do
@@ -120,9 +135,7 @@ The rebuilt `wppond-app` and `wppond-helper` are already installed in
 expected to fail until it is.
 
 ### Code still to write
-1. **Store**: `update_db_version`, `update_web_server`, `mark_all_stopped`
-   (`crates/wppond-store/src/repo/sites.rs`).
-2. **Ops + Tauri commands**: `change_wp_version`, `change_db_version`,
+1. **Ops + Tauri commands**: `change_wp_version`, `change_db_version`,
    `change_web_server`, and the list commands `list_wp_versions`,
    `list_mariadb_versions`, `list_web_servers`. Plan per switch:
    - *WordPress*: pre-cache the archive (factor the existing pre-download out of
@@ -136,23 +149,14 @@ expected to fail until it is.
      the site. Both configs are already written on every start, so no stale-file
      hazard. Windows/macOS have no Apache bundle — `list_web_servers` should
      offer only nginx there.
-3. **UI**: "Change" buttons on the WordPress, Database and Web server rows
+2. **UI**: "Change" buttons on the WordPress, Database and Web server rows
    (reuse `searchSelectDialog`; note WordPress versions can be two-part like
    `7.1`, so `isExactVersion` needs to accept those), and replace the hardcoded
    `WP_VERSIONS` list with `list_wp_versions`.
-4. **`normalize_wp_version`**: resolve "latest" through
-   `provision::versions::latest_version` (live), keeping the constant only as an
-   offline fallback. Today "latest" means 6.8.2 while 7.1 is current.
-5. **App start-up reconcile**: mark every site stopped and reap its pid files at
-   launch, so the DB never claims "running" for services this run does not own.
-6. **`router.php`**: it returns `false` for `.php` requests, so the built-in
-   server serves them directly and the `$_SERVER['HTTPS']` forcing never runs —
-   WordPress then builds `http://` URLs for those requests (visible as
-   `GET /` → `301 http://qqq.local/` in the Apache probe). Fix: have the router
-   `require` the target `.php` itself with `HTTPS`, `SCRIPT_NAME`,
-   `SCRIPT_FILENAME` and `PHP_SELF` set, and return `false` only for static
-   files.
-7. **README**: document the Linux privileged-port grant, the elevation path, the
+3. **App start-up reconcile**: call `mark_all_stopped` at launch and reap each
+   site's pid files, so the DB never claims "running" for services this run does
+   not own. (`mark_all_stopped` exists; nothing calls it yet.)
+4. **README**: document the Linux privileged-port grant, the elevation path, the
    Apache option, and drop the "nginx only" wording.
 
 ### Known limits of what was built

@@ -712,16 +712,39 @@ pub mod config {
     /// WordPress URL-routing script for `php -S` (built-in web server).
     /// Serves static files directly; falls through to index.php for everything else.
     pub fn render_wp_router() -> &'static str {
+        // The site is served over https by the front proxy, but PHP's built-in
+        // server has no notion of that, so `is_ssl()` is false unless the router
+        // says otherwise — and WordPress then builds `http://` URLs and issues
+        // canonical redirects that drop out of https.
+        //
+        // Handing a `.php` request straight back to the built-in server (`return
+        // false`) skips this file entirely, taking the https flag with it, so
+        // those requests are executed here instead. That means fixing up the
+        // three server variables WordPress reads for the current script; they
+        // otherwise still describe the router itself.
         r#"<?php
-// WP Pond router for PHP built-in server — handles WordPress URL rewriting.
+// WP Pond router for PHP's built-in server — URL routing plus https detection.
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $file = __DIR__ . $path;
-if ($path !== '/' && file_exists($file) && !is_dir($file)) {
-    return false; // serve static file as-is
-}
-// Force HTTPS detection for WordPress
 $_SERVER['HTTPS'] = 'on';
 $_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+$_SERVER['SERVER_PORT'] = 443;
+
+if ($path !== '/' && file_exists($file) && !is_dir($file)) {
+    if (substr($file, -4) !== '.php') {
+        return false; // static asset: let the built-in server serve it
+    }
+    $_SERVER['SCRIPT_FILENAME'] = $file;
+    $_SERVER['SCRIPT_NAME'] = $path;
+    $_SERVER['PHP_SELF'] = $path;
+    chdir(dirname($file));
+    require $file;
+    return true;
+}
+
+$_SERVER['SCRIPT_FILENAME'] = __DIR__ . '/index.php';
+$_SERVER['SCRIPT_NAME'] = '/index.php';
+$_SERVER['PHP_SELF'] = '/index.php';
 chdir(__DIR__);
 require __DIR__ . '/index.php';
 "#
@@ -955,6 +978,83 @@ mod tests {
         // The bundled nginx has no conf/fastcgi_params to include.
         assert!(conf.contains("fastcgi_param SCRIPT_FILENAME"));
         assert!(!conf.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn the_router_forces_https_for_php_requests_too() {
+        let r = config::render_wp_router();
+        // The https flags must be set before the static-file bail-out, or a
+        // direct .php request is served without them.
+        let flags = r.find("$_SERVER['HTTPS']").expect("https flag");
+        let bail = r.find("return false").expect("static bail-out");
+        assert!(flags < bail, "https must be forced before the early return");
+        // A .php file is executed here, with the script variables corrected.
+        assert!(r.contains("require $file;"));
+        for var in ["SCRIPT_FILENAME", "SCRIPT_NAME", "PHP_SELF"] {
+            assert!(
+                r.contains(var),
+                "{var} must be corrected for the target script"
+            );
+        }
+    }
+
+    #[test]
+    fn apache_config_proxies_php_and_serves_the_rest_itself() {
+        let mut spec = spec();
+        spec.web_server = "apache".into();
+        let ap = ApacheBins {
+            bin: PathBuf::from("/r/apache/usr/sbin/apache2"),
+            modules_dir: PathBuf::from("/r/apache/usr/lib/apache2/modules"),
+            mime_types: PathBuf::from("/r/apache/etc/mime.types"),
+            server_root: PathBuf::from("/r/apache"),
+            lib_path: Some("/r/apache/usr/lib/x86_64-linux-gnu".into()),
+        };
+        let c = config::render_apache_site(&spec, &ap);
+        assert!(c.contains("Listen 127.0.0.1:10000"));
+        assert!(c.contains("ServerName demo.local"));
+        // .htaccess authority is the reason to pick Apache at all.
+        assert!(c.contains("AllowOverride All"));
+        // PHP goes to the site's PHP backend; everything else Apache serves.
+        assert!(c.contains("http://127.0.0.1:19000%{REQUEST_URI} [P,L]"));
+        assert!(c.contains("RewriteCond %{REQUEST_FILENAME} !-f"));
+        // A module httpd compiles in must never be loaded.
+        assert!(!c.contains("log_config_module"));
+        assert!(!c.contains("unixd_module"));
+    }
+
+    #[test]
+    fn the_site_runs_apache_only_when_it_is_selected_and_installed() {
+        let bins = |apache: Option<ApacheBins>| Binaries {
+            mariadbd: PathBuf::from("mariadbd"),
+            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            php_cgi: PathBuf::from("php"),
+            nginx: PathBuf::from("nginx"),
+            php_lib_path: None,
+            php_fcgi: None,
+            apache,
+        };
+        let ap = ApacheBins {
+            bin: PathBuf::from("/r/apache/usr/sbin/apache2"),
+            modules_dir: PathBuf::from("/r/apache/usr/lib/apache2/modules"),
+            mime_types: PathBuf::from("/r/apache/etc/mime.types"),
+            server_root: PathBuf::from("/r/apache"),
+            lib_path: None,
+        };
+
+        let mut apache_site = spec();
+        apache_site.web_server = "apache".into();
+        let specs = build_service_specs(&apache_site, &bins(Some(ap.clone())));
+        assert!(specs.iter().any(|s| s.id.0.ends_with("/apache")));
+        assert!(!specs.iter().any(|s| s.id.0.ends_with("/nginx")));
+
+        // Selected but not installed: nginx keeps the site up rather than
+        // failing to start at all.
+        let specs = build_service_specs(&apache_site, &bins(None));
+        assert!(specs.iter().any(|s| s.id.0.ends_with("/nginx")));
+
+        // Not selected: Apache being installed changes nothing.
+        let specs = build_service_specs(&spec(), &bins(Some(ap)));
+        assert!(specs.iter().any(|s| s.id.0.ends_with("/nginx")));
     }
 
     #[test]

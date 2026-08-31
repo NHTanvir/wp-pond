@@ -328,31 +328,8 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
             .ensure(wppond_runtime::Tool::WpCli, "2.12.0", platform, |_, _| {})?;
 
     // Normalize WP version early so the pre-download and provisioning use the same value.
-    let wp_version =
-        wppond_provision::normalize_wp_version(opts.wp_version.as_deref().unwrap_or("latest"))
-            .to_string();
-
-    // Pre-download WordPress archive into WP-CLI's local cache (avoids PHP curl timeout).
-    let wp_cli_cache = std::env::var("WP_CLI_CACHE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("USERPROFILE")
-                .or_else(|_| std::env::var("HOME"))
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| std::path::PathBuf::from("."));
-            home.join(".wp-cli").join("cache")
-        });
-    let wp_core_cache = wp_cli_cache.join("core");
-    std::fs::create_dir_all(&wp_core_cache).map_err(|e| CmdError::Internal(e.to_string()))?;
-    // Pre-cache both .zip (PHP 8, ZipArchive) and .tar.gz (PHP 5.6 fallback).
-    for (ext, url_suffix) in &[("zip", ".zip"), ("tar.gz", ".tar.gz")] {
-        let f = wp_core_cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
-        if !f.exists() {
-            let url = format!("https://wordpress.org/wordpress-{wp_version}{url_suffix}");
-            wppond_runtime::download::download_to(&url, &f, |_, _| {})
-                .map_err(|e| CmdError::Internal(format!("WordPress download failed: {e}")))?;
-        }
-    }
+    let wp_version = resolve_wp_version(state, opts.wp_version.as_deref().unwrap_or("latest"));
+    let wp_core_cache = precache_wordpress(&wp_version)?;
 
     // 3. Render config and start MariaDB -> php-cgi -> nginx.
     let bins = resolve_binaries(state, &site);
@@ -362,26 +339,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
         .await?;
 
     // 4. Provision WordPress via the bundled WP-CLI.
-    let mariadb_bin_dir = state.paths.mariadb_dir(&site.db_version).join("bin");
-    let layout = php_layout(state, &site);
-    let prov = wppond_provision::Provisioner::new(
-        layout.bin,
-        wp_phar,
-        state.paths.downloads_dir(),
-        mariadb_bin_dir,
-    )
-    .with_php_lib_path(layout.lib_path)
-    .with_legacy_support(
-        &site.php_version,
-        wppond_provision::legacy::cached_core(&wp_core_cache, &wp_version),
-    )
-    .with_php_ini(layout.ext_dir.as_ref().map(|_| {
-        state
-            .paths
-            .site_conf(&site.name)
-            .join("php")
-            .join("php.ini")
-    }));
+    let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_core_cache);
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.clone(),
         url: format!("https://{domain}"),
@@ -412,6 +370,93 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
     dto.warnings = warnings;
     Ok(dto)
+}
+
+/// WP-CLI's own download cache, which honours `WP_CLI_CACHE_DIR`.
+fn wp_cli_core_cache() -> std::path::PathBuf {
+    std::env::var("WP_CLI_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            home.join(".wp-cli").join("cache")
+        })
+        .join("core")
+}
+
+/// Fetch a WordPress release into WP-CLI's cache before WP-CLI needs it, and
+/// return the cache directory.
+///
+/// WP-CLI would download it itself, but through PHP's curl inside a `.phar`,
+/// where a slow mirror shows up as an opaque timeout. Both archive formats are
+/// cached: PHP 8 unpacks the zip, while older builds without ZipArchive need the
+/// tarball.
+fn precache_wordpress(wp_version: &str) -> CmdResult<std::path::PathBuf> {
+    let cache = wp_cli_core_cache();
+    std::fs::create_dir_all(&cache).map_err(|e| CmdError::Internal(e.to_string()))?;
+    for ext in ["zip", "tar.gz"] {
+        let f = cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
+        if !f.exists() {
+            let url = format!("https://wordpress.org/wordpress-{wp_version}.{ext}");
+            wppond_runtime::download::download_to(&url, &f, |_, _| {}).map_err(|e| {
+                // A version that does not exist upstream is a user-facing
+                // mistake, not an internal failure.
+                let _ = std::fs::remove_file(&f);
+                CmdError::Validation(format!(
+                    "WordPress {wp_version} could not be downloaded: {e}"
+                ))
+            })?;
+        }
+    }
+    Ok(cache)
+}
+
+/// Turn a user-supplied WordPress version into an explicit release.
+///
+/// "latest" is resolved through the live release index rather than a constant
+/// compiled into the build — a pinned "latest" silently installs an old release
+/// forever. The constant remains the offline fallback.
+fn resolve_wp_version(state: &AppState, requested: &str) -> String {
+    if !matches!(requested.trim(), "latest" | "") {
+        return requested.trim().to_string();
+    }
+    wppond_provision::versions::latest_version(
+        state.paths.cache_dir(),
+        wppond_runtime::versions::DEFAULT_TTL,
+    )
+    .unwrap_or_else(|| wppond_provision::WP_PINNED_LATEST.to_string())
+}
+
+/// A provisioner bound to one site's PHP, WP-CLI and database.
+fn provisioner_for(
+    state: &AppState,
+    site: &Site,
+    wp_phar: std::path::PathBuf,
+    wp_version: &str,
+    core_cache: &std::path::Path,
+) -> wppond_provision::Provisioner {
+    let layout = php_layout(state, site);
+    let php_ini_needed = layout.ext_dir.is_some();
+    wppond_provision::Provisioner::new(
+        layout.bin,
+        wp_phar,
+        state.paths.downloads_dir(),
+        state.paths.mariadb_dir(&site.db_version).join("bin"),
+    )
+    .with_php_lib_path(layout.lib_path)
+    .with_legacy_support(
+        &site.php_version,
+        wppond_provision::legacy::cached_core(core_cache, wp_version),
+    )
+    .with_php_ini(php_ini_needed.then(|| {
+        state
+            .paths
+            .site_conf(&site.name)
+            .join("php")
+            .join("php.ini")
+    }))
 }
 
 /// What is standing between this site and its URL loading.
