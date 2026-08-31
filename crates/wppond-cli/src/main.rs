@@ -262,6 +262,9 @@ async fn cmd_create(
         php_port: http.wrapping_add(1000),
         php_ext_dir: php_layout.ext_dir.clone(),
         php_fastcgi: php_layout.fcgi.is_some(),
+        // The headless path always creates nginx sites; the web-server choice
+        // is made per site in the app.
+        web_server: "nginx".into(),
     };
     let supervisor = Supervisor::new();
     println!("  starting services…");

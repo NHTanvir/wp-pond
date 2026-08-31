@@ -28,6 +28,12 @@ pub enum HelperRequest {
     UninstallCa {
         thumbprint: String,
     },
+    /// Let the bundled web server bind the privileged ports (80/443) while the
+    /// app itself keeps running unprivileged. On Linux this grants
+    /// `CAP_NET_BIND_SERVICE` on the binary; Windows needs nothing.
+    AllowPortBind {
+        exe: String,
+    },
 }
 
 /// The helper's structured result, also emitted as JSON to stdout.
@@ -54,6 +60,7 @@ pub enum HelperErrorCode {
     NotElevated,
     HostsIo,
     CertutilFailed,
+    PortBindFailed,
     Unsupported,
 }
 
@@ -65,6 +72,7 @@ impl HelperErrorCode {
             HelperErrorCode::HostsIo => 4,
             HelperErrorCode::CertutilFailed => 5,
             HelperErrorCode::Unsupported => 6,
+            HelperErrorCode::PortBindFailed => 7,
         }
     }
 }

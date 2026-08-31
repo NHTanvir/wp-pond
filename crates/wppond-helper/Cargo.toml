@@ -17,5 +17,8 @@ clap.workspace = true
 serde_json.workspace = true
 wppond-proto.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 embed-manifest = "1"

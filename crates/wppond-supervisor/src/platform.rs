@@ -74,6 +74,39 @@ mod imp {
             }
         }
     }
+
+    /// Whether a pid from an earlier run is still alive.
+    pub fn pid_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::FALSE;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) {
+                Ok(h) => {
+                    let _ = CloseHandle(h);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// Signal a process this run did not spawn (recorded in a pid file by an
+    /// earlier run, whose Job Object died with it). Windows has no graceful
+    /// signal, so `graceful` is ignored and the process is terminated.
+    pub fn signal_foreign(pid: u32, _graceful: bool) -> bool {
+        use windows::Win32::Foundation::FALSE;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            match OpenProcess(PROCESS_TERMINATE, FALSE, pid) {
+                Ok(h) => {
+                    let ok = TerminateProcess(h, 1).is_ok();
+                    let _ = CloseHandle(h);
+                    ok
+                }
+                Err(_) => false,
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -124,6 +157,34 @@ mod imp {
             self.signal(libc::SIGKILL);
         }
     }
+
+    /// Whether a pid from an earlier run is still alive. Signal 0 performs the
+    /// existence check without delivering anything.
+    pub fn pid_alive(pid: u32) -> bool {
+        pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// Signal a service this run did not spawn: an earlier app run recorded its
+    /// pid, and its group leader is that same pid, so the whole tree (nginx
+    /// workers included) is reachable with one `killpg`. The bare `kill` covers
+    /// a process that never became a group leader.
+    pub fn signal_foreign(pid: u32, graceful: bool) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let sig = if graceful {
+            libc::SIGTERM
+        } else {
+            libc::SIGKILL
+        };
+        let pid = pid as i32;
+        // SAFETY: signalling a pid we recorded ourselves; a dead one is ESRCH.
+        unsafe {
+            let group = libc::killpg(pid, sig) == 0;
+            let single = libc::kill(pid, sig) == 0;
+            group || single
+        }
+    }
 }
 
 pub use imp::JobGroup;
@@ -132,3 +193,5 @@ pub use imp::JobGroup;
 pub fn new_job() -> Result<JobGroup, SupervisorError> {
     JobGroup::new()
 }
+
+pub use imp::{pid_alive, signal_foreign};

@@ -163,6 +163,22 @@
     .icon-btn:hover{background:#f2f5f3;color:var(--ink);}
     .icon-btn svg{width:18px;height:18px;}
 
+    /* Access banner: a site can exist, run, and still not be reachable — the
+       hosts entry and ports 80/443 are outside the app's own privileges. */
+    .banner{
+      display:flex;align-items:flex-start;gap:12px;margin:14px 28px 0;padding:12px 14px;
+      border:1px solid #fde68a;background:#fffbeb;border-radius:var(--radius);
+    }
+    .banner.ok{border-color:#bbf7d0;background:#f0fdf4;}
+    .banner .b-icon{flex-shrink:0;width:18px;height:18px;color:#b45309;margin-top:1px;}
+    .banner.ok .b-icon{color:#15803d;}
+    .banner .b-body{flex:1;min-width:0;}
+    .banner .b-title{font-size:13px;font-weight:650;color:#78350f;}
+    .banner.ok .b-title{color:#14532d;}
+    .banner ul{margin:5px 0 0 16px;padding:0;}
+    .banner li{font-size:12.5px;color:var(--ink-2);line-height:1.55;}
+    .banner .btn{flex-shrink:0;padding:7px 12px;font-size:12.5px;}
+
     .quick{display:flex;gap:8px;padding:14px 28px 0;flex-wrap:wrap;}
     .quick .btn{padding:7px 13px;font-weight:500;font-size:12.5px;}
 
@@ -346,6 +362,15 @@
         <button class="btn btn-outline" id="folderBtn"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Folder</button>
         <button class="btn btn-outline" id="shellBtn"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4" stroke-linecap="round"/></svg>Shell</button>
       </div>
+    </div>
+
+    <div class="banner" id="accessBanner" hidden>
+      <svg class="b-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M12 9v4M12 17h.01" stroke-linecap="round"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+      <div class="b-body">
+        <div class="b-title" id="accessTitle">This site is not reachable yet</div>
+        <ul id="accessList"></ul>
+      </div>
+      <button class="btn btn-primary" id="accessFix">Fix site access</button>
     </div>
 
     <div class="tabs">

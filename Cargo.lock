@@ -5529,6 +5529,7 @@ name = "wppond-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "open",
  "serde",
  "serde_json",
@@ -5538,6 +5539,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wppond-core",
+ "wppond-proto",
  "wppond-provision",
  "wppond-router",
  "wppond-runtime",
@@ -5583,6 +5585,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "embed-manifest",
+ "libc",
  "serde_json",
  "wppond-proto",
 ]

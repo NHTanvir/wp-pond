@@ -4,6 +4,7 @@
 //! The install pipeline (verify/extract/atomic) and manifest/resolver are
 //! implemented and tested here; the network downloader is wired separately.
 
+pub mod apachebundle;
 pub mod archive;
 pub mod debbundle;
 pub mod download;
@@ -24,6 +25,8 @@ pub enum Tool {
     Php,
     MariaDb,
     Nginx,
+    /// Apache httpd, the alternative per-site web server.
+    Apache,
     WpCli,
     Mailpit,
     Adminer,
@@ -389,6 +392,52 @@ pub fn normalize_php_version(v: &str) -> &str {
     }
 }
 
+/// Build a download spec for any MariaDB version not in the manifest.
+///
+/// Upstream keeps every release in one archive under a predictable layout, so a
+/// version the user picks in the switcher resolves without the manifest having
+/// to know about it. Linux uses the `-systemd` bintar (the plain one stops being
+/// published after 10.5); Windows uses the zip package.
+fn dynamic_mariadb_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
+    let (url, kind, strip, exe_rel) = match platform {
+        Platform::LinuxX64 => (
+            format!("https://archive.mariadb.org/mariadb-{version}/bintar-linux-systemd-x86_64/mariadb-{version}-linux-systemd-x86_64.tar.gz"),
+            ArchiveKind::TarGz,
+            Some(format!("mariadb-{version}-linux-systemd-x86_64/")),
+            "bin/mariadbd".to_string(),
+        ),
+        Platform::WindowsX64 => (
+            format!("https://archive.mariadb.org/mariadb-{version}/winx64-packages/mariadb-{version}-winx64.zip"),
+            ArchiveKind::Zip,
+            Some(format!("mariadb-{version}-winx64/")),
+            "bin/mariadbd.exe".to_string(),
+        ),
+        Platform::MacArm64 | Platform::MacX64 => return None,
+    };
+    Some(ToolSpec {
+        tool: Tool::MariaDb,
+        version: version.to_string(),
+        platform,
+        url,
+        sha256: String::new(),
+        size: None,
+        kind,
+        strip_prefix: strip,
+        exe_rel,
+        license_files: Vec::new(),
+    })
+}
+
+/// A spec for a version the pinned manifest does not carry, if one can be
+/// synthesized for this tool.
+fn dynamic_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
+    match tool {
+        Tool::Php => dynamic_php_spec(tool, version, platform),
+        Tool::MariaDb => dynamic_mariadb_spec(version, platform),
+        _ => None,
+    }
+}
+
 /// Build a dynamic ToolSpec for any PHP version not in the manifest.
 /// PHP 8.x → static-php-cli (single static binary, all extensions compiled in).
 /// PHP 7.x / 5.6 → official windows.php.net NTS x64 archives.
@@ -497,9 +546,17 @@ impl RuntimeManager {
                     .then(|| dir.join(&bundle.exe));
             }
         }
+        if tool == Tool::Apache {
+            let bundle = apachebundle::bundle().ok()?;
+            let dir = self.resolver.install_dir(tool, ver);
+            return dir
+                .join(".complete")
+                .exists()
+                .then(|| dir.join(&bundle.exe));
+        }
         let spec = match self.manifest.find(tool, ver, platform) {
             Some(s) => s.clone(),
-            None => dynamic_php_spec(tool, ver, platform)?,
+            None => dynamic_spec(tool, ver, platform)?,
         };
         if self.resolver.is_installed(&spec) {
             Some(self.resolver.exe_path(&spec))
@@ -508,19 +565,21 @@ impl RuntimeManager {
         }
     }
 
-    /// Install a package-based PHP: download every pinned `.deb`, extract them
-    /// into one prefix, and swap it into place atomically.
+    /// Install a package-based runtime: download every pinned `.deb`, extract
+    /// them into one prefix, and swap it into place atomically.
     ///
     /// Progress is reported across the whole set rather than per package, since
     /// a bundle is ~90 files and per-file bars would be useless.
-    fn ensure_php_deb_bundle(
+    fn ensure_deb_bundle(
         &self,
+        tool: Tool,
         ver: &str,
-        bundle: &debbundle::DebBundle,
+        exe_rel: &str,
+        debs: &[String],
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, RuntimeError> {
-        let install_dir = self.resolver.install_dir(Tool::Php, ver);
-        let exe = install_dir.join(&bundle.exe);
+        let install_dir = self.resolver.install_dir(tool, ver);
+        let exe = install_dir.join(exe_rel);
         if install_dir.join(".complete").exists() {
             return Ok(exe);
         }
@@ -529,12 +588,12 @@ impl RuntimeManager {
             .resolver
             .runtimes_dir()
             .join(".tmp")
-            .join(format!("php-{ver}-deb"));
+            .join(format!("{}-{ver}-deb", tool_dir(tool)));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp)?;
 
-        let total = bundle.debs.len() as u64;
-        for (i, url) in bundle.debs.iter().enumerate() {
+        let total = debs.len() as u64;
+        for (i, url) in debs.iter().enumerate() {
             let name = url.rsplit('/').next().unwrap_or("package.deb");
             let deb = tmp.join(format!(".{name}"));
             download::download_to(url, &deb, |_, _| {})?;
@@ -543,13 +602,13 @@ impl RuntimeManager {
             on_progress(i as u64 + 1, Some(total));
         }
 
-        if !tmp.join(&bundle.exe).exists() {
+        if !tmp.join(exe_rel).exists() {
             return Err(RuntimeError::Other(format!(
-                "php {ver}: {} missing after extracting {} packages",
-                bundle.exe, total
+                "{:?} {ver}: {exe_rel} missing after extracting {total} packages",
+                tool
             )));
         }
-        extract::set_executable(&tmp.join(&bundle.exe))?;
+        extract::set_executable(&tmp.join(exe_rel))?;
 
         {
             use std::io::Write as _;
@@ -643,15 +702,40 @@ impl RuntimeManager {
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf, RuntimeError> {
         // PHP 5.6/7.x on Linux has no static build and is assembled from a
-        // pinned set of packages instead.
-        if tool == Tool::Php && platform == Platform::LinuxX64 {
-            if let Some(bundle) = debbundle::bundle_for(ver) {
-                return self.ensure_php_deb_bundle(ver, &bundle, on_progress);
+        // pinned set of packages instead; Apache has no upstream Linux binary
+        // at all and is always installed that way.
+        if platform == Platform::LinuxX64 {
+            if tool == Tool::Php {
+                if let Some(bundle) = debbundle::bundle_for(ver) {
+                    return self.ensure_deb_bundle(
+                        tool,
+                        ver,
+                        &bundle.exe,
+                        &bundle.debs,
+                        on_progress,
+                    );
+                }
             }
+            if tool == Tool::Apache {
+                let bundle = apachebundle::bundle()?;
+                return self.ensure_deb_bundle(
+                    tool,
+                    &bundle.version,
+                    &bundle.exe,
+                    &bundle.debs,
+                    on_progress,
+                );
+            }
+        }
+        if tool == Tool::Apache {
+            return Err(RuntimeError::Other(
+                "Apache is only bundled for Linux at the moment; sites on this platform use nginx"
+                    .into(),
+            ));
         }
         let spec = match self.manifest.find(tool, ver, platform) {
             Some(s) => s.clone(),
-            None => dynamic_php_spec(tool, ver, platform)
+            None => dynamic_spec(tool, ver, platform)
                 .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?,
         };
         let exe = if self.resolver.is_installed(&spec) {
@@ -767,6 +851,31 @@ mod tests {
             .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
             .is_some());
         assert!(m.find(Tool::Php, "9.9.9", Platform::WindowsX64).is_none());
+    }
+
+    #[test]
+    fn any_mariadb_release_resolves_to_an_archive_url() {
+        let spec = dynamic_spec(Tool::MariaDb, "10.6.21", Platform::LinuxX64).expect("linux spec");
+        assert_eq!(
+            spec.url,
+            "https://archive.mariadb.org/mariadb-10.6.21/bintar-linux-systemd-x86_64/mariadb-10.6.21-linux-systemd-x86_64.tar.gz"
+        );
+        // The tarball wraps everything in one directory that must be stripped,
+        // or every path gains a version-specific prefix.
+        assert_eq!(
+            spec.strip_prefix.as_deref(),
+            Some("mariadb-10.6.21-linux-systemd-x86_64/")
+        );
+        assert_eq!(spec.exe_rel, "bin/mariadbd");
+
+        let win = dynamic_spec(Tool::MariaDb, "11.4.5", Platform::WindowsX64).expect("win spec");
+        assert!(win
+            .url
+            .ends_with("winx64-packages/mariadb-11.4.5-winx64.zip"));
+        assert_eq!(win.exe_rel, "bin/mariadbd.exe");
+
+        // nginx has no such pattern wired up, so it stays manifest-only.
+        assert!(dynamic_spec(Tool::Nginx, "1.30.4", Platform::LinuxX64).is_none());
     }
 
     #[test]

@@ -2,10 +2,10 @@
 //! over the subsystem crates. The thin `#[tauri::command]` wrappers will call
 //! straight into these.
 
-use wppond_router::Router;
 use wppond_services::{Binaries, SiteRuntime, SiteSpec};
 use wppond_store::{repo, NewSite, Site, SiteStatus};
 
+use crate::access::{self, SiteAccess};
 use crate::dto::{CreateSiteOpts, SiteDto};
 use crate::error::{CmdError, CmdResult};
 use crate::state::AppState;
@@ -44,7 +44,7 @@ fn read_wp_version(site_app: &std::path::Path) -> String {
 /// Build the full set of front-router routes from every site in the store. The
 /// router regenerates its whole config from this slice, so it must always carry
 /// **all** sites — passing only one would drop the rest from routing.
-fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteRoute>> {
+pub(crate) fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteRoute>> {
     Ok(repo::sites::list_sites(&state.db)?
         .iter()
         .map(|s| wppond_router::SiteRoute {
@@ -59,15 +59,17 @@ fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteRoute>> {
         .collect())
 }
 
-/// Regenerate the front-router config from all sites and reload nginx. Best-effort:
-/// a router failure (e.g. ports 80/443 busy) must not fail the site lifecycle op,
-/// since each site is still reachable through its own per-site nginx.
-async fn sync_router(state: &AppState) -> CmdResult<()> {
-    let routes = all_routes(state)?;
-    if let Err(e) = state.router.sync(&routes).await {
-        tracing::warn!("router sync deferred: {e}");
+/// Regenerate the front-router config from all sites and reload nginx.
+///
+/// A router failure must not fail the site lifecycle op — the site is still
+/// reachable through its own per-site nginx — but it is no longer swallowed
+/// either: the reasons come back as warnings for the UI to show.
+async fn sync_router(state: &AppState) -> Vec<String> {
+    let warnings = access::sync_router(state, false).await;
+    for w in &warnings {
+        tracing::warn!("router: {w}");
     }
-    Ok(())
+    warnings
 }
 
 pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
@@ -75,11 +77,11 @@ pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
     if let Some(site) = repo::sites::get_site(&state.db, id)? {
         let rt = SiteRuntime::new(build_site_spec(state, &site));
         let _ = rt.stop(&state.supervisor).await;
-        let _ = remove_hostname(id).await;
+        access::remove_hosts_entry(id).await;
     }
     repo::sites::delete_site(&state.db, id)?;
     // Regenerate the router config from the remaining sites and remove the route.
-    sync_router(state).await?;
+    sync_router(state).await;
     Ok(())
 }
 
@@ -215,6 +217,7 @@ pub async fn start_mailpit(state: &AppState) -> CmdResult<()> {
         },
         restart: wppond_supervisor::RestartPolicy::Never,
         stop_timeout: std::time::Duration::from_secs(5),
+        pid_file: Some(state.paths.data_dir().join("run").join("mailpit.pid")),
     };
     state
         .supervisor
@@ -397,67 +400,32 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     })
     .await?;
 
-    // 5. Register routes for ALL sites with the front router (regenerates the whole
-    //    config), then add this site's hosts entry (best-effort, needs elevation).
-    sync_router(state).await?;
-    if let Err(e) = register_hostname(site.id, &domain).await {
-        tracing::warn!("hosts entry deferred (needs elevation): {e}");
-    }
-
+    // 5. Register routes for ALL sites with the front router, and map the domain
+    //    to loopback. Neither is fatal — the site exists and its own nginx is
+    //    up — but whatever is missing comes back with the site so the UI can
+    //    say so instead of pointing the user at a URL that cannot resolve.
     repo::sites::update_site_status(&state.db, site.id, SiteStatus::Running)?;
     let updated = repo::sites::get_site(&state.db, site.id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {} was removed", site.id)))?;
-    Ok(SiteDto::from(&updated))
+    let warnings = access::ensure(state, &updated).await;
+    let mut dto = SiteDto::from(&updated);
+    dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
+    dto.warnings = warnings;
+    Ok(dto)
 }
 
-/// Path to the bundled privileged helper next to the running executable.
-fn helper_exe() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| {
-            p.parent()
-                .map(|d| d.join(wppond_services::exe_name("wppond-helper")))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(wppond_services::exe_name("wppond-helper")))
+/// What is standing between this site and its URL loading.
+pub async fn site_access(state: &AppState, id: i64) -> CmdResult<SiteAccess> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    Ok(access::inspect(&site).await)
 }
 
-/// Ask the elevated helper to add the `*.local` hosts entry. Failure surfaces as
-/// [`CmdError::ElevationRequired`] (the GUI offers a "re-run as admin" prompt).
-async fn register_hostname(site_id: i64, domain: &str) -> CmdResult<()> {
-    let mut cmd = tokio::process::Command::new(helper_exe());
-    cmd.args([
-        "add-hosts-entry",
-        "--site-id",
-        &site_id.to_string(),
-        "--hostname",
-        domain,
-        "--ip",
-        "127.0.0.1",
-    ]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(CmdError::ElevationRequired(format!(
-            "hosts update failed (run elevated): {}",
-            String::from_utf8_lossy(&out.stderr)
-        )))
-    }
-}
-
-/// Ask the elevated helper to remove a site's managed hosts entry (best-effort).
-async fn remove_hostname(site_id: i64) -> CmdResult<()> {
-    let mut cmd = tokio::process::Command::new(helper_exe());
-    cmd.args(["remove-hosts-entry", "--site-id", &site_id.to_string()]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let _ = cmd.output().await;
-    Ok(())
+/// Put the hosts entry and the front proxy in place, elevating if needed.
+pub async fn fix_site_access(state: &AppState, id: i64) -> CmdResult<SiteAccess> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    access::repair(state, &site).await
 }
 
 pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
@@ -473,10 +441,13 @@ pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     }
 
     repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
-    sync_router(state).await?;
     let updated = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
-    Ok(SiteDto::from(&updated))
+    let warnings = access::ensure(state, &updated).await;
+    let mut dto = SiteDto::from(&updated);
+    dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
+    dto.warnings = warnings;
+    Ok(dto)
 }
 
 pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
@@ -485,10 +456,12 @@ pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let rt = SiteRuntime::new(build_site_spec(state, &site));
     rt.stop(&state.supervisor).await?;
     repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
-    sync_router(state).await?;
+    sync_router(state).await;
     let updated = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
-    Ok(SiteDto::from(&updated))
+    let mut dto = SiteDto::from(&updated);
+    dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
+    Ok(dto)
 }
 
 /// Every PHP version installable on this platform, newest first.
@@ -528,7 +501,29 @@ fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     bins.php_cgi = layout.bin;
     bins.php_lib_path = layout.lib_path;
     bins.php_fcgi = layout.fcgi;
+    bins.apache = apache_bins(state);
     bins
+}
+
+/// The installed Apache bundle, if there is one.
+///
+/// Filled in whether or not this site uses Apache: the config for both servers
+/// is written on every start, so a switch never depends on a stale file.
+fn apache_bins(state: &AppState) -> Option<wppond_services::ApacheBins> {
+    let version =
+        wppond_runtime::apachebundle::available_version(wppond_runtime::Platform::current())?;
+    let dir = state.paths.apache_dir(&version);
+    if !dir.join(".complete").exists() {
+        return None;
+    }
+    let l = wppond_runtime::apachebundle::layout(&dir).ok()?;
+    Some(wppond_services::ApacheBins {
+        bin: l.bin,
+        modules_dir: l.modules_dir,
+        mime_types: l.mime_types,
+        server_root: l.server_root,
+        lib_path: l.lib_path,
+    })
 }
 
 fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
@@ -546,6 +541,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         php_port: site.http_port.wrapping_add(1000),
         php_ext_dir: php_layout(state, site).ext_dir,
         php_fastcgi: php_layout(state, site).fcgi.is_some(),
+        web_server: site.web_server.clone(),
     }
 }
 
@@ -591,31 +587,9 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
     Ok(dto)
 }
 
-/// Install the local CA into the Windows trust store via the privileged helper.
+/// Install the local CA into the system trust store via the privileged helper.
 pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
-    let ca_cert = state.tls_paths.ca_cert();
-    let mut cmd = tokio::process::Command::new(helper_exe());
-    cmd.args([
-        "install-ca",
-        "--cert-path",
-        &ca_cert.to_string_lossy(),
-        "--friendly-name",
-        "WP Pond Development CA",
-    ]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| CmdError::ElevationRequired(format!("could not launch helper: {e}")))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(CmdError::ElevationRequired(format!(
-            "CA trust failed (run WP Pond as administrator once): {}",
-            String::from_utf8_lossy(&out.stderr)
-        )))
-    }
+    access::trust_ca(state).await
 }
 
 fn sanitize_slug(s: &str) -> String {

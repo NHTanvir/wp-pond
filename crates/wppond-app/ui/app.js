@@ -17,6 +17,9 @@ const WP_VERSIONS = [
 // ── State ──
 let sites = [];
 let sel = null;
+// Per-site reachability, keyed by site id. A site can be "running" and still
+// not load: the hosts entry and ports 80/443 are outside the app's privileges.
+let accessById = {};
 let filter = '';
 let activeTab = 'overview';
 
@@ -276,7 +279,12 @@ function renderList() {
       '<span class="dot ' + dotClass(s.status) + '"></span>' +
       '<div class="si-text"><div class="si-name">' + esc(s.name) + '</div>' +
       '<div class="si-sub">' + esc(s.domain) + '</div></div>';
-    el.addEventListener('click', () => { sel = s; renderList(); renderDetail(); });
+    el.addEventListener('click', () => {
+      sel = s;
+      renderList();
+      renderDetail();
+      probeAccess(s.id);
+    });
     listEl.appendChild(el);
   });
 }
@@ -328,7 +336,55 @@ function renderDetail() {
 
   $('db-name').textContent = s.name;
   $('db-ver').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+
+  renderAccess();
 }
+
+// ── Reachability banner ────────────────────────────────────────────────────
+function renderAccess() {
+  const banner = $('accessBanner');
+  if (!sel) { banner.hidden = true; return; }
+  const a = accessById[sel.id];
+  // Warnings returned by create/start are shown until the next probe replaces them.
+  const messages = (a && !a.ok) ? a.messages : (sel.warnings || []);
+  if (!messages.length) { banner.hidden = true; return; }
+  $('accessTitle').textContent = 'https://' + sel.domain + ' will not load yet';
+  $('accessList').innerHTML = messages.map((m) => '<li>' + esc(m) + '</li>').join('');
+  banner.classList.remove('ok');
+  $('accessFix').hidden = false;
+  banner.hidden = false;
+}
+
+async function probeAccess(id) {
+  try {
+    accessById[id] = await invoke('site_access', { id });
+  } catch (e) {
+    console.warn('access probe failed', e);
+    return;
+  }
+  if (sel && sel.id === id) renderAccess();
+}
+
+$('accessFix').addEventListener('click', async () => {
+  if (!sel) return;
+  const id = sel.id;
+  const btn = $('accessFix');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span> Fixing…';
+  try {
+    const a = await call('fix_site_access', { id });
+    accessById[id] = a;
+    // The probe supersedes whatever create/start reported.
+    const site = sites.find((s) => s.id === id);
+    if (site) site.warnings = [];
+    if (sel && sel.id === id) renderAccess();
+    toast(a.ok ? 'Site is reachable now' : 'Some things still need attention', a.ok ? 'ok' : 'err');
+  } catch (_) {
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Fix site access';
+  }
+});
 
 // ── Tabs ──
 document.querySelectorAll('.tab').forEach((btn) => {
@@ -349,6 +405,7 @@ $('toggleBtn').addEventListener('click', async () => {
     const updated = await call(wasRunning ? 'stop_site' : 'start_site', { id: sel.id });
     patchSite(updated);
     toast(wasRunning ? 'Site stopped' : 'Site started', 'ok');
+    probeAccess(updated.id);
   } catch (_) { await refresh(); }
 });
 
@@ -399,7 +456,7 @@ $('ovChangePhp').addEventListener('click', changePhp);
 // ── SSL trust ──
 $('ovTrustBtn').addEventListener('click', async () => {
   const ok = await confirmDialog('Trust local certificate',
-    'Install WP Pond’s local certificate authority into the Windows trust store so https://*.local sites load without warnings. This may prompt for administrator approval.', 'Trust');
+    'Install WP Pond’s local certificate authority into the system trust store so https://*.local sites load without warnings. This will ask for administrator approval.', 'Trust');
   if (!ok) return;
   toast('Installing certificate…');
   try { await call('trust_ssl', {}); toast('Certificate trusted — restart your browser', 'ok'); } catch (_) {}
@@ -525,6 +582,7 @@ $('submitCreate').addEventListener('click', async () => {
     const created = await call('create_site', { opts });
     sites.push(created); sel = created; closeCreate(); renderList(); renderDetail();
     toast('Site created: ' + created.name, 'ok');
+    probeAccess(created.id);
   } catch (_) {
   } finally {
     btn.disabled = false;
@@ -548,6 +606,7 @@ async function refresh() {
   try { sites = await call('list_sites', {}); } catch (_) { sites = []; }
   if (sel) sel = sites.find((s) => s.id === sel.id) || null;
   renderList(); renderDetail();
+  if (sel) probeAccess(sel.id);
 }
 attachCombo($('f-php'), $('f-php-list'), () => PHP_VERSIONS);
 loadPhpVersions();

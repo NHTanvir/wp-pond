@@ -55,6 +55,11 @@ enum Action {
         #[arg(long)]
         thumbprint: String,
     },
+    /// Let a bundled web server bind ports 80/443 without running as root.
+    AllowPortBind {
+        #[arg(long)]
+        exe: PathBuf,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -137,6 +142,10 @@ fn dispatch(action: Action) -> HelperResponse {
             Ok(tp) => ca_uninstall(&tp),
             Err(m) => invalid("uninstall-ca", m),
         },
+        Action::AllowPortBind { exe } => match validate::validate_server_exe(&exe) {
+            Ok(()) => allow_port_bind(&exe),
+            Err(m) => invalid("allow-port-bind", m),
+        },
     }
 }
 
@@ -148,11 +157,82 @@ fn invalid(action: &str, message: String) -> HelperResponse {
     }
 }
 
-/// TODO(plan §7): replace with a real token check via
+/// TODO(plan §7): on Windows, replace with a real token check via
 /// `GetTokenInformation(TokenElevation)` (windows-rs). The embedded
 /// `requireAdministrator` manifest already forces elevation at launch.
+#[cfg(windows)]
 fn assert_elevated() -> Result<(), HelperErrorCode> {
     Ok(())
+}
+
+/// On Unix there is no launch-time manifest to force elevation, so the check is
+/// made here: without it a `/etc/hosts` write fails deep inside with a bare
+/// EACCES that tells the caller nothing about what to do.
+#[cfg(unix)]
+fn assert_elevated() -> Result<(), HelperErrorCode> {
+    if unsafe { libc::geteuid() } == 0 {
+        Ok(())
+    } else {
+        Err(HelperErrorCode::NotElevated)
+    }
+}
+
+/// Grant the bundled web server the right to bind ports below 1024.
+///
+/// The alternative — running the front proxy as root — would leave a root
+/// process writing logs into the user's data directory. A file capability keeps
+/// the whole stack unprivileged and survives restarts, so this is asked for once
+/// per bundled nginx rather than at every launch.
+#[cfg(target_os = "linux")]
+fn allow_port_bind(exe: &std::path::Path) -> HelperResponse {
+    let target = format!("cap_net_bind_service=+ep {}", exe.display());
+    match std::process::Command::new("setcap")
+        .arg("cap_net_bind_service=+ep")
+        .arg(exe)
+        .output()
+    {
+        Ok(o) if o.status.success() => HelperResponse::Ok {
+            action: "allow-port-bind".into(),
+            changed: true,
+            detail: serde_json::json!({ "granted": target }),
+        },
+        Ok(o) => HelperResponse::Error {
+            action: "allow-port-bind".into(),
+            code: HelperErrorCode::PortBindFailed,
+            message: format!(
+                "setcap failed: {}{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+        },
+        Err(e) => HelperResponse::Error {
+            action: "allow-port-bind".into(),
+            code: HelperErrorCode::PortBindFailed,
+            message: format!("setcap could not be run ({e}); install libcap2-bin"),
+        },
+    }
+}
+
+/// Windows places no restriction on binding ports below 1024, so there is
+/// nothing to grant.
+#[cfg(windows)]
+fn allow_port_bind(_exe: &std::path::Path) -> HelperResponse {
+    HelperResponse::Ok {
+        action: "allow-port-bind".into(),
+        changed: false,
+        detail: serde_json::json!({ "granted": "not required on windows" }),
+    }
+}
+
+/// macOS has no file capabilities: only root may bind below 1024, so the front
+/// proxy cannot be granted the ports without running elevated.
+#[cfg(target_os = "macos")]
+fn allow_port_bind(_exe: &std::path::Path) -> HelperResponse {
+    HelperResponse::Error {
+        action: "allow-port-bind".into(),
+        code: HelperErrorCode::Unsupported,
+        message: "macOS has no per-binary port capability".into(),
+    }
 }
 
 #[cfg(windows)]

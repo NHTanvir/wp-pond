@@ -4,7 +4,9 @@
 //! lives in the engine ([`state::AppState`] + [`ops`]). See plan §10.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod dto;
+mod elevate;
 mod error;
 mod ops;
 mod state;
@@ -155,6 +157,24 @@ async fn change_php_version(
 }
 
 #[tauri::command]
+async fn site_access(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<access::SiteAccess, CmdError> {
+    let s = state.lock().await;
+    ops::site_access(&s, id).await
+}
+
+#[tauri::command]
+async fn fix_site_access(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<access::SiteAccess, CmdError> {
+    let s = state.lock().await;
+    ops::fix_site_access(&s, id).await
+}
+
+#[tauri::command]
 async fn trust_ssl(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
     let s = state.lock().await;
     ops::trust_ssl(&s).await
@@ -180,14 +200,63 @@ async fn open_shell(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<
     let site = wppond_store::repo::sites::get_site(&s.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let path = s.paths.site_app(&site.name);
-    std::process::Command::new("cmd")
-        .arg("/k")
-        .arg("cd")
-        .arg("/d")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| CmdError::Internal(e.to_string()))?;
-    Ok(())
+    open_terminal_at(&path)
+}
+
+/// Open a terminal in `dir`.
+///
+/// `cmd /k` exists only on Windows; on Linux the button did nothing at all, so
+/// each desktop's terminal is tried in turn until one launches.
+fn open_terminal_at(dir: &std::path::Path) -> Result<(), CmdError> {
+    #[cfg(windows)]
+    let candidates: Vec<(&str, Vec<String>)> = vec![(
+        "cmd",
+        vec![
+            "/k".into(),
+            "cd".into(),
+            "/d".into(),
+            dir.display().to_string(),
+        ],
+    )];
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<(&str, Vec<String>)> = vec![(
+        "open",
+        vec!["-a".into(), "Terminal".into(), dir.display().to_string()],
+    )];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: Vec<(&str, Vec<String>)> = {
+        let d = dir.display().to_string();
+        vec![
+            ("x-terminal-emulator", vec![]),
+            ("gnome-terminal", vec![]),
+            ("ptyxis", vec![format!("--working-directory={d}")]),
+            ("konsole", vec!["--workdir".into(), d.clone()]),
+            ("xfce4-terminal", vec![]),
+            ("kgx", vec![]),
+            ("alacritty", vec![]),
+            ("kitty", vec![]),
+            ("xterm", vec![]),
+        ]
+    };
+
+    let mut tried = Vec::new();
+    for (program, args) in &candidates {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).current_dir(dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(_) => tried.push(*program),
+        }
+    }
+    Err(CmdError::Internal(format!(
+        "no terminal emulator found (tried {})",
+        tried.join(", ")
+    )))
 }
 
 fn main() {
@@ -227,6 +296,8 @@ fn main() {
             stop_mailpit,
             enable_adminer,
             change_php_version,
+            site_access,
+            fix_site_access,
             trust_ssl,
             open_url,
             open_folder,

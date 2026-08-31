@@ -21,6 +21,7 @@ wppond-services.workspace = true
 wppond-tls.workspace = true
 wppond-router.workspace = true
 wppond-provision.workspace = true
+wppond-proto.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -29,6 +30,9 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { workspace = true }
 open = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 tauri-build = { workspace = true }

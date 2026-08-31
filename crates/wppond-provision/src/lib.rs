@@ -5,6 +5,7 @@
 #![allow(dead_code, unused_variables)]
 
 pub mod legacy;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 
@@ -13,9 +14,11 @@ pub const WP_VERSION_CHECK: &str = "https://api.wordpress.org/core/version-check
 pub const WP_STABLE_CHECK: &str = "https://api.wordpress.org/core/stable-check/1.0/";
 pub const WP_SALT_API: &str = "https://api.wordpress.org/secret-key/1.1/salt/";
 
-/// The current WordPress stable release. WP-CLI `--version=latest` queries
-/// `api.wordpress.org` which may be blocked; normalizing to an explicit version
-/// lets WP-CLI download directly from `wordpress.org` without the API call.
+/// Fallback for "latest" when the release index cannot be fetched. WP-CLI's own
+/// `--version=latest` queries `api.wordpress.org`, which may be blocked;
+/// resolving to an explicit version lets it download straight from
+/// wordpress.org. Prefer [`versions::latest_version`], which is not frozen at
+/// build time — this constant only covers a failed lookup.
 pub const WP_PINNED_LATEST: &str = "6.8.2";
 
 /// Map user-friendly WP version strings to canonical values.
@@ -264,6 +267,70 @@ impl Provisioner {
             mu.join("wppond-magic-login.php"),
             magic_login_plugin_source(),
         )?;
+        Ok(())
+    }
+
+    /// Move an existing install to `spec.wp_version`, up or down.
+    ///
+    /// `--force` is what makes a downgrade possible: WP-CLI refuses to replace
+    /// core with an older release without it, and pinning a site to the version
+    /// a plugin or theme was written against is most of the point of being able
+    /// to choose at all. The database schema is migrated afterwards, which is
+    /// the step the WordPress admin would otherwise prompt for on first load.
+    pub async fn change_core_version(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
+        if !self.php_version.is_empty() && !legacy::can_run_wp_cli(&self.php_version) {
+            return self.change_core_version_legacy(spec).await;
+        }
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let update = wp.args(&[
+            "core",
+            "update",
+            &format!("--version={}", spec.wp_version),
+            "--force",
+        ]);
+        self.run_wp(&update, &spec.site_path)
+            .await
+            .map_err(|(code, stderr)| ProvisionError::WpCli {
+                step: ProvisionStep::Download,
+                code,
+                stderr,
+            })?;
+        // A version change is a schema change often enough that skipping this
+        // leaves the site showing the "database update required" screen.
+        let upgrade = wp.args(&["core", "update-db"]);
+        self.run_wp(&upgrade, &spec.site_path)
+            .await
+            .map_err(|(code, stderr)| ProvisionError::WpCli {
+                step: ProvisionStep::CoreInstall,
+                code,
+                stderr,
+            })?;
+        Ok(())
+    }
+
+    /// Change core on a PHP too old for WP-CLI: unpack the target release over
+    /// the webroot (leaving `wp-content` and `wp-config.php` in place, exactly
+    /// as WordPress's own updater does) and run its database upgrade.
+    async fn change_core_version_legacy(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
+        let archive = self.wp_archive.as_ref().ok_or_else(|| {
+            legacy::step_error(
+                ProvisionStep::Download,
+                -1,
+                format!("no cached WordPress {} archive", spec.wp_version),
+            )
+        })?;
+        legacy::unpack_core(archive, &spec.site_path)?;
+
+        let script = spec.site_path.join(legacy::UPGRADE_SCRIPT);
+        std::fs::write(&script, legacy::render_upgrade_script())?;
+        let result = self
+            .run_php(&[script.to_string_lossy().into_owned()], &spec.site_path)
+            .await;
+        let _ = std::fs::remove_file(&script);
+        let out = result.map_err(|(c, e)| legacy::step_error(ProvisionStep::CoreInstall, c, e))?;
+        if !out.contains("upgraded") {
+            return Err(legacy::step_error(ProvisionStep::CoreInstall, -1, out));
+        }
         Ok(())
     }
 

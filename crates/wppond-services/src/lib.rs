@@ -42,6 +42,13 @@ pub struct SiteSpec {
     /// Serve over FastCGI rather than proxying to PHP's built-in web server,
     /// which does not exist before PHP 5.4.
     pub php_fastcgi: bool,
+    /// Which web server serves this site: `nginx` or `apache`.
+    pub web_server: String,
+}
+
+/// Whether a site's `web_server` value selects Apache.
+pub fn is_apache(web_server: &str) -> bool {
+    web_server.eq_ignore_ascii_case("apache") || web_server.eq_ignore_ascii_case("httpd")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,10 +97,21 @@ impl SiteRuntime {
         // CreateDirectory() only makes the leaf, so the `temp/` parent must exist
         // first or nginx aborts with "CreateDirectory ... failed (3)".
         std::fs::create_dir_all(self.spec.site_root.join("temp"))?;
+        // Where each service records its pid, so a later run can reap it.
+        std::fs::create_dir_all(self.spec.site_root.join("run"))?;
         std::fs::write(
             conf.join("nginx").join("site.conf"),
             config::render_nginx_site(&self.spec),
         )?;
+        // Both are written whichever is selected, so switching servers does not
+        // depend on a stale file having been regenerated first.
+        if let Some(ap) = &bins.apache {
+            std::fs::create_dir_all(conf.join("apache"))?;
+            std::fs::write(
+                conf.join("apache").join("httpd.conf"),
+                config::render_apache_site(&self.spec, ap),
+            )?;
+        }
         let php_install_dir = bins.php_cgi.parent();
         std::fs::write(
             conf.join("php").join("php.ini"),
@@ -181,7 +199,8 @@ impl SiteRuntime {
         let client = bins
             .mariadbd
             .parent()
-            .map(|p| p.join(exe_name("mariadb")))
+            .and_then(|bin| bin.parent())
+            .map(|root| mariadb_tool(root, &["mariadb", "mysql"]))
             .unwrap_or_else(|| PathBuf::from(exe_name("mariadb")));
         let sql = format!(
             "CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\
@@ -216,13 +235,45 @@ impl SiteRuntime {
     }
 
     /// Stop the site's services in reverse order.
+    ///
+    /// The supervisor only knows about processes *this* run started, so the pid
+    /// files are swept too: after the app is restarted, that is the only way
+    /// "Stop site" can reach services from the previous session instead of
+    /// silently leaving them holding the site's ports.
     pub async fn stop(&self, sup: &wppond_supervisor::Supervisor) -> Result<(), ServiceError> {
-        for kind in ["nginx", "php-cgi", "mariadb"] {
-            let id = wppond_supervisor::ServiceId(format!("site:{}/{}", self.spec.slug, kind));
+        for (id_kind, pid_kind) in [
+            ("nginx", "nginx"),
+            ("apache", "apache"),
+            ("php-cgi", "php"),
+            ("mariadb", "mariadb"),
+        ] {
+            let id = wppond_supervisor::ServiceId(format!("site:{}/{}", self.spec.slug, id_kind));
             let _ = sup.stop(&id).await;
+            wppond_supervisor::reap_stale(
+                &self
+                    .spec
+                    .site_root
+                    .join("run")
+                    .join(format!("{pid_kind}.pid")),
+            )
+            .await;
         }
         Ok(())
     }
+}
+
+/// Where a bundled Apache keeps the pieces its config must name. Filled in by
+/// the caller from the runtime layout; `None` when Apache is not installed.
+#[derive(Debug, Clone)]
+pub struct ApacheBins {
+    pub bin: PathBuf,
+    pub modules_dir: PathBuf,
+    pub mime_types: PathBuf,
+    /// httpd insists on a `ServerRoot` that exists, even with every other path
+    /// in the config absolute.
+    pub server_root: PathBuf,
+    /// `LD_LIBRARY_PATH`: the bundle runs against its own libraries.
+    pub lib_path: Option<String>,
 }
 
 /// Resolved paths to the bundled service binaries for a site.
@@ -238,6 +289,8 @@ pub struct Binaries {
     /// FastCGI binary, set only for PHP older than 5.4, which has no built-in
     /// web server. When present it is served over FastCGI instead of `php -S`.
     pub php_fcgi: Option<PathBuf>,
+    /// The bundled Apache, when this site is set to use it.
+    pub apache: Option<ApacheBins>,
 }
 
 impl Binaries {
@@ -245,12 +298,13 @@ impl Binaries {
     /// the per-platform layout so callers do not hardcode `.exe`.
     pub fn resolve(php_dir: &Path, mariadb_dir: &Path, nginx_dir: &Path) -> Self {
         Binaries {
-            mariadbd: mariadb_dir.join("bin").join(exe_name("mariadbd")),
+            mariadbd: mariadb_tool(mariadb_dir, &["mariadbd", "mysqld"]),
             mariadb_install_db: mariadb_install_db_path(mariadb_dir),
             php_cgi: php_dir.join(exe_name("php")),
             nginx: nginx_dir.join(exe_name("nginx")),
             php_lib_path: None,
             php_fcgi: None,
+            apache: None,
         }
     }
 }
@@ -260,15 +314,51 @@ pub fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// The first candidate that exists, or the first one named (so a failure
+/// message points at the path that was expected).
+fn first_existing(candidates: &[PathBuf]) -> PathBuf {
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
+}
+
+/// Resolve a MariaDB tool by trying its modern name and then its MySQL-era one.
+///
+/// MariaDB renamed its binaries in 10.5 (`mysqld` → `mariadbd`, `mysql` →
+/// `mariadb`) and only kept compatibility symlinks going forward — a 10.4
+/// bintar has the old names only. Since the version is now the user's choice,
+/// both spellings have to be looked for.
+pub fn mariadb_tool(mariadb_dir: &Path, names: &[&str]) -> PathBuf {
+    let candidates: Vec<PathBuf> = names
+        .iter()
+        .flat_map(|n| {
+            [
+                mariadb_dir.join("bin").join(exe_name(n)),
+                mariadb_dir.join("scripts").join(exe_name(n)),
+                mariadb_dir.join("scripts").join(n),
+            ]
+        })
+        .collect();
+    first_existing(&candidates)
+}
+
 /// The data-directory bootstrapper moves between distributions: the Windows
 /// package ships `bin/mariadb-install-db.exe`, while the Linux bintar ships
 /// `scripts/mariadb-install-db`, a shell script that needs an explicit
 /// `--basedir` because it does not sit next to the server binary.
 pub fn mariadb_install_db_path(mariadb_dir: &Path) -> PathBuf {
     if cfg!(windows) {
-        mariadb_dir.join("bin").join("mariadb-install-db.exe")
+        first_existing(&[
+            mariadb_dir.join("bin").join("mariadb-install-db.exe"),
+            mariadb_dir.join("bin").join("mysql_install_db.exe"),
+        ])
     } else {
-        mariadb_dir.join("scripts").join("mariadb-install-db")
+        first_existing(&[
+            mariadb_dir.join("scripts").join("mariadb-install-db"),
+            mariadb_dir.join("scripts").join("mysql_install_db"),
+        ])
     }
 }
 
@@ -293,6 +383,7 @@ pub fn build_service_specs(
 
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let conf = spec.site_root.join("conf");
+    let pid_file = |kind: &str| Some(spec.site_root.join("run").join(format!("{kind}.pid")));
     let on_crash = || RestartPolicy::OnCrash {
         max_retries: 3,
         backoff: default_backoff(),
@@ -315,6 +406,7 @@ pub fn build_service_specs(
         },
         restart: on_crash(),
         stop_timeout: Duration::from_secs(10),
+        pid_file: pid_file("mariadb"),
     };
 
     // static-php-cli Windows builds are CLI-only (no -b FastCGI flag).
@@ -373,29 +465,58 @@ pub fn build_service_specs(
         },
         restart: on_crash(),
         stop_timeout: Duration::from_secs(5),
+        pid_file: pid_file("php"),
     };
 
-    let nginx = ServiceSpec {
-        id: ServiceId(format!("site:{}/nginx", spec.slug)),
-        program: bins.nginx.clone(),
-        args: vec![
-            "-p".into(),
-            disp(&spec.site_root),
-            "-c".into(),
-            disp(&conf.join("nginx/site.conf")),
-        ],
-        cwd: spec.site_root.clone(),
-        env: vec![],
-        readiness: Readiness::TcpPort {
-            host: loopback,
-            port: spec.http_port,
-            timeout: Duration::from_secs(15),
+    // The web server is whichever one the site is set to. Apache runs in the
+    // foreground (-DFOREGROUND) for the same reason nginx gets `daemon off`:
+    // a detached master escapes the supervisor's process group.
+    let web = match (&bins.apache, is_apache(&spec.web_server)) {
+        (Some(ap), true) => ServiceSpec {
+            id: ServiceId(format!("site:{}/apache", spec.slug)),
+            program: ap.bin.clone(),
+            args: vec![
+                "-f".into(),
+                disp(&conf.join("apache/httpd.conf")),
+                "-DFOREGROUND".into(),
+            ],
+            cwd: spec.site_root.clone(),
+            env: match &ap.lib_path {
+                Some(p) => vec![("LD_LIBRARY_PATH".to_string(), p.clone())],
+                None => vec![],
+            },
+            readiness: Readiness::TcpPort {
+                host: loopback,
+                port: spec.http_port,
+                timeout: Duration::from_secs(15),
+            },
+            restart: on_crash(),
+            stop_timeout: Duration::from_secs(5),
+            pid_file: pid_file("apache"),
         },
-        restart: on_crash(),
-        stop_timeout: Duration::from_secs(5),
+        _ => ServiceSpec {
+            id: ServiceId(format!("site:{}/nginx", spec.slug)),
+            program: bins.nginx.clone(),
+            args: vec![
+                "-p".into(),
+                disp(&spec.site_root),
+                "-c".into(),
+                disp(&conf.join("nginx/site.conf")),
+            ],
+            cwd: spec.site_root.clone(),
+            env: vec![],
+            readiness: Readiness::TcpPort {
+                host: loopback,
+                port: spec.http_port,
+                timeout: Duration::from_secs(15),
+            },
+            restart: on_crash(),
+            stop_timeout: Duration::from_secs(5),
+            pid_file: pid_file("nginx"),
+        },
     };
 
-    vec![mariadb, php, nginx]
+    vec![mariadb, php, web]
 }
 
 /// nginx requires forward slashes in paths even on Windows.
@@ -487,6 +608,104 @@ pub mod config {
         }
         s.push_str("    }\n");
         s.push_str("}\n");
+        s
+    }
+
+    /// Modules the generated Apache config loads.
+    ///
+    /// Every name here is a *loadable* module in the bundle. The ones httpd
+    /// compiles in (`log_config`, `unixd`, `version`, `watchdog`, `logio`,
+    /// `so`) must be left out: `LoadModule` on a built-in is a fatal syntax
+    /// error, not a warning, and the server refuses to start.
+    pub const APACHE_MODULES: &[(&str, &str)] = &[
+        ("mpm_event_module", "mod_mpm_event.so"),
+        ("authz_core_module", "mod_authz_core.so"),
+        ("authz_host_module", "mod_authz_host.so"),
+        ("mime_module", "mod_mime.so"),
+        ("dir_module", "mod_dir.so"),
+        ("alias_module", "mod_alias.so"),
+        ("env_module", "mod_env.so"),
+        ("headers_module", "mod_headers.so"),
+        ("setenvif_module", "mod_setenvif.so"),
+        ("rewrite_module", "mod_rewrite.so"),
+        ("filter_module", "mod_filter.so"),
+        ("deflate_module", "mod_deflate.so"),
+        ("expires_module", "mod_expires.so"),
+        ("proxy_module", "mod_proxy.so"),
+        ("proxy_http_module", "mod_proxy_http.so"),
+        ("proxy_fcgi_module", "mod_proxy_fcgi.so"),
+    ];
+
+    /// Per-site Apache config — the counterpart to [`render_nginx_site`].
+    ///
+    /// Apache serves the webroot itself (so `.htaccess` governs static files,
+    /// which is the visible reason to choose it) and hands PHP to the same
+    /// backend nginx would use. The proxy rules live in the server context, not
+    /// in a `<Directory>` block, on purpose: a `.htaccess` replaces
+    /// per-directory rewrite rules wholesale, and WordPress writes one the
+    /// moment permalinks are saved — which would silently take PHP execution
+    /// with it and start serving source files.
+    pub fn render_apache_site(spec: &SiteSpec, ap: &super::ApacheBins) -> String {
+        let app = fwd(&spec.site_root.join("app"));
+        let logs = fwd(&spec.site_root.join("logs"));
+        let run = fwd(&spec.site_root.join("run"));
+        let mut s = String::new();
+        s.push_str("# generated by WP Pond — do not edit\n");
+        s.push_str(&format!("ServerRoot \"{}\"\n", fwd(&ap.server_root)));
+        s.push_str(&format!("ServerName {}\n", spec.domain));
+        s.push_str(&format!("Listen 127.0.0.1:{}\n", spec.http_port));
+        s.push_str(&format!("PidFile \"{run}/httpd.pid\"\n"));
+        s.push_str(&format!("DefaultRuntimeDir \"{run}\"\n"));
+        s.push_str(&format!("ErrorLog \"{logs}/apache-error.log\"\n"));
+        s.push_str(&format!("CustomLog \"{logs}/apache-access.log\" common\n"));
+        s.push_str("LogLevel warn\n");
+        for (name, file) in APACHE_MODULES {
+            // A module the bundle does not ship would abort startup.
+            if ap.modules_dir.join(file).exists() {
+                s.push_str(&format!(
+                    "LoadModule {name} \"{}/{file}\"\n",
+                    fwd(&ap.modules_dir)
+                ));
+            }
+        }
+        s.push_str(&format!("TypesConfig \"{}\"\n", fwd(&ap.mime_types)));
+        s.push_str(&format!("DocumentRoot \"{app}\"\n"));
+        s.push_str("DirectoryIndex index.php index.html\n");
+        s.push_str("LimitRequestBody 268435456\n");
+        s.push_str(&format!("<Directory \"{app}\">\n"));
+        s.push_str("    Options FollowSymLinks\n");
+        // The point of running Apache: the site's own .htaccess is authoritative.
+        s.push_str("    AllowOverride All\n");
+        s.push_str("    Require all granted\n");
+        s.push_str("</Directory>\n");
+        s.push_str("RequestHeader set X-Forwarded-Proto \"https\"\n");
+        s.push_str("ProxyPreserveHost On\n");
+        s.push_str("ProxyTimeout 300\n");
+        s.push_str("RewriteEngine On\n");
+        if spec.php_fastcgi {
+            // Pre-5.4 PHP has no built-in server: rewrite anything that is not
+            // a real file onto index.php, then hand every .php to php-cgi over
+            // FastCGI, which addresses scripts by filesystem path.
+            s.push_str("RewriteCond %{REQUEST_FILENAME} !-f\n");
+            s.push_str("RewriteRule ^ /index.php [DPI]\n");
+            s.push_str(&format!(
+                "RewriteRule ^/?(.*\\.php(/.*)?)$ fcgi://127.0.0.1:{}{app}/$1 [P,L]\n",
+                spec.php_port
+            ));
+        } else {
+            s.push_str(&format!(
+                "RewriteRule \\.php(/|$) http://127.0.0.1:{}%{{REQUEST_URI}} [P,L]\n",
+                spec.php_port
+            ));
+            // Permalinks and directory indexes: the PHP server's router decides,
+            // and %{REQUEST_URI} keeps the original path so WordPress does not
+            // issue a canonical redirect back to the URL it was already asked for.
+            s.push_str("RewriteCond %{REQUEST_FILENAME} !-f\n");
+            s.push_str(&format!(
+                "RewriteRule ^ http://127.0.0.1:{}%{{REQUEST_URI}} [P,L]\n",
+                spec.php_port
+            ));
+        }
         s
     }
 
@@ -658,6 +877,7 @@ mod tests {
             php_port: 19000,
             php_ext_dir: None,
             php_fastcgi: false,
+            web_server: "nginx".into(),
         }
     }
 
@@ -689,6 +909,7 @@ mod tests {
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
             php_fcgi: None,
+            apache: None,
         };
         let specs = build_service_specs(&spec, &bins);
         let php = specs
@@ -716,6 +937,7 @@ mod tests {
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
             php_fcgi: Some(PathBuf::from("php-cgi")),
+            apache: None,
         };
         let specs = build_service_specs(&spec, &bins);
         let php = specs
@@ -764,10 +986,63 @@ mod tests {
     }
 
     #[test]
+    fn mariadb_tools_fall_back_to_the_mysql_era_names() {
+        let dir = std::env::temp_dir().join(format!("wppond-mdbnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+
+        // A 10.4-era layout: only the old names exist.
+        std::fs::write(dir.join("bin").join(exe_name("mysqld")), b"x").unwrap();
+        std::fs::write(dir.join("scripts").join("mysql_install_db"), b"x").unwrap();
+        assert!(mariadb_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mysqld")));
+        if !cfg!(windows) {
+            assert!(mariadb_install_db_path(&dir).ends_with("mysql_install_db"));
+        }
+
+        // Once the modern name is there it wins.
+        std::fs::write(dir.join("bin").join(exe_name("mariadbd")), b"x").unwrap();
+        assert!(mariadb_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mariadbd")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_service_records_its_own_pid_file() {
+        let bins = Binaries {
+            mariadbd: PathBuf::from("mariadbd"),
+            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            php_cgi: PathBuf::from("php"),
+            nginx: PathBuf::from("nginx"),
+            php_lib_path: None,
+            php_fcgi: None,
+            apache: None,
+        };
+        let specs = build_service_specs(&spec(), &bins);
+        let files: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                s.pid_file
+                    .as_ref()
+                    .expect("every service needs a pid file")
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        // Shared paths would make one service reap another on start.
+        let mut unique = files.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), files.len(), "{files:?}");
+        assert!(files.iter().all(|f| f.contains("run")), "{files:?}");
+    }
+
+    #[test]
     fn service_specs_target_correct_ports_and_binaries() {
         let bins = Binaries {
             php_lib_path: None,
             php_fcgi: None,
+            apache: None,
             mariadbd: PathBuf::from("mariadbd.exe"),
             mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
             php_cgi: PathBuf::from("php.exe"),

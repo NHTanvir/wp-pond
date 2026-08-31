@@ -5,9 +5,9 @@
 
 mod platform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -15,6 +15,10 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::{broadcast, Mutex};
 
 use platform::JobGroup;
+
+/// How many recent output lines to keep per service, so a startup failure can be
+/// reported with the reason the process itself printed.
+const OUTPUT_TAIL: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ServiceId(pub String);
@@ -29,6 +33,9 @@ pub struct ServiceSpec {
     pub readiness: Readiness,
     pub restart: RestartPolicy,
     pub stop_timeout: Duration,
+    /// Where to record this service's pid, so a later run can recognise and
+    /// reap a process left behind when the app exited without stopping it.
+    pub pid_file: Option<PathBuf>,
 }
 
 /// How a service signals it is ready to serve.
@@ -106,6 +113,12 @@ pub enum SupervisorError {
     Io(#[from] std::io::Error),
     #[error("service {0} timed out waiting for readiness")]
     Timeout(String),
+    #[error("service {id} exited immediately (code {code:?}): {output}")]
+    ExitedAtStartup {
+        id: String,
+        code: Option<i32>,
+        output: String,
+    },
     #[error("no process handle available")]
     NoHandle,
     #[error("{0}")]
@@ -130,6 +143,9 @@ pub struct ManagedProcess {
     child: Mutex<tokio::process::Child>,
     job: std::sync::Mutex<Option<JobGroup>>,
     tx: broadcast::Sender<ProcEvent>,
+    pid_file: Option<PathBuf>,
+    /// The tail of what the process printed, kept for failure reporting.
+    output: std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl ManagedProcess {
@@ -138,6 +154,15 @@ impl ManagedProcess {
         spec: ServiceSpec,
         tx: broadcast::Sender<ProcEvent>,
     ) -> Result<Self, SupervisorError> {
+        // A service from a previous app run still holds this service's port. It
+        // has to go first: otherwise the freshly spawned process dies on "address
+        // in use" while the port stays open, so every readiness check passes and
+        // the stale process keeps serving — the exact reason a PHP-version switch
+        // could report success and change nothing.
+        if let Some(pid_file) = &spec.pid_file {
+            reap_stale(pid_file).await;
+        }
+
         let mut cmd = tokio::process::Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
@@ -161,16 +186,24 @@ impl ManagedProcess {
         job.assign(&child)?;
 
         let pid = child.id().unwrap_or(0);
+        if let Some(pid_file) = &spec.pid_file {
+            if let Some(dir) = pid_file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(pid_file, pid.to_string());
+        }
         let _ = tx.send(ProcEvent::Spawned {
             id: spec.id.0.clone(),
             pid,
         });
 
+        let output =
+            std::sync::Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(OUTPUT_TAIL)));
         if let Some(out) = child.stdout.take() {
-            spawn_reader(out, spec.id.0.clone(), tx.clone(), false);
+            spawn_reader(out, spec.id.0.clone(), tx.clone(), false, output.clone());
         }
         if let Some(err) = child.stderr.take() {
-            spawn_reader(err, spec.id.0.clone(), tx.clone(), true);
+            spawn_reader(err, spec.id.0.clone(), tx.clone(), true, output.clone());
         }
 
         Ok(Self {
@@ -180,19 +213,55 @@ impl ManagedProcess {
             child: Mutex::new(child),
             job: std::sync::Mutex::new(Some(job)),
             tx,
+            pid_file: spec.pid_file,
+            output,
         })
     }
 
-    /// Resolve once the readiness criterion passes, or its timeout elapses.
+    /// The tail of what this process printed, newest last.
+    pub fn output_tail(&self) -> String {
+        self.output
+            .lock()
+            .map(|q| q.iter().cloned().collect::<Vec<_>>().join("; "))
+            .unwrap_or_default()
+    }
+
+    /// Resolve once the readiness criterion passes — or fail as soon as the
+    /// process dies, or its timeout elapses.
+    ///
+    /// Watching for death is not a nicety. Readiness here is "something accepts
+    /// on this port", which a leftover process from an earlier run satisfies
+    /// just as well as ours; waiting only on the port turned an instantly
+    /// crashed service into a reported success.
     pub async fn wait_ready(&self) -> Result<(), SupervisorError> {
         if matches!(self.readiness, Readiness::Immediate) {
             return Ok(());
         }
-        let dur = readiness_timeout(&self.readiness);
-        match tokio::time::timeout(dur, self.ready_inner()).await {
-            Ok(r) => r,
-            Err(_) => Err(SupervisorError::Timeout(self.id.0.clone())),
+        let deadline = tokio::time::Instant::now() + readiness_timeout(&self.readiness);
+        let ready = self.ready_inner();
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                r = &mut ready => return r,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if let Some(status) = self.exited().await {
+                        return Err(SupervisorError::ExitedAtStartup {
+                            id: self.id.0.clone(),
+                            code: status.code(),
+                            output: self.output_tail(),
+                        });
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(SupervisorError::Timeout(self.id.0.clone()));
+                    }
+                }
+            }
         }
+    }
+
+    /// The exit status if the process is already gone, without blocking.
+    async fn exited(&self) -> Option<ExitStatus> {
+        self.child.lock().await.try_wait().ok().flatten()
     }
 
     async fn ready_inner(&self) -> Result<(), SupervisorError> {
@@ -245,6 +314,9 @@ impl ManagedProcess {
             Some(s) => s,
             None => child.wait().await?,
         };
+        if let Some(pid_file) = &self.pid_file {
+            let _ = std::fs::remove_file(pid_file);
+        }
         let _ = self.tx.send(ProcEvent::Exited {
             id: self.id.0.clone(),
             code: status.code(),
@@ -258,14 +330,25 @@ impl ManagedProcess {
     }
 }
 
-fn spawn_reader<R>(reader: R, id: String, tx: broadcast::Sender<ProcEvent>, is_err: bool)
-where
+fn spawn_reader<R>(
+    reader: R,
+    id: String,
+    tx: broadcast::Sender<ProcEvent>,
+    is_err: bool,
+    tail: std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             tracing::debug!(service = %id, "{line}");
+            if let Ok(mut q) = tail.lock() {
+                if q.len() == OUTPUT_TAIL {
+                    q.pop_front();
+                }
+                q.push_back(line.clone());
+            }
             let ev = if is_err {
                 ProcEvent::Stderr {
                     id: id.clone(),
@@ -280,6 +363,38 @@ where
             let _ = tx.send(ev);
         }
     });
+}
+
+/// Terminate a service recorded in `pid_file` by an earlier run of the app.
+///
+/// The pid file is the only link across process boundaries: this run's
+/// supervisor registry is empty, its Job Objects are gone, and nothing else
+/// knows that an nginx or php from the last session is still holding a port.
+pub async fn reap_stale(pid_file: &Path) {
+    let Ok(text) = std::fs::read_to_string(pid_file) else {
+        return;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(pid_file);
+        return;
+    };
+    if !platform::pid_alive(pid) {
+        let _ = std::fs::remove_file(pid_file);
+        return;
+    }
+    tracing::info!(pid, file = %pid_file.display(), "reaping a service left over from an earlier run");
+    platform::signal_foreign(pid, true);
+    for _ in 0..30 {
+        if !platform::pid_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if platform::pid_alive(pid) {
+        platform::signal_foreign(pid, false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = std::fs::remove_file(pid_file);
 }
 
 async fn poll_tcp(host: IpAddr, port: u16) -> Result<(), SupervisorError> {
@@ -342,7 +457,17 @@ impl Supervisor {
     pub async fn start(&self, spec: ServiceSpec) -> Result<(), SupervisorError> {
         let id = spec.id.0.clone();
         let mp = ManagedProcess::spawn(spec, self.tx.clone()).await?;
-        mp.wait_ready().await?;
+        if let Err(e) = mp.wait_ready().await {
+            // Nothing half-started stays behind: the process (and its tree) is
+            // torn down before the error propagates.
+            let reason = e.to_string();
+            let _ = mp.stop().await;
+            let _ = self.tx.send(ProcEvent::Failed {
+                id,
+                reason: reason.clone(),
+            });
+            return Err(e);
+        }
         let _ = self.tx.send(ProcEvent::Ready { id: id.clone() });
         self.procs.lock().await.insert(id, mp);
         Ok(())
@@ -397,6 +522,7 @@ mod tests {
             readiness: Readiness::Immediate,
             restart: RestartPolicy::Never,
             stop_timeout: Duration::from_secs(3),
+            pid_file: None,
         }
     }
 
@@ -471,6 +597,7 @@ mod tests {
             readiness: Readiness::Immediate,
             restart: RestartPolicy::Never,
             stop_timeout: Duration::from_secs(2),
+            pid_file: None,
         }
     }
 

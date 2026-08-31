@@ -1,5 +1,5 @@
-//! Discovery of the PHP versions that upstream actually publishes as prebuilt
-//! binaries for a platform.
+//! Discovery of the runtime versions that upstream actually publishes as
+//! prebuilt binaries for a platform.
 //!
 //! Provisioning accepts any version string — the download URL is built from it —
 //! but nothing told the user *which* versions exist. This module fetches the
@@ -22,6 +22,13 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60 * 24);
 const LINUX_INDEX: &str = "https://dl.static-php.dev/static-php-cli/bulk/";
 /// Directory index listing the official Windows NTS x64 archives.
 const WINDOWS_INDEX: &str = "https://windows.php.net/downloads/releases/archives/";
+/// Directory index of every MariaDB release ever published.
+const MARIADB_INDEX: &str = "https://archive.mariadb.org/";
+
+/// Oldest MariaDB offered. Older series have no `bintar-linux-systemd-x86_64`
+/// artifact, and their data directories predate what a modern `mariadb-upgrade`
+/// can migrate, so offering them would only produce sites that never start.
+const MARIADB_OLDEST: (u32, u32) = (10, 4);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedIndex {
@@ -35,6 +42,91 @@ fn now_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Serve a version list from `path` while it is younger than `ttl`, otherwise
+/// refetch with `fetch` and rewrite the cache.
+///
+/// A failed refetch falls back to the stale copy: an outdated list is far more
+/// useful in a version picker than an error.
+pub fn cached_list(
+    path: &Path,
+    ttl: Duration,
+    fetch: impl FnOnce() -> Result<Vec<String>, RuntimeError>,
+) -> Result<Vec<String>, RuntimeError> {
+    let cached: Option<CachedIndex> = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(c) = &cached {
+        let age = now_secs().saturating_sub(c.fetched_at);
+        if age < ttl.as_secs() && !c.versions.is_empty() {
+            return Ok(c.versions.clone());
+        }
+    }
+    match fetch() {
+        Ok(versions) if !versions.is_empty() => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let entry = CachedIndex {
+                fetched_at: now_secs(),
+                versions: versions.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&entry) {
+                let _ = fs::write(path, json);
+            }
+            Ok(versions)
+        }
+        Ok(_) | Err(_) if cached.as_ref().is_some_and(|c| !c.versions.is_empty()) => {
+            Ok(cached.expect("checked above").versions)
+        }
+        Ok(_) => Err(RuntimeError::Other("upstream listed no versions".into())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every installable MariaDB version, newest first. The same releases are
+/// published for Windows and Linux, so unlike PHP this does not vary by platform.
+///
+/// Scraped from the upstream archive rather than pinned: the app has to be able
+/// to offer a version switch for a database that shipped after this build.
+pub fn mariadb_versions(cache_dir: &Path, ttl: Duration) -> Result<Vec<String>, RuntimeError> {
+    let path = cache_dir.join("mariadb-versions.json");
+    cached_list(&path, ttl, || {
+        let body = download::fetch_text(MARIADB_INDEX)?;
+        Ok(scrape_mariadb(&body))
+    })
+    .map(|mut v| {
+        // The archive goes back to series with no usable binary artifact.
+        v.retain(|s| {
+            let (maj, min, _) = parse_semver(s);
+            (maj, min) >= MARIADB_OLDEST
+        });
+        v
+    })
+}
+
+/// Pull `x.y.z` out of the archive index's `mariadb-<version>/` directory links.
+fn scrape_mariadb(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (start, _) in body.match_indices("mariadb-") {
+        let rest = &body[start + "mariadb-".len()..];
+        let Some(end) = rest.find('/') else { continue };
+        let candidate = &rest[..end];
+        if candidate.is_empty()
+            || candidate.len() > 12
+            || !candidate.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || candidate.split('.').count() != 3
+        {
+            continue;
+        }
+        if seen.insert(candidate.to_string()) {
+            out.push(candidate.to_string());
+        }
+    }
+    sort_desc(&mut out);
+    out
 }
 
 fn cache_file(cache_dir: &Path, platform: Platform) -> PathBuf {
@@ -237,6 +329,36 @@ mod tests {
         let v = scrape_for(Platform::WindowsX64, body);
         // The thread-safe build and the x86 build must not be offered.
         assert_eq!(v, vec!["8.3.12", "7.4.33"]);
+    }
+
+    #[test]
+    fn scrapes_mariadb_release_directories() {
+        let body = r#"<a href="mariadb-11.8.8/">mariadb-11.8.8/</a>
+                      <a href="mariadb-10.6.21/">mariadb-10.6.21/</a>
+                      <a href="mariadb-10.11/">mariadb-10.11/</a>
+                      <a href="mariadb-connector-c-3.4.1/">c connector</a>"#;
+        let v = scrape_mariadb(body);
+        // Series directories and non-server products must not appear.
+        assert_eq!(v, vec!["11.8.8", "10.6.21"]);
+    }
+
+    #[test]
+    fn mariadb_list_drops_series_with_no_binary_artifact() {
+        let dir = std::env::temp_dir().join(format!("wppond-mdb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = CachedIndex {
+            fetched_at: now_secs(),
+            versions: vec!["11.8.8".into(), "10.4.34".into(), "5.5.68".into()],
+        };
+        fs::write(
+            dir.join("mariadb-versions.json"),
+            serde_json::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+        let got = mariadb_versions(&dir, DEFAULT_TTL).unwrap();
+        assert_eq!(got, vec!["11.8.8", "10.4.34"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

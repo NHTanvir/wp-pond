@@ -59,6 +59,9 @@ impl Paths {
     pub fn nginx_dir(&self, ver: &str) -> PathBuf {
         self.runtimes_dir().join("nginx").join(ver)
     }
+    pub fn apache_dir(&self, ver: &str) -> PathBuf {
+        self.runtimes_dir().join("apache").join(ver)
+    }
     pub fn mailpit_dir(&self) -> PathBuf {
         self.runtimes_dir().join("mailpit")
     }

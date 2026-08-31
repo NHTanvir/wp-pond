@@ -42,6 +42,7 @@ pub fn tool_dir(tool: Tool) -> &'static str {
         Tool::Php => "php",
         Tool::MariaDb => "mariadb",
         Tool::Nginx => "nginx",
+        Tool::Apache => "apache",
         Tool::WpCli => "wp-cli",
         Tool::Mailpit => "mailpit",
         Tool::Adminer => "adminer",

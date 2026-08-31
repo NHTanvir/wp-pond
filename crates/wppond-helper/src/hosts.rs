@@ -79,6 +79,28 @@ fn edit(mutate: impl FnOnce(&mut Vec<Entry>), action: &str) -> HelperResponse {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
+    // systemd-resolved caches negative answers, so a name that was looked up
+    // before the entry existed keeps returning NXDOMAIN until it is flushed.
+    // Both spellings are tried because the tool was renamed in systemd 239.
+    #[cfg(target_os = "linux")]
+    {
+        let flushed = std::process::Command::new("resolvectl")
+            .arg("flush-caches")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !flushed {
+            let _ = std::process::Command::new("systemd-resolve")
+                .arg("--flush-caches")
+                .output();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("dscacheutil")
+            .arg("-flushcache")
+            .output();
+    }
 
     ok(action, true)
 }

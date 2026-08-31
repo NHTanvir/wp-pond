@@ -19,6 +19,10 @@ pub struct SiteDto {
     pub xdebug_enabled: bool,
     pub created_at: String,
     pub wp_version: String,
+    /// Anything that stands between this site and its URL working — a missing
+    /// hosts entry, a front proxy that could not bind 443. Empty is the happy
+    /// path; the UI shows these as a banner rather than a toast that vanishes.
+    pub warnings: Vec<String>,
 }
 
 impl From<&Site> for SiteDto {
@@ -38,6 +42,7 @@ impl From<&Site> for SiteDto {
             xdebug_enabled: s.xdebug_enabled,
             created_at: s.created_at.clone(),
             wp_version: "\u{2014}".to_string(),
+            warnings: Vec::new(),
         }
     }
 }

@@ -32,6 +32,10 @@ pub enum RouterError {
     PortsOccupied,
     #[error("nginx reload failed: {0}")]
     NginxReload(String),
+    #[error("the front proxy could not start: {0}")]
+    StartFailed(String),
+    #[error("binding ports 80/443 needs permission the bundled nginx does not have")]
+    PortPrivilege,
     #[error("config generation failed: {0}")]
     ConfigGen(String),
     #[error("io: {0}")]
@@ -83,6 +87,11 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     // can't detach and escape kill-on-drop / shutdown.
     s.push_str("daemon off;\n");
     s.push_str("worker_processes 1;\n");
+    // Relative paths resolve against the prefix passed with `-p`. Naming both
+    // explicitly means a failed start can be explained from the log instead of
+    // vanishing into nginx's compiled-in default location.
+    s.push_str("error_log logs/error.log;\n");
+    s.push_str("pid logs/nginx.pid;\n");
     s.push_str("events { worker_connections 1024; }\n");
     s.push_str("http {\n");
     s.push_str("  default_type application/octet-stream;\n");
@@ -119,15 +128,51 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     Ok(s)
 }
 
-/// Bind-test 80 and 443; returns [`RouterMode::LocalhostPort`] if either is occupied.
-pub async fn detect_router_mode() -> RouterMode {
+/// What stands between us and a privileged port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortState {
+    /// Nothing is listening and we may bind it.
+    Free,
+    /// Another process holds it.
+    Occupied,
+    /// Nobody holds it, but this process may not bind below 1024 (Unix).
+    NeedsPrivilege,
+}
+
+/// Probe one loopback port.
+///
+/// The distinction matters: a bind that fails with EACCES is *not* a busy port,
+/// and treating it as one is what silently demoted every Linux run to
+/// localhost mode — the proxy never started, while the UI still advertised
+/// `https://<site>.local`. nginx itself may hold `CAP_NET_BIND_SERVICE` even
+/// when this process does not, so permission is reported, not assumed fatal.
+pub fn probe_port(port: u16) -> PortState {
     use std::net::TcpListener;
-    let free_80 = TcpListener::bind(("127.0.0.1", 80)).is_ok();
-    let free_443 = TcpListener::bind(("127.0.0.1", 443)).is_ok();
-    if free_80 && free_443 {
-        RouterMode::SiteDomains
-    } else {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(_) => PortState::Free,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => PortState::NeedsPrivilege,
+        Err(_) => PortState::Occupied,
+    }
+}
+
+/// Whether ports 80/443 are free but out of this process's reach, so the
+/// bundled server needs the one-time privileged-port grant.
+pub fn needs_port_privilege() -> bool {
+    [80u16, 443]
+        .iter()
+        .any(|p| probe_port(*p) == PortState::NeedsPrivilege)
+}
+
+/// Bind-test 80 and 443; returns [`RouterMode::LocalhostPort`] only when another
+/// process actually holds one of them.
+pub async fn detect_router_mode() -> RouterMode {
+    let occupied = [80u16, 443]
+        .iter()
+        .any(|p| probe_port(*p) == PortState::Occupied);
+    if occupied {
         RouterMode::LocalhostPort
+    } else {
+        RouterMode::SiteDomains
     }
 }
 
@@ -194,6 +239,128 @@ impl NginxRouter {
             .await
             .map_err(|e| RouterError::ConfigGen(e.to_string()))
     }
+
+    fn pid_file(&self) -> PathBuf {
+        self.prefix_dir.join("logs").join("nginx.pid")
+    }
+
+    /// Last few lines of the front proxy's error log.
+    ///
+    /// A master that dies during startup writes why it died here and nowhere
+    /// else — its stdio is inherited and usually goes nowhere — so this is what
+    /// turns "the site does not load" into an actionable message.
+    fn log_tail(&self) -> String {
+        let path = self.prefix_dir.join("logs").join("error.log");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return String::new();
+        };
+        text.lines()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Ask a master left over from an earlier app run to quit.
+    ///
+    /// It holds 80/443 and serves whatever routes existed when it started, so
+    /// without this a fresh run finds the ports "occupied", falls back to
+    /// localhost mode, and every site keeps resolving to the stale config.
+    async fn quit_stale_master(&self) {
+        if !self.pid_file().exists() {
+            return;
+        }
+        let _ = self.nginx_ctl(&["-s", "quit"]).await;
+        for _ in 0..40 {
+            if probe_port(443) != PortState::Occupied {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let _ = std::fs::remove_file(self.pid_file());
+    }
+
+    /// Render, validate, spawn, and confirm the master is really accepting.
+    ///
+    /// Spawning used to be treated as success. It is not: nginx exits within
+    /// milliseconds when it cannot bind a port or read a certificate, and the
+    /// only symptom was an unreachable site.
+    async fn spawn_master(&self, routes: &[SiteRoute]) -> Result<(), RouterError> {
+        self.render_and_write(routes)?;
+        self.validate_conf().await?;
+        self.quit_stale_master().await;
+
+        let mut cmd = tokio::process::Command::new(&self.nginx_exe);
+        cmd.arg("-p")
+            .arg(&self.prefix_dir)
+            .arg("-c")
+            .arg(self.conf_path())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd.spawn()?;
+
+        // Either it starts accepting, or it exits and we say why.
+        let listening = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(status);
+                }
+                if tokio::net::TcpStream::connect(("127.0.0.1", 443))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+
+        match listening {
+            Ok(Ok(())) => {
+                *self.child.lock().await = Some(child);
+                Ok(())
+            }
+            Ok(Err(_status)) => {
+                let tail = self.log_tail();
+                if tail.contains("Permission denied") {
+                    Err(RouterError::PortPrivilege)
+                } else {
+                    Err(RouterError::StartFailed(if tail.is_empty() {
+                        "nginx exited during startup".into()
+                    } else {
+                        tail
+                    }))
+                }
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(RouterError::StartFailed(format!(
+                    "nginx did not start accepting on 443 in time. {}",
+                    self.log_tail()
+                )))
+            }
+        }
+    }
+
+    /// Whether a master this process started is still alive.
+    async fn master_alive(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(ch) => match ch.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None; // master exited — drop the stale handle
+                    false
+                }
+                _ => true, // still running, or status unknown
+            },
+            None => false,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -207,18 +374,7 @@ impl Router for NginxRouter {
         if mode == RouterMode::LocalhostPort {
             return Ok(mode); // no front proxy in localhost mode
         }
-        self.render_and_write(routes)?;
-        self.validate_conf().await?;
-        let mut cmd = tokio::process::Command::new(&self.nginx_exe);
-        cmd.arg("-p")
-            .arg(&self.prefix_dir)
-            .arg("-c")
-            .arg(self.conf_path())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        let child = cmd.spawn()?;
-        *self.child.lock().await = Some(child);
+        self.spawn_master(routes).await?;
         Ok(mode)
     }
 
@@ -226,40 +382,19 @@ impl Router for NginxRouter {
         // Lazily bring the front router up on first sync: detect 80/443, then either
         // spawn nginx (SiteDomains) or fall back to localhost mode (no front proxy).
         // Without this, `-s reload` below would target a master that was never started.
-        // A child handle whose process has already exited (crash / external kill) is
-        // treated as "not running" so we re-spawn instead of issuing a doomed reload.
-        let already_running = {
-            let mut guard = self.child.lock().await;
-            match guard.as_mut() {
-                Some(ch) => match ch.try_wait() {
-                    Ok(Some(_)) => {
-                        *guard = None; // master exited — drop the stale handle
-                        false
-                    }
-                    _ => true, // still running, or status unknown
-                },
-                None => false,
-            }
-        };
-        if !already_running {
+        if !self.master_alive().await {
+            // A stale master from an earlier run makes the ports look occupied,
+            // so it is reaped before the mode is decided.
+            self.quit_stale_master().await;
             let mode = detect_router_mode().await;
             *self.mode.lock().unwrap() = mode;
             if mode == RouterMode::LocalhostPort {
-                return Ok(());
+                return Err(RouterError::PortsOccupied);
             }
-            self.render_and_write(routes)?;
-            self.validate_conf().await?;
-            let mut cmd = tokio::process::Command::new(&self.nginx_exe);
-            cmd.arg("-p")
-                .arg(&self.prefix_dir)
-                .arg("-c")
-                .arg(self.conf_path())
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000);
-            let child = cmd.spawn()?;
-            *self.child.lock().await = Some(child);
-            return Ok(());
+            if routes.is_empty() {
+                return Ok(()); // nothing to serve yet
+            }
+            return self.spawn_master(routes).await;
         }
         if self.current_mode() == RouterMode::LocalhostPort {
             return Ok(());
@@ -311,6 +446,25 @@ mod tests {
         assert!(c.contains("return 301 https://$host$request_uri;"));
         assert!(c.contains("D:/wppond/data/ca/sites/demo.local/cert.pem"));
         assert!(!c.contains("\\"));
+    }
+
+    #[test]
+    fn conf_names_its_log_and_pid_files() {
+        let c = render_router_conf(&[route()]).unwrap();
+        // Relative to the `-p` prefix; without these a failed start is silent.
+        assert!(c.contains("error_log logs/error.log;"));
+        assert!(c.contains("pid logs/nginx.pid;"));
+    }
+
+    #[test]
+    fn a_port_we_may_not_bind_is_not_reported_as_occupied() {
+        // Port 1 is privileged everywhere and never in use, so on Unix this is
+        // EACCES and on Windows a plain success — either way, not "occupied".
+        assert_ne!(probe_port(1), PortState::Occupied);
+        // An ephemeral port we hold ourselves is genuinely occupied.
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(probe_port(port), PortState::Occupied);
     }
 
     #[test]

@@ -51,18 +51,53 @@ pub fn validate_thumbprint(t: &str) -> Result<String, String> {
 /// file under WP Pond's own app-data tree. This stops a caller from pointing the
 /// elevated `certutil -addstore ROOT` at an arbitrary file via a crafted link.
 pub fn validate_cert_file(p: &Path) -> Result<(), String> {
-    let canonical = std::fs::canonicalize(p).map_err(|e| format!("cert path: {e}"))?;
+    let canonical = under_wppond_data(p, "cert path")?;
     if !canonical.is_file() {
         return Err("cert path is not a regular file".into());
     }
-    // ProjectDirs::from("io","codexpert","wppond") roots every WP Pond path under a
-    // `codexpert\wppond` segment on every platform; require it to be present.
-    let lossy = canonical.to_string_lossy().to_ascii_lowercase();
-    let under_app_data = lossy.contains("codexpert") && lossy.contains("wppond");
-    if !under_app_data {
-        return Err("cert path is not under the WP Pond data directory".into());
+    Ok(())
+}
+
+/// The web-server binary that may be granted privileged-port binding.
+///
+/// It must be one of the bundled servers, sitting inside WP Pond's own
+/// `runtimes/` cache. Without the second half of that check, a crafted symlink
+/// could aim the elevated `setcap` at any binary on the system.
+pub fn validate_server_exe(p: &Path) -> Result<(), String> {
+    let canonical = under_wppond_data(p, "server path")?;
+    if !canonical.is_file() {
+        return Err("server path is not a regular file".into());
+    }
+    if !has_component(&canonical, "runtimes") {
+        return Err("server path is not under the WP Pond runtimes cache".into());
+    }
+    let stem = canonical
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(stem.as_str(), "nginx" | "httpd" | "apache2") {
+        return Err(format!("{stem} is not a bundled web server"));
     }
     Ok(())
+}
+
+/// Canonicalize `p` and require it to live under WP Pond's data tree.
+///
+/// `ProjectDirs::from("io","codexpert","wppond")` roots everything under a
+/// literal `wppond` directory on every platform (Windows adds a `codexpert`
+/// parent; XDG does not), so that component — not the Windows-only pair — is
+/// what the check can rely on.
+fn under_wppond_data(p: &Path, what: &str) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(p).map_err(|e| format!("{what}: {e}"))?;
+    if !has_component(&canonical, "wppond") {
+        return Err(format!("{what} is not under the WP Pond data directory"));
+    }
+    Ok(canonical)
+}
+
+fn has_component(p: &Path, want: &str) -> bool {
+    p.components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(want))
 }
 
 #[cfg(test)]
@@ -86,6 +121,35 @@ mod tests {
         assert!(validate_loopback_ip("::1").is_ok());
         assert!(validate_loopback_ip("10.0.0.1").is_err());
         assert!(validate_loopback_ip("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn a_bundled_server_binary_is_accepted_but_a_system_one_is_not() {
+        let dir = std::env::temp_dir()
+            .join(format!("wppond-validate-{}", std::process::id()))
+            .join("wppond")
+            .join("runtimes")
+            .join("nginx")
+            .join("1.30.4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("nginx");
+        std::fs::write(&exe, b"binary").unwrap();
+        assert!(validate_server_exe(&exe).is_ok());
+
+        // Right name, wrong tree: nothing outside WP Pond's cache is grantable.
+        let outside = std::env::temp_dir().join(format!("nginx-{}", std::process::id()));
+        std::fs::write(&outside, b"binary").unwrap();
+        assert!(validate_server_exe(&outside).is_err());
+
+        // Right tree, wrong program.
+        let other = dir.join("sh");
+        std::fs::write(&other, b"binary").unwrap();
+        assert!(validate_server_exe(&other).is_err());
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("wppond-validate-{}", std::process::id())),
+        );
     }
 
     #[test]
