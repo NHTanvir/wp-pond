@@ -432,9 +432,49 @@ impl Provisioner {
         }
     }
 
+    /// The login name of an administrator on this site.
+    ///
+    /// The name is not recorded when the site is created — and would go stale if
+    /// it were, since it can be changed from inside WordPress — so it is asked
+    /// of the site itself.
+    pub async fn first_admin_user(&self, spec: &SiteSpec) -> Result<String, ProvisionError> {
+        if !self.php_version.is_empty() && !legacy::can_run_wp_cli(&self.php_version) {
+            return Err(ProvisionError::Other(format!(
+                "PHP {} cannot run WP-CLI, so a login link cannot be minted",
+                self.php_version
+            )));
+        }
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let args = wp.args(&[
+            "user",
+            "list",
+            "--role=administrator",
+            "--field=user_login",
+            "--format=csv",
+        ]);
+        let out = self
+            .run_wp_capturing(&args, &spec.site_path)
+            .await
+            .map_err(|(code, stderr)| ProvisionError::WpCli {
+                step: ProvisionStep::Done,
+                code,
+                stderr,
+            })?;
+        out.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != "user_login")
+            .map(str::to_string)
+            .ok_or_else(|| ProvisionError::Other("this site has no administrator".into()))
+    }
+
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
     /// MariaDB's bin dir is prepended to PATH so WP-CLI can find `mysql`/`mariadb`.
     async fn run_wp(&self, args: &[String], cwd: &Path) -> Result<(), (i32, String)> {
+        self.run_wp_capturing(args, cwd).await.map(|_| ())
+    }
+
+    /// As [`Self::run_wp`], but hands back what WP-CLI printed.
+    async fn run_wp_capturing(&self, args: &[String], cwd: &Path) -> Result<String, (i32, String)> {
         let base_path = std::env::var_os("PATH").unwrap_or_default();
         let new_path = prepend_path(&self.mariadb_bin_dir, &base_path);
         // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
@@ -456,13 +496,12 @@ impl Provisioner {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let out = cmd.output().await.map_err(|e| (-1, e.to_string()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         if out.status.success() {
-            Ok(())
+            Ok(stdout)
         } else {
-            let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = format!("{}{}", stdout, stderr);
-            Err((out.status.code().unwrap_or(-1), combined))
+            Err((out.status.code().unwrap_or(-1), format!("{stdout}{stderr}")))
         }
     }
 }

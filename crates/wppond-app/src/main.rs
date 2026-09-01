@@ -175,6 +175,15 @@ async fn change_wp_version(
 }
 
 #[tauri::command]
+async fn wp_admin_login(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<String, CmdError> {
+    let s = state.lock().await;
+    ops::wp_admin_login(&s, id).await
+}
+
+#[tauri::command]
 async fn list_db_engines() -> Result<Vec<ops::DbEngineOption>, CmdError> {
     Ok(ops::list_db_engines())
 }
@@ -391,6 +400,7 @@ fn main() {
             change_php_version,
             list_wp_versions,
             change_wp_version,
+            wp_admin_login,
             list_db_engines,
             list_db_versions,
             change_database,

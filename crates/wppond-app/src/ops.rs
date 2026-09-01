@@ -740,6 +740,32 @@ fn dto_for(state: &AppState, site: &Site) -> SiteDto {
     dto
 }
 
+/// Mint a single-use link that lands in wp-admin already logged in.
+///
+/// WordPress is the only thing that can set its own authentication cookie, so
+/// the link is redeemed by the `wppond-magic-login` must-use plugin dropped in
+/// at provisioning: it exchanges a token for a session and redirects. The token
+/// is a five-minute, single-use transient, minted here through WP-CLI — so the
+/// site has to be running, and its password is never handled.
+pub async fn wp_admin_login(state: &AppState, id: i64) -> CmdResult<String> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    if site.status != SiteStatus::Running {
+        start_site(state, id).await?;
+    }
+    let wp_phar = state.runtime.ensure(
+        wppond_runtime::Tool::WpCli,
+        "2.12.0",
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+    let wp_version = read_wp_version(&state.paths.site_app(&site.name));
+    let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
+    let spec = provision_spec(state, &site, &wp_version);
+    let user = prov.first_admin_user(&spec).await?;
+    Ok(prov.magic_login_url(&spec, &user).await?)
+}
+
 /// A database engine a site can be set to use.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
