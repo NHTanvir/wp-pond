@@ -797,7 +797,7 @@ pub mod config {
             // Pre-5.4 PHP has no built-in server: rewrite anything that is not
             // a real file onto index.php, then hand every .php to php-cgi over
             // FastCGI, which addresses scripts by filesystem path.
-            s.push_str("RewriteCond %{REQUEST_FILENAME} !-f\n");
+            s.push_str("RewriteCond %{DOCUMENT_ROOT}%{REQUEST_URI} !-f\n");
             s.push_str("RewriteRule ^ /index.php [DPI]\n");
             s.push_str(&format!(
                 "RewriteRule ^/?(.*\\.php(/.*)?)$ fcgi://127.0.0.1:{}{app}/$1 [P,L]\n",
@@ -811,7 +811,13 @@ pub mod config {
             // Permalinks and directory indexes: the PHP server's router decides,
             // and %{REQUEST_URI} keeps the original path so WordPress does not
             // issue a canonical redirect back to the URL it was already asked for.
-            s.push_str("RewriteCond %{REQUEST_FILENAME} !-f\n");
+            //
+            // The condition tests DOCUMENT_ROOT + REQUEST_URI, not
+            // REQUEST_FILENAME: these rules run in the server context, where the
+            // URI has not been mapped to a path yet and REQUEST_FILENAME is
+            // still the URI — so a `!-f` test on it is true for *every* request,
+            // and Apache would proxy the static files it is here to serve.
+            s.push_str("RewriteCond %{DOCUMENT_ROOT}%{REQUEST_URI} !-f\n");
             s.push_str(&format!(
                 "RewriteRule ^ http://127.0.0.1:{}%{{REQUEST_URI}} [P,L]\n",
                 spec.php_port
@@ -1172,7 +1178,10 @@ mod tests {
         assert!(c.contains("AllowOverride All"));
         // PHP goes to the site's PHP backend; everything else Apache serves.
         assert!(c.contains("http://127.0.0.1:19000%{REQUEST_URI} [P,L]"));
-        assert!(c.contains("RewriteCond %{REQUEST_FILENAME} !-f"));
+        // Must test the mapped path, not REQUEST_FILENAME, which in server
+        // context is still the URI — every static file would be proxied.
+        assert!(c.contains("RewriteCond %{DOCUMENT_ROOT}%{REQUEST_URI} !-f"));
+        assert!(!c.contains("RewriteCond %{REQUEST_FILENAME}"));
         // A module httpd compiles in must never be loaded.
         assert!(!c.contains("log_config_module"));
         assert!(!c.contains("unixd_module"));
