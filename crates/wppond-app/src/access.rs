@@ -115,9 +115,13 @@ pub async fn inspect(site: &Site) -> SiteAccess {
         ));
     }
     if !a.router_up {
+        // Whether *this* process may bind 80 is not the same question as whether
+        // the bundled nginx may — it holds the capability, we never do — so this
+        // is a hint about what "Fix site access" will try, not a diagnosis.
         a.needs_port_grant = wppond_router::needs_port_privilege();
         a.messages.push(if a.needs_port_grant {
-            "the front proxy is not serving on 443, and binding it needs a one-time permission"
+            "the front proxy is not serving on 443 — “Fix site access” will grant it \
+             permission to bind 80/443 (asks for your password once)"
                 .to_string()
         } else {
             "the front proxy is not serving on 443".to_string()
@@ -207,8 +211,13 @@ pub async fn sync_router(state: &AppState, may_elevate: bool) -> Vec<String> {
 pub async fn repair(state: &AppState, site: &Site) -> CmdResult<SiteAccess> {
     let mut problems: Vec<String> = Vec::new();
 
-    if let Err(e) = add_hosts_entry(site).await {
-        problems.push(format!("hosts file: {e}"));
+    // Each helper call is its own authentication prompt, so the entry is only
+    // rewritten when it is actually missing — otherwise fixing the ports would
+    // ask for a password twice for no reason.
+    if !hosts_has(&site.domain) {
+        if let Err(e) = add_hosts_entry(site).await {
+            problems.push(format!("hosts file: {e}"));
+        }
     }
     problems.extend(sync_router(state, true).await);
 

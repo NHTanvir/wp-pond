@@ -176,6 +176,16 @@ pub async fn detect_router_mode() -> RouterMode {
     }
 }
 
+/// Whether nginx failed because it may not bind a privileged port.
+///
+/// `nginx -t` is not only a syntax check: it opens the listen sockets, so a
+/// missing `CAP_NET_BIND_SERVICE` surfaces there rather than at start-up.
+/// Reported as a config error, it looked like a bug in the generated file and
+/// the one-time grant was never offered.
+pub fn is_privileged_bind_failure(stderr: &str) -> bool {
+    stderr.contains("bind()") && (stderr.contains("Permission denied") || stderr.contains("(13:"))
+}
+
 /// Bundled-nginx implementation of [`Router`]: drives `nginx.exe` on 80/443.
 pub struct NginxRouter {
     nginx_exe: PathBuf,
@@ -227,17 +237,23 @@ impl NginxRouter {
         cmd.creation_flags(0x0800_0000);
         let out = cmd.output().await?;
         if !out.status.success() {
-            return Err(RouterError::NginxReload(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            // Classify before wrapping: only the caller that knows this is a
+            // permission problem can ask for the grant that fixes it.
+            if is_privileged_bind_failure(&stderr) {
+                return Err(RouterError::PortPrivilege);
+            }
+            return Err(RouterError::NginxReload(stderr));
         }
         Ok(())
     }
 
     async fn validate_conf(&self) -> Result<(), RouterError> {
-        self.nginx_ctl(&["-t"])
-            .await
-            .map_err(|e| RouterError::ConfigGen(e.to_string()))
+        self.nginx_ctl(&["-t"]).await.map_err(|e| match e {
+            // A permission problem must keep its identity through the wrapper.
+            RouterError::PortPrivilege => RouterError::PortPrivilege,
+            other => RouterError::ConfigGen(other.to_string()),
+        })
     }
 
     fn pid_file(&self) -> PathBuf {
@@ -327,7 +343,7 @@ impl NginxRouter {
             }
             Ok(Err(_status)) => {
                 let tail = self.log_tail();
-                if tail.contains("Permission denied") {
+                if is_privileged_bind_failure(&tail) {
                     Err(RouterError::PortPrivilege)
                 } else {
                     Err(RouterError::StartFailed(if tail.is_empty() {
@@ -454,6 +470,26 @@ mod tests {
         // Relative to the `-p` prefix; without these a failed start is silent.
         assert!(c.contains("error_log logs/error.log;"));
         assert!(c.contains("pid logs/nginx.pid;"));
+    }
+
+    #[test]
+    fn a_privileged_bind_failure_is_told_apart_from_a_bad_config() {
+        // What `nginx -t` actually prints when it may not bind 80. Classified as
+        // a config error, the one-time port grant is never offered and the site
+        // silently never loads.
+        let eacces = "nginx: the configuration file /x/router.conf syntax is ok\n\
+                      nginx: [emerg] bind() to 127.0.0.1:80 failed (13: Permission denied)\n\
+                      nginx: configuration file /x/router.conf test failed";
+        assert!(is_privileged_bind_failure(eacces));
+
+        // A port genuinely in use is a different problem with a different fix.
+        assert!(!is_privileged_bind_failure(
+            "nginx: [emerg] bind() to 127.0.0.1:80 failed (98: Address already in use)"
+        ));
+        // And a real syntax error is not a permission problem.
+        assert!(!is_privileged_bind_failure(
+            "nginx: [emerg] unknown directive \"srever_name\" in /x/router.conf:12"
+        ));
     }
 
     #[test]
