@@ -975,16 +975,31 @@ $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $file = __DIR__ . $path;
 {force_https}
 
-if ($path !== '/' && file_exists($file) && !is_dir($file)) {{
-    if (substr($file, -4) !== '.php') {{
+if ($path !== '/' && file_exists($file)) {{
+    // A directory has its own front controller — /wp-admin/ is a real directory
+    // with a real index.php — and must not fall through to the site's, which
+    // would answer every admin URL with the blog's home page.
+    if (is_dir($file)) {{
+        $index = rtrim($file, '/') . '/index.php';
+        if (file_exists($index)) {{
+            $rel = rtrim($path, '/') . '/index.php';
+            $_SERVER['SCRIPT_FILENAME'] = $index;
+            $_SERVER['SCRIPT_NAME'] = $rel;
+            $_SERVER['PHP_SELF'] = $rel;
+            chdir(dirname($index));
+            require $index;
+            return true;
+        }}
+    }} else if (substr($file, -4) === '.php') {{
+        $_SERVER['SCRIPT_FILENAME'] = $file;
+        $_SERVER['SCRIPT_NAME'] = $path;
+        $_SERVER['PHP_SELF'] = $path;
+        chdir(dirname($file));
+        require $file;
+        return true;
+    }} else {{
         return false; // static asset: let the built-in server serve it
     }}
-    $_SERVER['SCRIPT_FILENAME'] = $file;
-    $_SERVER['SCRIPT_NAME'] = $path;
-    $_SERVER['PHP_SELF'] = $path;
-    chdir(dirname($file));
-    require $file;
-    return true;
 }}
 
 $_SERVER['SCRIPT_FILENAME'] = __DIR__ . '/index.php';
@@ -1282,6 +1297,11 @@ mod tests {
         assert!(flags < bail, "https must be forced before the early return");
         // A .php file is executed here, with the script variables corrected.
         assert!(r.contains("require $file;"));
+        // A directory gets its own index.php: /wp-admin/ is a directory, and
+        // falling through to the site's front controller answered every admin
+        // URL with the blog's home page.
+        assert!(r.contains("is_dir($file)"));
+        assert!(r.contains("require $index;"));
         for var in ["SCRIPT_FILENAME", "SCRIPT_NAME", "PHP_SELF"] {
             assert!(
                 r.contains(var),
