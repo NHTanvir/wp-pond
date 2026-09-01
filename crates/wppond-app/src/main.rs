@@ -193,6 +193,24 @@ async fn change_db_version(
 }
 
 #[tauri::command]
+async fn list_web_servers(
+    state: tauri::State<'_, AppStateHandle>,
+) -> Result<Vec<ops::WebServerOption>, CmdError> {
+    let s = state.lock().await;
+    Ok(ops::list_web_servers(&s))
+}
+
+#[tauri::command]
+async fn change_web_server(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    server: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::change_web_server(&s, id, &server).await
+}
+
+#[tauri::command]
 async fn site_access(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
@@ -336,6 +354,8 @@ fn main() {
             change_wp_version,
             list_mariadb_versions,
             change_db_version,
+            list_web_servers,
+            change_web_server,
             site_access,
             fix_site_access,
             trust_ssl,

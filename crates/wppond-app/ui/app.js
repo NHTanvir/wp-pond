@@ -342,6 +342,7 @@ function renderDetail() {
 
   $('ov-domain').textContent = s.domain;
   $('ov-php').textContent = 'PHP ' + s.phpVersion;
+  $('ov-web').textContent = s.webServer === 'apache' ? 'Apache' : 'nginx';
   $('ov-db').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
   $('ov-wp').textContent = (s.wpVersion && s.wpVersion !== '—') ? ('WordPress ' + s.wpVersion) : '—';
 
@@ -525,6 +526,41 @@ async function changeDb() {
   } catch (_) { await refresh(); }
 }
 $('ovChangeDb').addEventListener('click', changeDb);
+
+// ── Web server change ──
+async function changeWebServer() {
+  if (!sel) return;
+  let options = [];
+  try {
+    options = await call('list_web_servers', {});
+  } catch (_) { return; }
+  const usable = options.filter((o) => o.available);
+  if (usable.length < 2) {
+    const missing = options.find((o) => !o.available);
+    toast(missing ? missing.label + ': ' + missing.note : 'No other web server available');
+    return;
+  }
+  const labels = usable.map((o) => o.label);
+  const current = usable.find((o) => o.id === sel.webServer);
+  const picked = await selectDialog(
+    'Change web server',
+    'Web server for ' + sel.name,
+    labels,
+    current ? current.label : labels[0],
+    'Switch'
+  );
+  if (!picked) return;
+  const chosen = usable.find((o) => o.label === picked);
+  if (!chosen || chosen.id === sel.webServer) return;
+  toast('Switching to ' + chosen.label + '…' +
+    (chosen.id === 'apache' ? ' it is downloaded the first time' : ''));
+  try {
+    const updated = await call('change_web_server', { id: sel.id, server: chosen.id });
+    patchSite(updated);
+    toast('Now served by ' + (updated.webServer === 'apache' ? 'Apache' : 'nginx'), 'ok');
+  } catch (_) { await refresh(); }
+}
+$('ovChangeWeb').addEventListener('click', changeWebServer);
 
 // ── SSL trust ──
 $('ovTrustBtn').addEventListener('click', async () => {

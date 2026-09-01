@@ -850,6 +850,131 @@ pub async fn change_db_version(state: &AppState, id: i64, version: &str) -> CmdR
     Ok(dto)
 }
 
+/// A web server a site can be set to use.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebServerOption {
+    /// Stored in the site row: `nginx` or `apache`.
+    pub id: String,
+    pub label: String,
+    /// The version that would be installed, when it is known ahead of time.
+    pub version: Option<String>,
+    /// Whether it can be used on this platform at all.
+    pub available: bool,
+    pub note: String,
+}
+
+/// The web servers a site can be switched between on this platform.
+pub fn list_web_servers(state: &AppState) -> Vec<WebServerOption> {
+    let apache =
+        wppond_runtime::apachebundle::available_version(wppond_runtime::Platform::current());
+    vec![
+        WebServerOption {
+            id: "nginx".into(),
+            label: "nginx".into(),
+            version: Some(state.config.default_nginx.clone()),
+            available: true,
+            note: "Fast, and what every site starts on. PHP runs behind it.".into(),
+        },
+        WebServerOption {
+            label: match &apache {
+                Some(v) => format!("Apache {v}"),
+                None => "Apache".into(),
+            },
+            note: match &apache {
+                Some(_) => "Serves the webroot itself, so the site's .htaccess applies. \
+                            Downloaded on first use."
+                    .into(),
+                None => "Not bundled for this platform yet.".into(),
+            },
+            available: apache.is_some(),
+            version: apache,
+            id: "apache".into(),
+        },
+    ]
+}
+
+/// Switch which web server serves a site.
+///
+/// The config for both servers is written on every start, so nothing here has to
+/// worry about a stale file. What it does have to do is prove the new server
+/// actually comes up: an httpd that dies on a bad directive would otherwise
+/// leave a site that cannot be started, so a failed start rolls the choice back.
+pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let choice = match server.trim().to_ascii_lowercase().as_str() {
+        "nginx" => "nginx",
+        "apache" | "httpd" => "apache",
+        other => {
+            return Err(CmdError::Validation(format!(
+                "{other} is not a web server WP Pond can run"
+            )))
+        }
+    };
+    if choice == site.web_server {
+        return Ok(dto_for(state, &site));
+    }
+
+    // Acquire the server before stopping anything. Apache is a package bundle
+    // of its own, ~20 MB, fetched the first time it is chosen.
+    if choice == "apache" {
+        state.runtime.ensure(
+            wppond_runtime::Tool::Apache,
+            &wppond_runtime::apachebundle::bundle()?.version,
+            wppond_runtime::Platform::current(),
+            |_, _| {},
+        )?;
+    }
+
+    let was_running = site.status == SiteStatus::Running;
+    SiteRuntime::new(build_site_spec(state, &site))
+        .stop(&state.supervisor)
+        .await?;
+    repo::sites::update_web_server(&state.db, id, choice)?;
+
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let bins = resolve_binaries(state, &updated);
+    let start = SiteRuntime::new(build_site_spec(state, &updated))
+        .start(&state.supervisor, &bins)
+        .await;
+
+    if let Err(e) = start {
+        repo::sites::update_web_server(&state.db, id, &site.web_server)?;
+        let _ = SiteRuntime::new(build_site_spec(state, &site))
+            .stop(&state.supervisor)
+            .await;
+        if was_running {
+            let bins = resolve_binaries(state, &site);
+            let _ = SiteRuntime::new(build_site_spec(state, &site))
+                .start(&state.supervisor, &bins)
+                .await;
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+        } else {
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
+        }
+        return Err(CmdError::Service(format!(
+            "{choice} could not serve this site, so it was left on {}. ({e})",
+            site.web_server
+        )));
+    }
+
+    repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+    let mut warnings = Vec::new();
+    if was_running {
+        warnings.extend(access::ensure(state, &updated).await);
+    } else {
+        let _ = stop_site(state, id).await;
+    }
+
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
 /// Install the local CA into the system trust store via the privileged helper.
 pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
     access::trust_ca(state).await
