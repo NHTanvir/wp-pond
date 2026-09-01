@@ -1,10 +1,12 @@
 //! The extra pieces a bundled MySQL needs to run anywhere.
 //!
-//! Oracle's Linux tarballs link `libaio.so.1`, which is a *package* on every
-//! Ubuntu rather than part of the base system — and one whose name has since
-//! changed (`libaio1` → `libaio1t64`). Nothing about a user's machine can be
-//! assumed, so it is bundled with the server and reached through
-//! `LD_LIBRARY_PATH` inside the install prefix.
+//! Oracle's Linux tarballs ship most of their dependencies under `lib/private`,
+//! but not all of them. The server links `libaio.so.1` and the client links
+//! `libncurses.so.5`/`libtinfo.so.5` — packages rather than parts of any base
+//! system, and ones whose names have since moved on (`libaio1` → `libaio1t64`,
+//! ncurses 5 → 6). Nothing about a user's machine can be assumed, so all three
+//! are bundled with the server and reached through `LD_LIBRARY_PATH` inside the
+//! install prefix.
 //!
 //! It is pinned from **xenial (16.04)**, the oldest supported target: glibc is
 //! forward compatible and not backward compatible, so a library taken from a
@@ -14,10 +16,16 @@ use std::path::Path;
 
 use crate::RuntimeError;
 
-/// `libaio1` from Ubuntu 16.04. Links against glibc 2.23, so it loads on 16.04
-/// and on every release after it.
-const LIBAIO_DEB: &str =
-    "http://archive.ubuntu.com/ubuntu/pool/main/liba/libaio/libaio1_0.3.110-2_amd64.deb";
+/// The packages MySQL needs and does not carry, pinned from Ubuntu 16.04.
+///
+/// `libncurses5`/`libtinfo5` are what the *client* wants — the version suffix
+/// matters, since every current release ships `.so.6` and nothing else, so the
+/// client would fail to start on a modern machine without these.
+const EXTRA_DEBS: &[&str] = &[
+    "http://archive.ubuntu.com/ubuntu/pool/main/liba/libaio/libaio1_0.3.110-2_amd64.deb",
+    "http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libncurses5_6.0+20160213-1ubuntu1_amd64.deb",
+    "http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libtinfo5_6.0+20160213-1ubuntu1_amd64.deb",
+];
 
 /// Whether this platform's MySQL needs anything bundled alongside it.
 pub fn needs_extras(platform: crate::Platform) -> bool {
@@ -32,11 +40,14 @@ pub fn install_extras(install_dir: &Path, cache_dir: &Path) -> Result<(), Runtim
     if marker.exists() {
         return Ok(());
     }
-    let deb = cache_dir.join("libaio1.deb");
-    crate::download::download_to(LIBAIO_DEB, &deb, |_, _| {})?;
-    crate::debbundle::extract_deb(&deb, install_dir)?;
-    let _ = std::fs::remove_file(&deb);
-    std::fs::write(&marker, LIBAIO_DEB)?;
+    for url in EXTRA_DEBS {
+        let name = url.rsplit('/').next().unwrap_or("extra.deb");
+        let deb = cache_dir.join(name);
+        crate::download::download_to(url, &deb, |_, _| {})?;
+        crate::debbundle::extract_deb(&deb, install_dir)?;
+        let _ = std::fs::remove_file(&deb);
+    }
+    std::fs::write(&marker, EXTRA_DEBS.join("\n"))?;
     Ok(())
 }
 
@@ -56,11 +67,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pinned_library_comes_from_the_oldest_supported_release() {
-        // Taken from a newer release it would need a newer glibc and fail to
+    fn the_pinned_libraries_come_from_the_oldest_supported_release() {
+        // Taken from a newer release these would need a newer glibc and fail to
         // load on 16.04 — the exact mistake the golden rule exists to prevent.
-        assert!(LIBAIO_DEB.contains("libaio1_0.3.110-2"), "{LIBAIO_DEB}");
-        assert!(LIBAIO_DEB.starts_with("http://archive.ubuntu.com/"));
+        assert!(EXTRA_DEBS.iter().any(|u| u.contains("libaio1_0.3.110-2")));
+        // The client links the ncurses 5 sonames, which no current release has.
+        assert!(EXTRA_DEBS
+            .iter()
+            .any(|u| u.contains("libncurses5_6.0+20160213")));
+        assert!(EXTRA_DEBS
+            .iter()
+            .any(|u| u.contains("libtinfo5_6.0+20160213")));
+        assert!(EXTRA_DEBS
+            .iter()
+            .all(|u| u.starts_with("http://archive.ubuntu.com/") && u.ends_with(".deb")));
     }
 
     #[test]
