@@ -629,7 +629,19 @@ $('ovTrustBtn').addEventListener('click', async () => {
       // a warning, so it has to be said rather than toasted away.
       await confirmDialog('Certificate partly installed', problems.join('\n\n'), 'Close');
     } else {
-      toast('Certificate trusted — restart your browser', 'ok');
+      // Chrome and Firefox read their certificate store once, in the browser
+      // process, at startup — and Chrome's "continue running background apps"
+      // keeps that process alive after the last window closes, so "close the
+      // window" is not enough and the site keeps showing a warning.
+      await confirmDialog(
+        'Certificate installed',
+        'Now quit your browser completely and start it again — closing the ' +
+          'window is not enough, because the certificate store is only read ' +
+          'when the browser process starts.\n\nOn Chrome, "Continue running ' +
+          'background apps when Chrome is closed" keeps it running after the ' +
+          'last window closes; quit from the menu, or run: pkill chrome',
+        'Got it'
+      );
     }
   } catch (_) {}
 });
