@@ -18,6 +18,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("migrations/0002_db_engine.sql"),
     },
+    Migration {
+        version: 3,
+        sql: include_str!("migrations/0003_site_https.sql"),
+    },
 ];
 
 /// Apply every migration newer than the recorded schema version, each in its

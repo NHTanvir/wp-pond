@@ -55,6 +55,7 @@ pub(crate) fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteR
             leaf_cert_path: state.tls_paths.leaf_cert(&s.domain),
             leaf_key_path: state.tls_paths.leaf_key(&s.domain),
             localhost_http_port: s.http_port,
+            https: s.https,
         })
         .collect())
 }
@@ -176,6 +177,9 @@ pub async fn import_site(
         db_name: name.clone(),
         http_port: http,
         https_port: https,
+        // New sites are plain HTTP: nothing should have to be trusted before a
+        // site will load. HTTPS is turned on per site, when the user wants it.
+        https: false,
     };
     let site = repo::sites::create_site(&state.db, &new)?;
     state.ca.issue_leaf(&state.tls_paths, &domain)?;
@@ -298,6 +302,9 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
         db_name: name.clone(),
         http_port: http,
         https_port: https,
+        // New sites are plain HTTP: nothing should have to be trusted before a
+        // site will load. HTTPS is turned on per site, when the user wants it.
+        https: false,
     };
     let site = repo::sites::create_site(&state.db, &new)?;
 
@@ -439,7 +446,7 @@ fn resolve_wp_version(state: &AppState, requested: &str) -> String {
 fn provision_spec(state: &AppState, site: &Site, wp_version: &str) -> wppond_provision::SiteSpec {
     wppond_provision::SiteSpec {
         slug: site.name.clone(),
-        url: format!("https://{}", site.domain),
+        url: site_url(site),
         site_path: state.paths.site_app(&site.name),
         wp_version: wp_version.to_string(),
         locale: None,
@@ -629,6 +636,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         php_ext_dir: php_layout(state, site).ext_dir,
         php_fastcgi: php_layout(state, site).fcgi.is_some(),
         web_server: site.web_server.clone(),
+        https: site.https,
     }
 }
 
@@ -731,6 +739,133 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
     let updated = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
     Ok(dto_for(state, &updated))
+}
+
+/// The URL a site is reached at, which follows its own scheme.
+pub(crate) fn site_url(site: &Site) -> String {
+    let scheme = if site.https { "https" } else { "http" };
+    format!("{scheme}://{}", site.domain)
+}
+
+/// Turn HTTPS on or off for a site.
+///
+/// WordPress stores its own URLs, so the scheme is not just a proxy setting:
+/// `WP_HOME` and `WP_SITEURL` in wp-config.php have to move with it, or every
+/// page redirects to the scheme the site is no longer served over. Turning it on
+/// also means the browser has to trust the local CA, which is reported rather
+/// than assumed.
+pub async fn set_site_https(state: &AppState, id: i64, on: bool) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    if site.https == on {
+        return Ok(dto_for(state, &site));
+    }
+
+    if on {
+        // The certificate is issued at creation, but a site imported or created
+        // before this existed may not have one.
+        state.ca.issue_leaf(&state.tls_paths, &site.domain)?;
+    }
+    // The recorded URL is changed through WP-CLI, which needs the site's
+    // database — so a stopped site is brought up for the duration.
+    let was_running = site.status == SiteStatus::Running;
+    if !was_running {
+        start_site(state, id).await?;
+    }
+    repo::sites::set_https(&state.db, id, on)?;
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+
+    let mut warnings = Vec::new();
+    // WordPress keeps its URL in one of two places depending on how the site was
+    // provisioned, and getting it wrong means every page redirects to the scheme
+    // the site no longer serves. The constants win when present, so they are
+    // rewritten first; otherwise the options in the database are updated.
+    if rewrite_wp_url_constants(state, &updated)? {
+        // wp-config.php named the URL and now names the new one.
+    } else if let Err(e) = update_wp_url_options(state, &updated).await {
+        warnings.push(format!(
+            "WordPress still has the old URL recorded, so pages may redirect: {e}"
+        ));
+    }
+
+    // Regenerate the site's config and the router's, so the scheme takes effect.
+    if updated.status == SiteStatus::Running {
+        let bins = resolve_binaries(state, &updated);
+        let rt = SiteRuntime::new(build_site_spec(state, &updated));
+        rt.render_all_config(&bins)
+            .map_err(|e| CmdError::Service(e.to_string()))?;
+        rt.stop(&state.supervisor).await?;
+        if let Err(e) = rt.start(&state.supervisor, &bins).await {
+            let _ = repo::sites::update_site_status(&state.db, id, SiteStatus::Error);
+            return Err(e.into());
+        }
+        repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+        warnings.extend(access::ensure(state, &updated).await);
+    }
+
+    if !was_running {
+        let _ = stop_site(state, id).await;
+    }
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
+/// Rewrite `WP_HOME`/`WP_SITEURL` in wp-config.php, if they are there.
+///
+/// Returns whether the file actually named them: only the legacy provisioning
+/// path (PHP too old for WP-CLI) writes those constants, and where they exist
+/// they override whatever the database says.
+fn rewrite_wp_url_constants(state: &AppState, site: &Site) -> CmdResult<bool> {
+    let config = state.paths.site_app(&site.name).join("wp-config.php");
+    let Ok(text) = std::fs::read_to_string(&config) else {
+        return Ok(false); // not provisioned yet; the next provision writes it
+    };
+    let url = site_url(site);
+    let mut found = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let key = if trimmed.starts_with("define('WP_HOME'") {
+            Some("WP_HOME")
+        } else if trimmed.starts_with("define('WP_SITEURL'") {
+            Some("WP_SITEURL")
+        } else {
+            None
+        };
+        match key {
+            Some(k) => {
+                found = true;
+                out.push_str(&format!("define('{k}', '{url}');\n"));
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if found {
+        std::fs::write(&config, out).map_err(|e| CmdError::Internal(e.to_string()))?;
+    }
+    Ok(found)
+}
+
+/// Move the `home` and `siteurl` options through WP-CLI.
+async fn update_wp_url_options(state: &AppState, site: &Site) -> CmdResult<()> {
+    let wp_phar = state.runtime.ensure(
+        wppond_runtime::Tool::WpCli,
+        "2.12.0",
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+    let wp_version = read_wp_version(&state.paths.site_app(&site.name));
+    let prov = provisioner_for(state, site, wp_phar, &wp_version, &wp_cli_core_cache());
+    prov.set_site_url(&provision_spec(state, site, &wp_version))
+        .await?;
+    Ok(())
 }
 
 /// A DTO with the fields that are read from disk rather than the store.

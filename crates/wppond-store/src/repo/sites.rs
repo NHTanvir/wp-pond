@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::models::{NewSite, Site, SiteStatus};
 
 const COLS: &str = "id,name,domain,path,php_version,web_server,db_engine,db_version,db_name,\
-http_port,https_port,status,xdebug_enabled,created_at,updated_at";
+http_port,https_port,https,status,xdebug_enabled,created_at,updated_at";
 
 fn row_to_site(r: &Row) -> rusqlite::Result<Site> {
     Ok(Site {
@@ -20,6 +20,7 @@ fn row_to_site(r: &Row) -> rusqlite::Result<Site> {
         db_name: r.get("db_name")?,
         http_port: r.get::<_, i64>("http_port")? as u16,
         https_port: r.get::<_, i64>("https_port")? as u16,
+        https: r.get::<_, i64>("https")? != 0,
         status: SiteStatus::parse(&r.get::<_, String>("status")?),
         xdebug_enabled: r.get::<_, i64>("xdebug_enabled")? != 0,
         created_at: r.get("created_at")?,
@@ -32,8 +33,8 @@ pub fn create_site(db: &Db, n: &NewSite) -> Result<Site> {
         c.execute(
             "INSERT INTO sites
              (name,domain,path,php_version,web_server,db_engine,db_version,db_name,
-              http_port,https_port)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+              http_port,https_port,https)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 n.name,
                 n.domain,
@@ -44,7 +45,8 @@ pub fn create_site(db: &Db, n: &NewSite) -> Result<Site> {
                 n.db_version,
                 n.db_name,
                 n.http_port as i64,
-                n.https_port as i64
+                n.https_port as i64,
+                n.https as i64
             ],
         )?;
         let id = c.last_insert_rowid();
@@ -131,6 +133,17 @@ pub fn update_database(db: &Db, id: i64, engine: &str, version: &str) -> Result<
     })
 }
 
+/// Turn HTTPS on or off for a site.
+pub fn set_https(db: &Db, id: i64, on: bool) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET https=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, on as i64],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn update_web_server(db: &Db, id: i64, web_server: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
@@ -182,6 +195,7 @@ mod tests {
                 db_name: "demo".into(),
                 http_port: 10000,
                 https_port: 20000,
+                https: false,
             },
         )
         .expect("create")
@@ -201,6 +215,11 @@ mod tests {
         assert_eq!(got.db_engine, "mysql");
         assert_eq!(got.db_version, "8.4.6");
         assert_eq!(got.web_server, "apache");
+
+        // HTTPS is off for a new site and toggles independently.
+        assert!(!got.https);
+        set_https(&db, site.id, true).unwrap();
+        assert!(get_site(&db, site.id).unwrap().unwrap().https);
         // Every switch is a change worth recording.
         assert!(got.updated_at >= site.updated_at);
     }

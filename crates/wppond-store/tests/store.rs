@@ -13,6 +13,7 @@ fn sample() -> NewSite {
         db_name: "demo".into(),
         http_port: 10000,
         https_port: 20000,
+        https: false,
     }
 }
 

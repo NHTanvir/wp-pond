@@ -45,6 +45,9 @@ pub struct Site {
     pub db_name: String,
     pub http_port: u16,
     pub https_port: u16,
+    /// Served over HTTPS. Off for a new site: nothing should have to be trusted
+    /// before a site will load at all.
+    pub https: bool,
     pub status: SiteStatus,
     pub xdebug_enabled: bool,
     pub created_at: String,
@@ -64,6 +67,7 @@ pub struct NewSite {
     pub db_name: String,
     pub http_port: u16,
     pub https_port: u16,
+    pub https: bool,
 }
 
 /// A supervised service belonging to a site.

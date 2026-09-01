@@ -28,7 +28,8 @@ pub struct SiteDto {
 
 impl From<&Site> for SiteDto {
     fn from(s: &Site) -> Self {
-        let url = format!("https://{}", s.domain);
+        let scheme = if s.https { "https" } else { "http" };
+        let url = format!("{scheme}://{}", s.domain);
         SiteDto {
             id: s.id,
             name: s.name.clone(),
@@ -40,7 +41,7 @@ impl From<&Site> for SiteDto {
             status: s.status.as_str().to_string(),
             admin_url: format!("{url}/wp-admin"),
             url,
-            https: true,
+            https: s.https,
             xdebug_enabled: s.xdebug_enabled,
             created_at: s.created_at.clone(),
             wp_version: "\u{2014}".to_string(),
@@ -80,6 +81,7 @@ mod tests {
             db_name: "demo".into(),
             http_port: 10000,
             https_port: 20000,
+            https: false,
             status: SiteStatus::Running,
             xdebug_enabled: false,
             created_at: "2026-06-14T00:00:00Z".into(),
@@ -89,10 +91,17 @@ mod tests {
 
     #[test]
     fn dto_maps_urls_and_status() {
+        // A site is http until its owner turns https on.
         let d = SiteDto::from(&site());
-        assert_eq!(d.url, "https://demo.local");
-        assert_eq!(d.admin_url, "https://demo.local/wp-admin");
+        assert_eq!(d.url, "http://demo.local");
+        assert_eq!(d.admin_url, "http://demo.local/wp-admin");
         assert_eq!(d.status, "running");
+        assert!(!d.https);
+
+        let mut with_tls = site();
+        with_tls.https = true;
+        let d = SiteDto::from(&with_tls);
+        assert_eq!(d.url, "https://demo.local");
         assert!(d.https);
         assert_eq!(d.db_version, "11.8.8");
         assert_eq!(d.web_server, "nginx");

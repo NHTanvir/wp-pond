@@ -387,8 +387,12 @@
           <div class="row-val"><span class="mono" id="ov-domain"></span><button class="linkbtn" id="ovChangeDomain">Change</button></div>
         </div>
         <div class="row">
-          <span class="row-label">SSL</span>
-          <div class="row-val"><span class="chip"><svg width="13" height="13" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Local CA · HTTPS</span><button class="linkbtn" id="ovTrustBtn">Trust certificate</button></div>
+          <span class="row-label">HTTPS</span>
+          <div class="row-val">
+            <label class="toggle"><input type="checkbox" id="ov-https"><span class="track"></span><span class="thumb"></span></label>
+            <span class="chip" id="ov-scheme">HTTP</span>
+            <button class="linkbtn" id="ovTrustBtn">Trust certificate</button>
+          </div>
         </div>
         <div class="row">
           <span class="row-label">Web server</span>

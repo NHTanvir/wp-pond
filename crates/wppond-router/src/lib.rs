@@ -19,6 +19,10 @@ pub enum RouterMode {
 pub struct SiteRoute {
     pub site_id: i64,
     pub server_name: String,
+    /// Serve this site over HTTPS. When false it is served on port 80 directly,
+    /// with no redirect and no TLS — a site is not made to depend on a trusted
+    /// certificate before it will load.
+    pub https: bool,
     pub upstream_host: String,
     pub upstream_http_port: u16,
     pub leaf_cert_path: PathBuf,
@@ -73,7 +77,10 @@ pub fn required_hostnames(routes: &[SiteRoute], mode: RouterMode) -> Vec<String>
 /// User-facing URL for a site under the current mode.
 pub fn site_url(route: &SiteRoute, mode: RouterMode) -> String {
     match mode {
-        RouterMode::SiteDomains => format!("https://{}", route.server_name),
+        RouterMode::SiteDomains => {
+            let scheme = if route.https { "https" } else { "http" };
+            format!("{scheme}://{}", route.server_name)
+        }
         RouterMode::LocalhostPort => format!("http://localhost:{}", route.localhost_http_port),
     }
 }
@@ -97,11 +104,28 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     s.push_str("  default_type application/octet-stream;\n");
     s.push_str("  sendfile on;\n\n");
     for r in routes {
+        // Bind loopback only: *.local resolves to 127.0.0.1, and listening on all
+        // interfaces (`listen 80;`) trips the Windows Firewall prompt on first run.
+        if !r.https {
+            s.push_str("  server {\n");
+            s.push_str("    listen 127.0.0.1:80;\n");
+            s.push_str(&format!("    server_name {};\n", r.server_name));
+            s.push_str("    location / {\n");
+            s.push_str(&format!(
+                "      proxy_pass http://{}:{};\n",
+                r.upstream_host, r.upstream_http_port
+            ));
+            s.push_str("      proxy_set_header Host $host;\n");
+            s.push_str("      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
+            s.push_str("      proxy_set_header X-Forwarded-Proto http;\n");
+            s.push_str("      proxy_http_version 1.1;\n");
+            s.push_str("    }\n");
+            s.push_str("  }\n");
+            continue;
+        }
         let cert = fwd(&r.leaf_cert_path);
         let key = fwd(&r.leaf_key_path);
         s.push_str("  server {\n");
-        // Bind loopback only: *.local resolves to 127.0.0.1, and listening on all
-        // interfaces (`listen 80;`) trips the Windows Firewall prompt on first run.
         s.push_str("    listen 127.0.0.1:80;\n");
         s.push_str(&format!("    server_name {};\n", r.server_name));
         s.push_str("    return 301 https://$host$request_uri;\n");
@@ -349,7 +373,8 @@ impl NginxRouter {
         }
         let _ = self.nginx_ctl(&["-s", "quit"]).await;
         for _ in 0..40 {
-            if probe_port(443) != PortState::Occupied {
+            // Either port is enough to tell that the old master has let go.
+            if probe_port(443) != PortState::Occupied && probe_port(80) != PortState::Occupied {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -379,13 +404,20 @@ impl NginxRouter {
         cmd.creation_flags(0x0800_0000);
         let mut child = cmd.spawn()?;
 
+        // Wait on a port this config actually listens on: with no https site
+        // there is no 443 server block, so waiting for it would always time out.
+        let ready_port = if routes.iter().any(|r| r.https) {
+            443
+        } else {
+            80
+        };
         // Either it starts accepting, or it exits and we say why.
         let listening = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(status);
                 }
-                if tokio::net::TcpStream::connect(("127.0.0.1", 443))
+                if tokio::net::TcpStream::connect(("127.0.0.1", ready_port))
                     .await
                     .is_ok()
                 {
@@ -422,7 +454,7 @@ impl NginxRouter {
             Err(_) => {
                 let _ = child.kill().await;
                 Err(RouterError::StartFailed(format!(
-                    "nginx did not start accepting on 443 in time. {}",
+                    "nginx did not start accepting on {ready_port} in time. {}",
                     self.log_tail()
                 )))
             }
@@ -516,6 +548,7 @@ mod tests {
             leaf_cert_path: PathBuf::from("D:\\wppond\\data\\ca\\sites\\demo.local\\cert.pem"),
             leaf_key_path: PathBuf::from("D:\\wppond\\data\\ca\\sites\\demo.local\\key.pem"),
             localhost_http_port: 10000,
+            https: true,
         }
     }
 
@@ -528,6 +561,28 @@ mod tests {
         assert!(c.contains("return 301 https://$host$request_uri;"));
         assert!(c.contains("D:/wppond/data/ca/sites/demo.local/cert.pem"));
         assert!(!c.contains("\\"));
+    }
+
+    #[test]
+    fn an_http_site_is_served_on_80_without_a_redirect() {
+        let mut r = route();
+        r.https = false;
+        let c = render_router_conf(&[r]).unwrap();
+        assert!(c.contains("listen 127.0.0.1:80;"));
+        // No TLS, and above all no redirect to a scheme the site does not serve.
+        assert!(!c.contains("listen 127.0.0.1:443"));
+        assert!(!c.contains("return 301 https://"));
+        assert!(!c.contains("ssl_certificate"));
+        assert!(c.contains("proxy_pass http://127.0.0.1:10000;"));
+        assert!(c.contains("X-Forwarded-Proto http;"));
+    }
+
+    #[test]
+    fn urls_follow_the_site_scheme() {
+        let mut r = route();
+        assert_eq!(site_url(&r, RouterMode::SiteDomains), "https://demo.local");
+        r.https = false;
+        assert_eq!(site_url(&r, RouterMode::SiteDomains), "http://demo.local");
     }
 
     #[test]

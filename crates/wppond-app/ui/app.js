@@ -341,6 +341,10 @@ function renderDetail() {
   tb.disabled = starting;
 
   $('ov-domain').textContent = s.domain;
+  $('ov-https').checked = !!s.https;
+  $('ov-scheme').textContent = s.https ? 'HTTPS · local CA' : 'HTTP';
+  // Trusting the CA only matters once a site actually serves https.
+  $('ovTrustBtn').hidden = !s.https;
   $('ov-php').textContent = 'PHP ' + s.phpVersion;
   $('ov-web').textContent = s.webServer === 'apache' ? 'Apache' : 'nginx';
   $('ov-db').textContent = dbLabel(s);
@@ -636,6 +640,32 @@ async function changeDatabase() {
   } catch (_) { await refresh(); }
 }
 $('ovChangeDb').addEventListener('click', changeDatabase);
+
+// ── HTTPS on/off ──
+// A new site is plain http on purpose: https means the browser has to trust a
+// local CA first, and until it does, every page is an interstitial. Turning it
+// on moves WordPress's own WP_HOME/WP_SITEURL with it, since otherwise every
+// request redirects to the scheme the site is no longer served over.
+$('ov-https').addEventListener('change', async (e) => {
+  if (!sel) return;
+  const on = e.target.checked;
+  const id = sel.id;
+  e.target.disabled = true;
+  try {
+    const updated = await call('set_site_https', { id, on });
+    patchSite(updated);
+    probeAccess(id);
+    if (on) {
+      toast('Now serving https — trust the certificate if the browser warns', 'ok');
+    } else {
+      toast('Now serving http', 'ok');
+    }
+  } catch (_) {
+    e.target.checked = !on;
+  } finally {
+    e.target.disabled = false;
+  }
+});
 
 // ── SSL trust ──
 $('ovTrustBtn').addEventListener('click', async () => {

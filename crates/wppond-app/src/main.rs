@@ -175,6 +175,16 @@ async fn change_wp_version(
 }
 
 #[tauri::command]
+async fn set_site_https(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    on: bool,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::set_site_https(&s, id, on).await
+}
+
+#[tauri::command]
 async fn wp_admin_login(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
@@ -400,6 +410,7 @@ fn main() {
             change_php_version,
             list_wp_versions,
             change_wp_version,
+            set_site_https,
             wp_admin_login,
             list_db_engines,
             list_db_versions,

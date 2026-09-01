@@ -432,6 +432,27 @@ impl Provisioner {
         }
     }
 
+    /// Point WordPress at `spec.url`.
+    ///
+    /// `wp config create` writes no `WP_HOME`/`WP_SITEURL` constants — for a
+    /// WP-CLI install the site's URL lives in the database, set by
+    /// `core install --url`. So changing the scheme means updating the options,
+    /// not editing wp-config.php, and the site has to be running for it.
+    pub async fn set_site_url(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        for option in ["home", "siteurl"] {
+            let args = wp.args(&["option", "update", option, &spec.url]);
+            self.run_wp(&args, &spec.site_path)
+                .await
+                .map_err(|(code, stderr)| ProvisionError::WpCli {
+                    step: ProvisionStep::Config,
+                    code,
+                    stderr,
+                })?;
+        }
+        Ok(())
+    }
+
     /// The login name of an administrator on this site.
     ///
     /// The name is not recorded when the site is created — and would go stale if

@@ -155,6 +155,9 @@ async fn cmd_create(
         db_name: name.to_string(),
         http_port: http,
         https_port: https,
+        // Plain HTTP, like the app: nothing has to be trusted first. The
+        // certificate is still issued, so HTTPS can be turned on later.
+        https: false,
     };
     let site = repo::sites::create_site(&db, &new)?;
     println!("  site record created (id={})", site.id);
@@ -270,6 +273,7 @@ async fn cmd_create(
         // The headless path always creates nginx sites; the web-server choice
         // is made per site in the app.
         web_server: "nginx".into(),
+        https: false,
     };
     let supervisor = Supervisor::new();
     println!("  starting services…");
@@ -304,7 +308,7 @@ async fn cmd_create(
     );
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.to_string(),
-        url: format!("https://{domain}"),
+        url: format!("http://{domain}"),
         site_path: paths.site_app(name),
         wp_version: wp.to_string(),
         locale: None,
@@ -322,8 +326,8 @@ async fn cmd_create(
     .map_err(|e| anyhow::anyhow!("WordPress provisioning failed: {e}"))?;
 
     println!();
-    println!("  site URL  : https://{domain}");
-    println!("  admin URL : https://{domain}/wp-admin");
+    println!("  site URL  : http://{domain}");
+    println!("  admin URL : http://{domain}/wp-admin");
     println!("  login     : {admin_user} / {admin_pass}");
     Ok(())
 }

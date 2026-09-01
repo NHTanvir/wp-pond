@@ -46,6 +46,9 @@ pub struct SiteSpec {
     pub php_fastcgi: bool,
     /// Which web server serves this site: `nginx` or `apache`.
     pub web_server: String,
+    /// Served over HTTPS. Decides the forwarded scheme the site is told about,
+    /// which is what WordPress builds its URLs from.
+    pub https: bool,
 }
 
 /// Whether a site's `db_engine` value selects Oracle MySQL.
@@ -136,7 +139,10 @@ impl SiteRuntime {
             config::render_my_cnf(&self.spec),
         )?;
         // WordPress URL-routing script for PHP's built-in server.
-        std::fs::write(app.join("router.php"), config::render_wp_router())?;
+        std::fs::write(
+            app.join("router.php"),
+            config::render_wp_router(self.spec.https),
+        )?;
         Ok(())
     }
 
@@ -729,6 +735,15 @@ pub(crate) fn fwd(p: &Path) -> String {
 pub mod config {
     use super::{fwd, SiteSpec};
 
+    /// The scheme the site is reached over, as the proxy header value.
+    fn scheme(spec: &SiteSpec) -> &'static str {
+        if spec.https {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// Per-site nginx server block — reverse-proxies to PHP built-in server.
     /// static-php-cli Windows builds are CLI-only so we use `php -S` + proxy_pass.
     pub fn render_nginx_site(spec: &SiteSpec) -> String {
@@ -768,6 +783,12 @@ pub mod config {
                 spec.php_port
             ));
             s.push_str("            fastcgi_index index.php;\n");
+            // WordPress builds its URLs from HTTPS; on an http site the
+            // variable must be absent, not "off", or some plugins still see it
+            // as set.
+            if spec.https {
+                s.push_str("            fastcgi_param HTTPS on;\n");
+            }
             for (k, v) in [
                 ("SCRIPT_FILENAME", "$document_root$fastcgi_script_name"),
                 ("SCRIPT_NAME", "$fastcgi_script_name"),
@@ -786,8 +807,6 @@ pub mod config {
                 ("SERVER_ADDR", "$server_addr"),
                 ("SERVER_PORT", "$server_port"),
                 ("SERVER_NAME", "$server_name"),
-                // WordPress builds its URLs from these; the site is https.
-                ("HTTPS", "on"),
                 ("REDIRECT_STATUS", "200"),
             ] {
                 s.push_str(&format!("            fastcgi_param {k} {v};\n"));
@@ -802,7 +821,10 @@ pub mod config {
             ));
             s.push_str("            proxy_set_header Host $host;\n");
             s.push_str("            proxy_set_header X-Real-IP $remote_addr;\n");
-            s.push_str("            proxy_set_header X-Forwarded-Proto https;\n");
+            s.push_str(&format!(
+                "            proxy_set_header X-Forwarded-Proto {};\n",
+                scheme(spec)
+            ));
             s.push_str("            proxy_connect_timeout 10s;\n");
             s.push_str("            proxy_read_timeout    300s;\n");
             s.push_str("        }\n");
@@ -879,7 +901,10 @@ pub mod config {
         s.push_str("    AllowOverride All\n");
         s.push_str("    Require all granted\n");
         s.push_str("</Directory>\n");
-        s.push_str("RequestHeader set X-Forwarded-Proto \"https\"\n");
+        s.push_str(&format!(
+            "RequestHeader set X-Forwarded-Proto \"{}\"\n",
+            scheme(spec)
+        ));
         s.push_str("ProxyPreserveHost On\n");
         s.push_str("ProxyTimeout 300\n");
         s.push_str("RewriteEngine On\n");
@@ -918,36 +943,49 @@ pub mod config {
 
     /// WordPress URL-routing script for `php -S` (built-in web server).
     /// Serves static files directly; falls through to index.php for everything else.
-    pub fn render_wp_router() -> &'static str {
-        // The site is served over https by the front proxy, but PHP's built-in
-        // server has no notion of that, so `is_ssl()` is false unless the router
-        // says otherwise — and WordPress then builds `http://` URLs and issues
-        // canonical redirects that drop out of https.
+    pub fn render_wp_router(https: bool) -> String {
+        // The site is served through a proxy, but PHP's built-in server has no
+        // notion of that, so `is_ssl()` is false unless the router says
+        // otherwise — and WordPress then builds `http://` URLs and issues
+        // canonical redirects that drop out of https. On an http site the flag
+        // must be absent instead, or every URL comes back https and the browser
+        // is redirected to a port nothing is listening on.
         //
         // Handing a `.php` request straight back to the built-in server (`return
-        // false`) skips this file entirely, taking the https flag with it, so
-        // those requests are executed here instead. That means fixing up the
-        // three server variables WordPress reads for the current script; they
-        // otherwise still describe the router itself.
-        r#"<?php
-// WP Pond router for PHP's built-in server — URL routing plus https detection.
+        // false`) skips this file entirely, taking the flag with it, so those
+        // requests are executed here. That means fixing up the three server
+        // variables WordPress reads for the current script; they otherwise still
+        // describe the router itself.
+        let force_https = if https {
+            concat!(
+                "$_SERVER['HTTPS'] = 'on';\n",
+                "$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';\n",
+                "$_SERVER['SERVER_PORT'] = 443;",
+            )
+        } else {
+            concat!(
+                "unset($_SERVER['HTTPS']);\n",
+                "$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'http';",
+            )
+        };
+        format!(
+            r#"<?php
+// WP Pond router for PHP's built-in server — URL routing plus scheme detection.
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $file = __DIR__ . $path;
-$_SERVER['HTTPS'] = 'on';
-$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
-$_SERVER['SERVER_PORT'] = 443;
+{force_https}
 
-if ($path !== '/' && file_exists($file) && !is_dir($file)) {
-    if (substr($file, -4) !== '.php') {
+if ($path !== '/' && file_exists($file) && !is_dir($file)) {{
+    if (substr($file, -4) !== '.php') {{
         return false; // static asset: let the built-in server serve it
-    }
+    }}
     $_SERVER['SCRIPT_FILENAME'] = $file;
     $_SERVER['SCRIPT_NAME'] = $path;
     $_SERVER['PHP_SELF'] = $path;
     chdir(dirname($file));
     require $file;
     return true;
-}
+}}
 
 $_SERVER['SCRIPT_FILENAME'] = __DIR__ . '/index.php';
 $_SERVER['SCRIPT_NAME'] = '/index.php';
@@ -955,6 +993,7 @@ $_SERVER['PHP_SELF'] = '/index.php';
 chdir(__DIR__);
 require __DIR__ . '/index.php';
 "#
+        )
     }
 
     /// php.ini for the site's PHP process.
@@ -1147,6 +1186,7 @@ mod tests {
             php_ext_dir: None,
             php_fastcgi: false,
             web_server: "nginx".into(),
+            https: true,
         }
     }
 
@@ -1234,7 +1274,7 @@ mod tests {
 
     #[test]
     fn the_router_forces_https_for_php_requests_too() {
-        let r = config::render_wp_router();
+        let r = config::render_wp_router(true);
         // The https flags must be set before the static-file bail-out, or a
         // direct .php request is served without them.
         let flags = r.find("$_SERVER['HTTPS']").expect("https flag");
