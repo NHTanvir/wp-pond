@@ -135,34 +135,38 @@ The rebuilt `wppond-app` and `wppond-helper` are already installed in
 expected to fail until it is.
 
 ### Code still to write
-1. **Ops + Tauri commands**: `change_wp_version`, `change_db_version`,
-   `change_web_server`, and the list commands `list_wp_versions`,
-   `list_mariadb_versions`, `list_web_servers`. Plan per switch:
-   - *WordPress*: pre-cache the archive (factor the existing pre-download out of
-     `create_site`), ensure the site is running, call `change_core_version`,
-     re-read `wp-includes/version.php`.
-   - *MariaDB*: `runtime.ensure(MariaDb, v)`, stop, update the row, start, then
-     run `mariadb-upgrade`. A downgrade across majors can leave the server
-     unable to open the datadir — on a failed start, revert the row, restart,
-     and report that clearly.
-   - *Web server*: `runtime.ensure(Apache, …)` on Linux, update the row, restart
-     the site. Both configs are already written on every start, so no stale-file
-     hazard. Windows/macOS have no Apache bundle — `list_web_servers` should
-     offer only nginx there.
-2. **UI**: "Change" buttons on the WordPress, Database and Web server rows
-   (reuse `searchSelectDialog`; note WordPress versions can be two-part like
-   `7.1`, so `isExactVersion` needs to accept those), and replace the hardcoded
-   `WP_VERSIONS` list with `list_wp_versions`.
-3. **App start-up reconcile**: call `mark_all_stopped` at launch and reap each
-   site's pid files, so the DB never claims "running" for services this run does
-   not own. (`mark_all_stopped` exists; nothing calls it yet.)
-4. **README**: document the Linux privileged-port grant, the elevation path, the
-   Apache option, and drop the "nginx only" wording.
+
+Nothing from the original list. Since it was written, the three switches, the
+engine choice, the start-up reconcile and the router fix all landed:
+
+- WordPress version change, fed by wordpress.org's live release index.
+- Database **engine and version** change — MariaDB ↔ MySQL, migrated through
+  SQL, with the old data directory kept until the new one is proven.
+- Web server change — nginx ↔ Apache (Linux; Apache has no Windows bundle yet).
+- `router.php` forces https for direct `.php` requests.
+- Start-up reconcile: stale pids reaped, statuses reset.
+- Every bundled closure re-pinned from 16.04 per `CLAUDE.md`'s golden rule.
+
+What is genuinely left:
+
+1. **Drive the switches through the GUI once.** Each piece was verified on its
+   own — MySQL initialises and starts from the bundle, a MariaDB dump restores
+   into it with all tables intact and the bundled PHP reads it back, the xenial
+   Apache serves a real site — but the orchestration in `ops` has only been
+   exercised by its unit tests, not by clicking the buttons.
+2. **Windows and 32-bit verification.** All of it is written to the golden rule
+   and none of it has been run on Windows, let alone on a 32-bit host.
+3. **Apache on Windows.** No archival URL for an httpd build is pinned, so the
+   picker offers only nginx there and says so.
 
 ### Known limits of what was built
 - Apache is Linux-only (no upstream Windows/macOS artifact is pinned) and only
   serves *sites*; the front proxy on 80/443 is still always nginx.
 - macOS cannot be granted privileged ports per binary (no file capabilities), so
-  `allow-port-bind` returns `Unsupported` there.
-- Nothing in section 3 has been exercised through the GUI yet — the elevation
-  prompt needs a person at the keyboard.
+  `allow-port-bind` returns `Unsupported` there — and no macOS runtime artifacts
+  are wired up at all.
+- The MySQL tarball is decompressed in memory during install (~450 MB peak): the
+  pure-Rust xz decoder is whole-buffer, and a streaming one would mean a liblzma
+  C build the runtime crate is deliberately free of.
+- The elevation prompt needs a person at the keyboard, so the one-time hosts
+  entry and port grant still have to be triggered from the UI or by hand.
