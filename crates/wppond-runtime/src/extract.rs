@@ -126,7 +126,11 @@ pub fn extract_tar_xz(
     let mut plain = Vec::new();
     lzma_rs::xz_decompress(&mut io::BufReader::new(file), &mut plain)
         .map_err(|e| RuntimeError::Other(format!("xz decode {}: {e}", archive.display())))?;
-    unpack_tar(tar::Archive::new(io::Cursor::new(plain)), dest, strip_prefix)
+    unpack_tar(
+        tar::Archive::new(io::Cursor::new(plain)),
+        dest,
+        strip_prefix,
+    )
 }
 
 /// Extract a `.tar.gz` into `dest`, applying `strip_prefix` and rejecting unsafe paths.

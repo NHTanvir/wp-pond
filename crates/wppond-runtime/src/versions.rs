@@ -27,14 +27,22 @@ const MARIADB_INDEX: &str = "https://archive.mariadb.org/";
 /// Oracle's archive page, which lists every MySQL release in a select element.
 const MYSQL_INDEX: &str = "https://downloads.mysql.com/archives/community/";
 
-/// Oldest MySQL offered. WordPress needs 5.7+, and the minimal tarballs this
-/// installs from only exist for 8.0 onwards.
+/// Oldest MySQL offered on a 64-bit target. The minimal tarballs this installs
+/// from begin at 8.0.
 const MYSQL_OLDEST: (u32, u32) = (8, 0);
 
-/// Oldest MariaDB offered. Older series have no `bintar-linux-systemd-x86_64`
-/// artifact, and their data directories predate what a modern `mariadb-upgrade`
-/// can migrate, so offering them would only produce sites that never start.
+/// Oldest MariaDB offered on a 64-bit target. Older series have no
+/// `bintar-linux-systemd-x86_64` artifact, and their data directories predate
+/// what a modern `mariadb-upgrade` can migrate, so offering them would only
+/// produce sites that never start.
 const MARIADB_OLDEST: (u32, u32) = (10, 4);
+
+/// Newest MariaDB with a 32-bit Windows package. `win32-packages` stops after
+/// 10.1.48, so anything above it would offer a download that does not exist.
+const MARIADB_NEWEST_WIN32: (u32, u32, u32) = (10, 1, 48);
+
+/// Newest MySQL with a 32-bit Windows package, for the same reason.
+const MYSQL_NEWEST_WIN32: (u32, u32, u32) = (5, 7, 44);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedIndex {
@@ -91,39 +99,57 @@ pub fn cached_list(
     }
 }
 
-/// Every installable MariaDB version, newest first. The same releases are
-/// published for Windows and Linux, so unlike PHP this does not vary by platform.
+/// Every installable MariaDB version for `platform`, newest first.
 ///
 /// Scraped from the upstream archive rather than pinned: the app has to be able
-/// to offer a version switch for a database that shipped after this build.
-pub fn mariadb_versions(cache_dir: &Path, ttl: Duration) -> Result<Vec<String>, RuntimeError> {
+/// to offer a version switch for a database that shipped after this build. The
+/// list is filtered per architecture because 32-bit Windows packages stop
+/// years earlier than 64-bit ones, and offering a version with no artifact
+/// would fail at download time with nothing to say about why.
+pub fn mariadb_versions(
+    platform: Platform,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
     let path = cache_dir.join("mariadb-versions.json");
     cached_list(&path, ttl, || {
         let body = download::fetch_text(MARIADB_INDEX)?;
         Ok(scrape_mariadb(&body))
     })
     .map(|mut v| {
-        // The archive goes back to series with no usable binary artifact.
-        v.retain(|s| {
-            let (maj, min, _) = parse_semver(s);
-            (maj, min) >= MARIADB_OLDEST
-        });
+        if platform == Platform::WindowsX86 {
+            v.retain(|s| parse_semver(s) <= MARIADB_NEWEST_WIN32);
+        } else {
+            // The archive goes back to series with no usable binary artifact.
+            v.retain(|s| {
+                let (maj, min, _) = parse_semver(s);
+                (maj, min) >= MARIADB_OLDEST
+            });
+        }
         v
     })
 }
 
-/// Every installable MySQL version, newest first.
-pub fn mysql_versions(cache_dir: &Path, ttl: Duration) -> Result<Vec<String>, RuntimeError> {
+/// Every installable MySQL version for `platform`, newest first.
+pub fn mysql_versions(
+    platform: Platform,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
     let path = cache_dir.join("mysql-versions.json");
     cached_list(&path, ttl, || {
         let body = download::fetch_text(MYSQL_INDEX)?;
         Ok(scrape_mysql(&body))
     })
     .map(|mut v| {
-        v.retain(|s| {
-            let (maj, min, _) = parse_semver(s);
-            (maj, min) >= MYSQL_OLDEST
-        });
+        if platform == Platform::WindowsX86 {
+            v.retain(|s| parse_semver(s) <= MYSQL_NEWEST_WIN32);
+        } else {
+            v.retain(|s| {
+                let (maj, min, _) = parse_semver(s);
+                (maj, min) >= MYSQL_OLDEST
+            });
+        }
         v
     })
 }
@@ -173,6 +199,7 @@ fn scrape_mariadb(body: &str) -> Vec<String> {
 fn cache_file(cache_dir: &Path, platform: Platform) -> PathBuf {
     let slug = match platform {
         Platform::WindowsX64 => "windows-x64",
+        Platform::WindowsX86 => "windows-x86",
         Platform::LinuxX64 => "linux-x64",
         Platform::MacArm64 => "mac-arm64",
         Platform::MacX64 => "mac-x64",
@@ -227,9 +254,15 @@ fn scrape(haystack: &str, prefix: &str, suffix: &str) -> Vec<String> {
 fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
     match platform {
         Platform::LinuxX64 => scrape(body, "php-", "-cli-linux-x86_64.tar.gz"),
-        Platform::WindowsX64 => {
+        Platform::WindowsX64 | Platform::WindowsX86 => {
+            let arch = if platform == Platform::WindowsX86 {
+                "-x86.zip"
+            } else {
+                "-x64.zip"
+            };
             // The VC/VS toolchain token varies by branch (VC11 … vs16), so match
-            // the two halves around it and keep only x64 non-thread-safe builds.
+            // the two halves around it and keep only non-thread-safe builds for
+            // the architecture asked for.
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (start, _) in body.match_indices("php-") {
@@ -246,7 +279,7 @@ fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
                 let Some(dash) = after.find('-') else {
                     continue;
                 };
-                if !after[dash..].starts_with("-x64.zip") {
+                if !after[dash..].starts_with(arch) {
                     continue;
                 }
                 if candidate.is_empty()
@@ -311,7 +344,7 @@ pub fn php_versions(
 
     let url = match platform {
         Platform::LinuxX64 => LINUX_INDEX,
-        Platform::WindowsX64 => WINDOWS_INDEX,
+        Platform::WindowsX64 | Platform::WindowsX86 => WINDOWS_INDEX,
         Platform::MacArm64 | Platform::MacX64 => {
             return Ok(Vec::new());
         }
@@ -397,7 +430,7 @@ mod tests {
             serde_json::to_string(&entry).unwrap(),
         )
         .unwrap();
-        let got = mariadb_versions(&dir, DEFAULT_TTL).unwrap();
+        let got = mariadb_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["11.8.8", "10.4.34"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -427,8 +460,56 @@ mod tests {
             serde_json::to_string(&entry).unwrap(),
         )
         .unwrap();
-        let got = mysql_versions(&dir, DEFAULT_TTL).unwrap();
+        let got = mysql_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["9.4.0", "8.0.43"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thirty_two_bit_windows_is_offered_only_what_upstream_built_for_it() {
+        let dir = std::env::temp_dir().join(format!("wppond-win32-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, versions: Vec<String>| {
+            fs::write(
+                dir.join(name),
+                serde_json::to_string(&CachedIndex {
+                    fetched_at: now_secs(),
+                    versions,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write(
+            "mariadb-versions.json",
+            vec![
+                "11.8.8".into(),
+                "10.6.21".into(),
+                "10.1.48".into(),
+                "10.0.38".into(),
+            ],
+        );
+        write(
+            "mysql-versions.json",
+            vec![
+                "9.4.0".into(),
+                "8.0.43".into(),
+                "5.7.44".into(),
+                "5.6.51".into(),
+            ],
+        );
+
+        // win32-packages stop at 10.1.48, and MySQL's at 5.7.44 — offering
+        // anything newer would be a download that 404s.
+        let mdb = mariadb_versions(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
+        assert_eq!(mdb, vec!["10.1.48", "10.0.38"]);
+        let my = mysql_versions(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
+        assert_eq!(my, vec!["5.7.44", "5.6.51"]);
+
+        // 64-bit is the other way round: the modern releases, not the ancient ones.
+        let mdb = mariadb_versions(Platform::WindowsX64, &dir, DEFAULT_TTL).unwrap();
+        assert_eq!(mdb, vec!["11.8.8", "10.6.21"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

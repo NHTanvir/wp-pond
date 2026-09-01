@@ -178,7 +178,12 @@ impl SiteRuntime {
             std::fs::remove_dir_all(&datadir)?;
         }
         std::fs::create_dir_all(&datadir)?;
-        let conf = self.spec.site_root.join("conf").join("mariadb").join("my.cnf");
+        let conf = self
+            .spec
+            .site_root
+            .join("conf")
+            .join("mariadb")
+            .join("my.cnf");
 
         let mut cmd = tokio::process::Command::new(&bins.db_install);
         if is_mysql(&self.spec.db_engine) {

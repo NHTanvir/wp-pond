@@ -56,6 +56,9 @@ impl Paths {
     pub fn mariadb_dir(&self, ver: &str) -> PathBuf {
         self.runtimes_dir().join("mariadb").join(ver)
     }
+    pub fn mysql_dir(&self, ver: &str) -> PathBuf {
+        self.runtimes_dir().join("mysql").join(ver)
+    }
     pub fn nginx_dir(&self, ver: &str) -> PathBuf {
         self.runtimes_dir().join("nginx").join(ver)
     }

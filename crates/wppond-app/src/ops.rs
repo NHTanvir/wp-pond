@@ -469,7 +469,7 @@ fn provisioner_for(
         layout.bin,
         wp_phar,
         state.paths.downloads_dir(),
-        state.paths.mariadb_dir(&site.db_version).join("bin"),
+        db_dir(state, site).join("bin"),
     )
     .with_php_lib_path(layout.lib_path)
     .with_legacy_support(
@@ -565,15 +565,30 @@ fn php_layout(state: &AppState, site: &Site) -> wppond_runtime::debbundle::PhpLa
 
 fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     let php = state.paths.php_dir(&site.php_version);
-    let mariadb = state.paths.mariadb_dir(&site.db_version);
+    let db = db_dir(state, site);
     let nginx = state.paths.nginx_dir(&state.config.default_nginx);
     let layout = php_layout(state, site);
-    let mut bins = Binaries::resolve(&php, &mariadb, &nginx);
+    let mut bins = Binaries::resolve(&php, &db, &site.db_engine, &nginx);
     bins.php_cgi = layout.bin;
     bins.php_lib_path = layout.lib_path;
     bins.php_fcgi = layout.fcgi;
     bins.apache = apache_bins(state);
+    // MySQL travels with the library its Linux build links against, and finds
+    // its own under lib/private.
+    if wppond_services::is_mysql(&site.db_engine) {
+        bins.db_lib_path = Some(wppond_runtime::mysqlbundle::library_path(&db));
+    }
     bins
+}
+
+/// Where this site's database server is installed. The two engines are cached
+/// under separate roots, since their version numbers overlap.
+fn db_dir(state: &AppState, site: &Site) -> std::path::PathBuf {
+    if wppond_services::is_mysql(&site.db_engine) {
+        state.paths.mysql_dir(&site.db_version)
+    } else {
+        state.paths.mariadb_dir(&site.db_version)
+    }
 }
 
 /// The installed Apache bundle, if there is one.
@@ -610,6 +625,7 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         http_port: site.http_port,
         mariadb_port: site.http_port.wrapping_add(2000),
         php_port: site.http_port.wrapping_add(1000),
+        db_engine: site.db_engine.clone(),
         php_ext_dir: php_layout(state, site).ext_dir,
         php_fastcgi: php_layout(state, site).fcgi.is_some(),
         web_server: site.web_server.clone(),

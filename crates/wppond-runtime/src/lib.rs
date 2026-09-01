@@ -9,6 +9,7 @@ pub mod archive;
 pub mod debbundle;
 pub mod download;
 pub mod extract;
+pub mod mysqlbundle;
 pub mod resolver;
 pub mod verify;
 pub mod versions;
@@ -37,6 +38,10 @@ pub enum Tool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
     WindowsX64,
+    /// 32-bit Windows. Supported, and not interchangeable with x64: upstream
+    /// stopped publishing `win32` builds of the database servers years ago, so
+    /// which versions exist depends on this.
+    WindowsX86,
     MacArm64,
     MacX64,
     LinuxX64,
@@ -45,9 +50,13 @@ pub enum Platform {
 impl Platform {
     /// The platform this build is running on.
     pub fn current() -> Self {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         {
             Self::WindowsX64
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86"))]
+        {
+            Self::WindowsX86
         }
         #[cfg(target_os = "linux")]
         {
@@ -66,9 +75,14 @@ impl Platform {
     /// Executable file extension for this platform (`.exe` on Windows, empty elsewhere).
     pub fn exe_suffix(self) -> &'static str {
         match self {
-            Self::WindowsX64 => ".exe",
+            Self::WindowsX64 | Self::WindowsX86 => ".exe",
             _ => "",
         }
+    }
+
+    /// Whether this is a Windows target of either width.
+    pub fn is_windows(self) -> bool {
+        matches!(self, Self::WindowsX64 | Self::WindowsX86)
     }
 }
 
@@ -415,6 +429,13 @@ fn dynamic_mariadb_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
             Some(format!("mariadb-{version}-winx64/")),
             "bin/mariadbd.exe".to_string(),
         ),
+        // win32 packages stop at 10.1.48, where the server is still `mysqld`.
+        Platform::WindowsX86 => (
+            format!("https://archive.mariadb.org/mariadb-{version}/win32-packages/mariadb-{version}-win32.zip"),
+            ArchiveKind::Zip,
+            Some(format!("mariadb-{version}-win32/")),
+            "bin/mysqld.exe".to_string(),
+        ),
         Platform::MacArm64 | Platform::MacX64 => return None,
     };
     Some(ToolSpec {
@@ -434,25 +455,37 @@ fn dynamic_mariadb_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
 /// Build a download spec for any MySQL version.
 ///
 /// Oracle keeps every release under one archive path, so a version the user
-/// picks resolves without the manifest knowing it. The **minimal** server
-/// tarball is used deliberately: the full Linux distribution is ~900 MB, almost
-/// all of it debug symbols and the test suite, while the minimal one is ~66 MB
-/// and carries the server and client programs a site needs.
+/// picks resolves without the manifest knowing it. Two choices matter:
+///
+/// - the **minimal** tarball, because the full Linux distribution is ~900 MB of
+///   which almost all is debug symbols and the test suite, against ~66 MB that
+///   carries the server and client programs a site needs;
+/// - the **glibc2.17** build, not glibc2.28. It is the lowest baseline Oracle
+///   publishes, so it loads on Ubuntu 16.04 as well as on 26.04 — and for 8.0 it
+///   is the only Linux build there is.
 fn dynamic_mysql_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
     let mut it = version.split('.');
     let series = format!("{}.{}", it.next()?, it.next()?);
     let base = format!("https://cdn.mysql.com/archives/mysql-{series}");
     let (file, kind, dir, exe_rel) = match platform {
         Platform::LinuxX64 => (
-            format!("mysql-{version}-linux-glibc2.28-x86_64-minimal.tar.xz"),
+            format!("mysql-{version}-linux-glibc2.17-x86_64-minimal.tar.xz"),
             ArchiveKind::TarXz,
-            format!("mysql-{version}-linux-glibc2.28-x86_64-minimal/"),
+            format!("mysql-{version}-linux-glibc2.17-x86_64-minimal/"),
             "bin/mysqld".to_string(),
         ),
         Platform::WindowsX64 => (
             format!("mysql-{version}-winx64.zip"),
             ArchiveKind::Zip,
             format!("mysql-{version}-winx64/"),
+            "bin/mysqld.exe".to_string(),
+        ),
+        // No 32-bit build exists after 5.7.44; the version list is filtered so a
+        // user is never offered one that would 404.
+        Platform::WindowsX86 => (
+            format!("mysql-{version}-win32.zip"),
+            ArchiveKind::Zip,
+            format!("mysql-{version}-win32/"),
             "bin/mysqld.exe".to_string(),
         ),
         Platform::MacArm64 | Platform::MacX64 => return None,
@@ -523,11 +556,20 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
         });
     }
 
-    if tool != Tool::Php || platform != Platform::WindowsX64 {
+    if !platform.is_windows() {
         return None;
     }
+    let arch = if platform == Platform::WindowsX86 {
+        "x86"
+    } else {
+        "x64"
+    };
 
     let url = if major >= 8 {
+        // static-php-cli publishes 64-bit Windows builds only.
+        if platform == Platform::WindowsX86 {
+            return None;
+        }
         format!(
             "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
         )
@@ -539,7 +581,7 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
             (7, _) => "VC14", // 7.0, 7.1
             _ => "VC11",      // 5.x
         };
-        format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-x64.zip")
+        format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-{arch}.zip")
     };
 
     Some(ToolSpec {
@@ -798,6 +840,12 @@ impl RuntimeManager {
             let _ = fs::remove_file(&tmp_archive);
             path
         };
+        // MySQL's Linux build needs a library that is a package, not part of any
+        // base system, so it travels with the server.
+        if tool == Tool::MySql && mysqlbundle::needs_extras(platform) {
+            let install_dir = self.resolver.install_dir(tool, ver);
+            mysqlbundle::install_extras(&install_dir, &self.resolver.runtimes_dir().join(".tmp"))?;
+        }
         // For windows.php.net PHP (5.x/7.x), write a php.ini enabling database
         // extensions if one does not already exist. static-php.dev builds (8.x)
         // compile all extensions in statically and have no ext/ directory.
@@ -930,20 +978,27 @@ mod tests {
         let spec = dynamic_spec(Tool::MySql, "8.4.6", Platform::LinuxX64).expect("linux spec");
         assert_eq!(
             spec.url,
-            "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.6-linux-glibc2.28-x86_64-minimal.tar.xz"
+            "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.6-linux-glibc2.17-x86_64-minimal.tar.xz"
         );
         // The full tarball is ~900 MB and mostly debug symbols.
         assert!(spec.url.contains("-minimal."), "{}", spec.url);
+        // glibc2.17 is the lowest baseline Oracle publishes, so it loads on
+        // 16.04 as well as on the newest release; glibc2.28 would not.
+        assert!(spec.url.contains("glibc2.17"), "{}", spec.url);
         assert_eq!(spec.kind, ArchiveKind::TarXz);
         assert_eq!(spec.exe_rel, "bin/mysqld");
         assert_eq!(
             spec.strip_prefix.as_deref(),
-            Some("mysql-8.4.6-linux-glibc2.28-x86_64-minimal/")
+            Some("mysql-8.4.6-linux-glibc2.17-x86_64-minimal/")
         );
 
         let win = dynamic_spec(Tool::MySql, "9.4.0", Platform::WindowsX64).expect("win spec");
         assert!(win.url.ends_with("mysql-9.4.0-winx64.zip"), "{}", win.url);
         assert_eq!(win.exe_rel, "bin/mysqld.exe");
+
+        // 32-bit Windows has its own package name, and only for old releases.
+        let x86 = dynamic_spec(Tool::MySql, "5.7.44", Platform::WindowsX86).expect("x86 spec");
+        assert!(x86.url.ends_with("mysql-5.7.44-win32.zip"), "{}", x86.url);
     }
 
     #[test]

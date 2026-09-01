@@ -244,6 +244,7 @@ async fn cmd_create(
     let mut bins = Binaries::resolve(
         &paths.php_dir(php),
         &mariadb_base,
+        "mariadb",
         &paths.nginx_dir(&cfg.default_nginx),
     );
     bins.php_cgi = php_layout.bin.clone();
@@ -254,6 +255,9 @@ async fn cmd_create(
         domain: domain.clone(),
         site_root: paths.site_dir(name),
         php_version: php.to_string(),
+        // The headless path always creates MariaDB sites; the engine is chosen
+        // per site in the app.
+        db_engine: "mariadb".into(),
         db_version: cfg.default_mariadb.clone(),
         db_name: name.to_string(),
         db_user: "wp".into(),
