@@ -320,10 +320,42 @@ fn open_terminal_at(dir: &std::path::Path) -> Result<(), CmdError> {
     )))
 }
 
+/// Bring the store back in line with reality at start-up.
+///
+/// The supervisor's registry lives in memory, so this run owns no processes no
+/// matter what the last one left behind. A row still claiming "running" makes
+/// the UI offer Stop, which reaches nothing, and any service the previous run
+/// left holding a port would make the next start fail — so each site's recorded
+/// pids are reaped and every status is reset.
+fn reconcile_on_start(state: &AppState) {
+    let sites = match wppond_store::repo::sites::list_sites(&state.db) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("could not read sites at start-up: {e}");
+            return;
+        }
+    };
+    for site in &sites {
+        let run = state.paths.site_dir(&site.name).join("run");
+        for kind in ["nginx", "apache", "php", "mariadb"] {
+            let pid_file = run.join(format!("{kind}.pid"));
+            if pid_file.exists() {
+                tauri::async_runtime::block_on(wppond_supervisor::reap_stale(&pid_file));
+            }
+        }
+    }
+    match wppond_store::repo::sites::mark_all_stopped(&state.db) {
+        Ok(n) if n > 0 => tracing::info!(sites = n, "reset stale running status at start-up"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("could not reset site status: {e}"),
+    }
+}
+
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
     tracing::info!(data = %state.paths.data_dir().display(), "WP Pond starting");
+    reconcile_on_start(&state);
     let handle: AppStateHandle = Arc::new(Mutex::new(state));
 
     tauri::Builder::default()
