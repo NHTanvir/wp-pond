@@ -7,8 +7,10 @@ dependency closure once, pin every URL, and extract the set into a single prefix
 that runs against its own libraries. Nothing on the user's machine is touched
 and no apt index is fetched at install time.
 
-Packages come from Ubuntu 22.04 (jammy) for the same reason the PHP bundle does:
-its glibc-linked libraries are old enough to keep working on 22.04 through 26.04+.
+Packages come from Ubuntu 16.04 (xenial), the oldest supported target. glibc is
+forward compatible and not backward compatible, so a closure pinned from a newer
+release simply will not load on an older one — taking them from the release this
+script happens to be run on would silently cap support at that release.
 
 Usage:  python3 scripts/gen-apache-linux-manifest.py > dist/manifests/apache-linux-deb.json
 """
@@ -21,19 +23,21 @@ import urllib.request
 
 UBUNTU = "http://archive.ubuntu.com/ubuntu/"
 INDEXES = [
-    f"{UBUNTU}dists/jammy/main/binary-amd64/Packages.gz",
-    f"{UBUNTU}dists/jammy-updates/main/binary-amd64/Packages.gz",
+    f"{UBUNTU}dists/xenial/main/binary-amd64/Packages.gz",
+    f"{UBUNTU}dists/xenial-updates/main/binary-amd64/Packages.gz",
+    f"{UBUNTU}dists/xenial-security/main/binary-amd64/Packages.gz",
 ]
 
-# apache2 pulls in the server, its modules, and the shared config tree;
-# media-types carries /etc/mime.types, which httpd refuses to start without.
-ROOTS = ["apache2", "apache2-bin", "apache2-data", "media-types"]
+# apache2 pulls in the server, its modules, and the shared config tree.
+# /etc/mime.types, which httpd refuses to start without, comes from
+# mime-support on 16.04 (renamed media-types in later releases).
+ROOTS = ["apache2", "apache2-bin", "apache2-data", "mime-support"]
 
 # Provided by any host new enough to run this; bundling them would fight the
 # system loader (or, for glibc, simply not work).
 SKIP = {
     "libc6", "libgcc-s1", "libstdc++6", "zlib1g", "debconf", "ucf", "dpkg",
-    "base-files", "libcrypt1", "libgcc1", "multiarch-support", "mime-support",
+    "base-files", "libcrypt1", "libgcc1", "multiarch-support",
     "sensible-utils", "lsb-base", "adduser", "passwd", "init-system-helpers",
     "systemd", "tzdata", "ca-certificates", "openssl", "perl", "perl-base",
     "perl-modules", "debianutils", "coreutils", "libc-bin", "procps",

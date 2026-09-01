@@ -87,9 +87,21 @@ mod tests {
         assert!(b.debs.len() > 20, "only {} debs", b.debs.len());
         assert!(b.debs.iter().all(|u| u.ends_with(".deb")));
         // httpd aborts at startup without a MIME map, so it must be bundled.
+        // The package is mime-support on 16.04, which the closure is pinned
+        // from; later releases renamed it media-types.
         assert!(
-            b.debs.iter().any(|u| u.contains("media-types")),
+            b.debs
+                .iter()
+                .any(|u| u.contains("mime-support") || u.contains("media-types")),
             "the mime.types package is missing"
+        );
+        // Pinned from the oldest supported target, not from whatever release the
+        // generator was last run on.
+        assert!(
+            b.debs
+                .iter()
+                .all(|u| u.starts_with("http://archive.ubuntu.com/")),
+            "every package must come from the Ubuntu archive"
         );
     }
 
