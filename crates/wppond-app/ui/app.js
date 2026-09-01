@@ -366,8 +366,12 @@ function renderAccess() {
   const banner = $('accessBanner');
   if (!sel) { banner.hidden = true; return; }
   const a = accessById[sel.id];
-  // Warnings returned by create/start are shown until the next probe replaces them.
-  const messages = (a && !a.ok) ? a.messages : (sel.warnings || []);
+  // A probe supersedes whatever create/start reported: those warnings describe
+  // the moment the site was made, and acting on them (or simply starting the
+  // site) is what makes them untrue. Falling back to them when the probe says
+  // "ok" left a working site showing "will not load yet" indefinitely.
+  const messages = a ? (a.ok ? [] : a.messages) : (sel.warnings || []);
+  if (a && a.ok) sel.warnings = [];
   if (!messages.length) { banner.hidden = true; return; }
   $('accessTitle').textContent = 'https://' + sel.domain + ' will not load yet';
   $('accessList').innerHTML = messages.map((m) => '<li>' + esc(m) + '</li>').join('');
@@ -433,7 +437,24 @@ $('toggleBtn').addEventListener('click', async () => {
 // ── Quick actions ──
 $('openSiteBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
 $('dvDomain').addEventListener('click', (e) => { e.preventDefault(); if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
-$('wpAdminBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.adminUrl }).catch(() => {}); });
+// One-click admin: mint a single-use login link and open that instead of the
+// login form. Falls back to /wp-admin, which is no worse than before, when the
+// site's PHP is too old for WP-CLI or the site has no administrator.
+$('wpAdminBtn').addEventListener('click', async () => {
+  if (!sel) return;
+  const btn = $('wpAdminBtn');
+  btn.disabled = true;
+  try {
+    const url = await invoke('wp_admin_login', { id: sel.id });
+    await call('open_url', { url });
+  } catch (e) {
+    console.warn('one-click login unavailable, opening the login form:', e);
+    toast('Opening the login form — ' + errMsg(e));
+    try { await call('open_url', { url: sel.adminUrl }); } catch (_) {}
+  } finally {
+    btn.disabled = false;
+  }
+});
 $('folderBtn').addEventListener('click', () => { if (sel) call('open_folder', { id: sel.id }).catch(() => {}); });
 $('shellBtn').addEventListener('click', () => { if (sel) call('open_shell', { id: sel.id }).catch(() => {}); });
 
