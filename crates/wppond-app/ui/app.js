@@ -9,10 +9,12 @@ const PHP_VERSIONS_FALLBACK = [
   '8.0.30', '7.4.33', '7.3.33', '7.2.34', '7.1.33', '7.0.33', '5.6.40',
 ];
 let PHP_VERSIONS = PHP_VERSIONS_FALLBACK.slice();
-const WP_VERSIONS = [
-  'latest', '6.8.1', '6.7.2', '6.6.2', '6.5.5', '6.4.3',
+// Fallback only, same as PHP: the real list comes from wordpress.org at startup.
+const WP_VERSIONS_FALLBACK = [
+  'latest', '6.8.2', '6.7.2', '6.6.2', '6.5.5', '6.4.3',
   '6.3.4', '6.0.9', '5.9.10', '5.8.10', '5.6.14', '5.0.21', '4.9.26',
 ];
+let WP_VERSIONS = WP_VERSIONS_FALLBACK.slice();
 
 // ── State ──
 let sites = [];
@@ -99,6 +101,9 @@ function promptDialog(title, label, value, okLabel) {
 // typed even if it is absent from the index — provisioning builds the download
 // URL from the string, so unlisted versions still resolve.
 const isExactVersion = (v) => /^\d+\.\d+\.\d+$/.test(v.trim());
+// WordPress numbers a first release without a patch component ("7.1", then
+// "7.1.1"), so its picker must accept two parts as complete.
+const isWpVersion = (v) => /^\d+\.\d+(\.\d+){0,2}$/.test(v.trim());
 
 function matchVersions(list, query) {
   const q = query.trim();
@@ -192,6 +197,16 @@ function attachCombo(input, listEl, getOptions, opts) {
 
 // Pull the real version index from the engine. Non-fatal: on failure the
 // hardcoded fallback stays in place.
+async function loadWpVersions() {
+  try {
+    const list = await invoke('list_wp_versions');
+    if (Array.isArray(list) && list.length) WP_VERSIONS = list;
+  } catch (e) {
+    console.warn('WordPress version index unavailable, using fallback list:', e);
+  }
+  // The create form is populated from this list when it opens.
+}
+
 async function loadPhpVersions() {
   try {
     const list = await invoke('list_php_versions');
@@ -206,7 +221,8 @@ async function loadPhpVersions() {
   }
 }
 
-function searchSelectDialog(title, label, getOptions, current, okLabel, hint) {
+function searchSelectDialog(title, label, getOptions, current, okLabel, hint, isComplete) {
+  const complete = isComplete || isExactVersion;
   return new Promise((resolve) => {
     dlgResolve = resolve;
     $('dlg-title').textContent = title;
@@ -222,13 +238,13 @@ function searchSelectDialog(title, label, getOptions, current, okLabel, hint) {
     ok.textContent = okLabel || 'Apply';
     ok.className = 'btn btn-primary';
     const sync = () => {
-      // Only a full x.y.z can be provisioned, so a partial filter must not apply.
-      ok.disabled = !isExactVersion(input.value);
+      // A partial filter ("8.1") is not a version, so it must not be applied.
+      ok.disabled = !complete(input.value);
     };
     attachCombo(input, $('dlg-combo-list'), getOptions, { onPick: sync });
     sync();
     ok.onclick = () => {
-      if (isExactVersion(input.value)) closeDialog(input.value.trim());
+      if (complete(input.value)) closeDialog(input.value.trim());
     };
     dlg.classList.add('show');
     setTimeout(() => input.focus(), 30);
@@ -453,6 +469,29 @@ async function changePhp() {
 }
 $('ovChangePhp').addEventListener('click', changePhp);
 
+// ── WordPress version change ──
+async function changeWp() {
+  if (!sel) return;
+  const current = (sel.wpVersion && sel.wpVersion !== '—') ? sel.wpVersion : '';
+  const v = await searchSelectDialog(
+    'Change WordPress version',
+    'WordPress version for ' + sel.name,
+    () => WP_VERSIONS,
+    current,
+    'Switch',
+    WP_VERSIONS.length + ' releases available — type to filter (e.g. 6.8)',
+    isWpVersion
+  );
+  if (!v || v === current) return;
+  toast('Moving to WordPress ' + v + '… this replaces core and migrates the database');
+  try {
+    const updated = await call('change_wp_version', { id: sel.id, version: v });
+    patchSite(updated);
+    toast('Now running WordPress ' + updated.wpVersion, 'ok');
+  } catch (_) {}
+}
+$('ovChangeWp').addEventListener('click', changeWp);
+
 // ── SSL trust ──
 $('ovTrustBtn').addEventListener('click', async () => {
   const ok = await confirmDialog('Trust local certificate',
@@ -538,7 +577,9 @@ const createModal = $('createModal');
 function openCreate() {
   // populate version selects
   $('f-php').value = PHP_VERSIONS[0] || '8.5.5';
-  $('f-wp').innerHTML = WP_VERSIONS.map((v) => '<option value="' + v + '">' + (v === 'latest' ? 'Latest' : v) + '</option>').join('');
+  // "Latest" first, then every release newest-first.
+  const wpOpts = WP_VERSIONS[0] === 'latest' ? WP_VERSIONS : ['latest'].concat(WP_VERSIONS);
+  $('f-wp').innerHTML = wpOpts.map((v) => '<option value="' + esc(v) + '">' + (v === 'latest' ? 'Latest' : esc(v)) + '</option>').join('');
   createModal.classList.add('show');
   setTimeout(() => $('f-name').focus(), 30);
 }
@@ -610,4 +651,5 @@ async function refresh() {
 }
 attachCombo($('f-php'), $('f-php-list'), () => PHP_VERSIONS);
 loadPhpVersions();
+loadWpVersions();
 refresh();

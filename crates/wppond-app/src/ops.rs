@@ -429,6 +429,30 @@ fn resolve_wp_version(state: &AppState, requested: &str) -> String {
     .unwrap_or_else(|| wppond_provision::WP_PINNED_LATEST.to_string())
 }
 
+/// The provisioning spec for a site that already exists.
+///
+/// The admin fields are only read when installing WordPress for the first time;
+/// for anything done to an existing install they are ignored, so they are left
+/// empty rather than carrying stale credentials around.
+fn provision_spec(state: &AppState, site: &Site, wp_version: &str) -> wppond_provision::SiteSpec {
+    wppond_provision::SiteSpec {
+        slug: site.name.clone(),
+        url: format!("https://{}", site.domain),
+        site_path: state.paths.site_app(&site.name),
+        wp_version: wp_version.to_string(),
+        locale: None,
+        db_name: site.db_name.clone(),
+        db_user: "wp".into(),
+        db_pass: "wp".into(),
+        db_host: format!("127.0.0.1:{}", site.http_port.wrapping_add(2000)),
+        db_prefix: "wp_".into(),
+        admin_user: String::new(),
+        admin_password: String::new(),
+        admin_email: String::new(),
+        title: String::new(),
+    }
+}
+
 /// A provisioner bound to one site's PHP, WP-CLI and database.
 fn provisioner_for(
     state: &AppState,
@@ -627,9 +651,75 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
 
     let final_site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
-    let mut dto = SiteDto::from(&final_site);
-    dto.wp_version = read_wp_version(&state.paths.site_app(&final_site.name));
-    Ok(dto)
+    Ok(dto_for(state, &final_site))
+}
+
+/// Every WordPress release, newest first.
+///
+/// Blocking network work, so it runs on the blocking pool. A failure is not
+/// fatal: the frontend keeps its built-in list so the picker is never empty.
+pub async fn list_wp_versions(state: &AppState) -> Result<Vec<String>, CmdError> {
+    let cache_dir = state.paths.cache_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        wppond_provision::versions::wordpress_versions(
+            &cache_dir,
+            wppond_runtime::versions::DEFAULT_TTL,
+        )
+    })
+    .await
+    .map_err(|e| CmdError::Internal(e.to_string()))?
+    .map_err(CmdError::from)
+}
+
+/// Move a site to another WordPress release, in either direction.
+///
+/// Core files are replaced and the database schema migrated, and the migration
+/// needs the site's MariaDB reachable — so a stopped site is started for the
+/// duration and left the way it was found.
+pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let wp_version = resolve_wp_version(state, version);
+    if wp_version.is_empty() {
+        return Err(CmdError::Validation("no WordPress version given".into()));
+    }
+
+    // Fetch the release before touching a working install: a version that does
+    // not exist upstream should fail with nothing changed.
+    let core_cache = precache_wordpress(&wp_version)?;
+    let wp_phar = state.runtime.ensure(
+        wppond_runtime::Tool::WpCli,
+        "2.12.0",
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+
+    let was_running = site.status == SiteStatus::Running;
+    if !was_running {
+        start_site(state, id).await?;
+    }
+
+    let prov = provisioner_for(state, &site, wp_phar, &wp_version, &core_cache);
+    let result = prov
+        .change_core_version(&provision_spec(state, &site, &wp_version))
+        .await;
+
+    if !was_running {
+        // Leave the site as it was found.
+        let _ = stop_site(state, id).await;
+    }
+    result?;
+
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    Ok(dto_for(state, &updated))
+}
+
+/// A DTO with the fields that are read from disk rather than the store.
+fn dto_for(state: &AppState, site: &Site) -> SiteDto {
+    let mut dto = SiteDto::from(site);
+    dto.wp_version = read_wp_version(&state.paths.site_app(&site.name));
+    dto
 }
 
 /// Install the local CA into the system trust store via the privileged helper.

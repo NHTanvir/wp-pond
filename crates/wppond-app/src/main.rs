@@ -157,6 +157,24 @@ async fn change_php_version(
 }
 
 #[tauri::command]
+async fn list_wp_versions(
+    state: tauri::State<'_, AppStateHandle>,
+) -> Result<Vec<String>, CmdError> {
+    let s = state.lock().await;
+    ops::list_wp_versions(&s).await
+}
+
+#[tauri::command]
+async fn change_wp_version(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    version: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::change_wp_version(&s, id, &version).await
+}
+
+#[tauri::command]
 async fn site_access(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
@@ -296,6 +314,8 @@ fn main() {
             stop_mailpit,
             enable_adminer,
             change_php_version,
+            list_wp_versions,
+            change_wp_version,
             site_access,
             fix_site_access,
             trust_ssl,
