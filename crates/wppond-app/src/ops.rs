@@ -722,6 +722,134 @@ fn dto_for(state: &AppState, site: &Site) -> SiteDto {
     dto
 }
 
+/// Every installable MariaDB version, newest first.
+pub async fn list_mariadb_versions(state: &AppState) -> Result<Vec<String>, CmdError> {
+    let cache_dir = state.paths.cache_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        wppond_runtime::versions::mariadb_versions(
+            &cache_dir,
+            wppond_runtime::versions::DEFAULT_TTL,
+        )
+    })
+    .await
+    .map_err(|e| CmdError::Internal(e.to_string()))?
+    .map_err(CmdError::from)
+}
+
+/// Bring the site's data directory up to date for the server now running it.
+///
+/// A datadir written by one MariaDB series has system tables the next one does
+/// not expect; skipping this leaves the server up but warning on every
+/// connection. Failure is reported, not fatal — the site still serves.
+async fn run_mariadb_upgrade(state: &AppState, site: &Site) -> Result<(), String> {
+    let dir = state.paths.mariadb_dir(&site.db_version);
+    let exe = wppond_services::mariadb_tool(&dir, &["mariadb-upgrade", "mysql_upgrade"]);
+    if !exe.exists() {
+        return Err(format!("{} is missing", exe.display()));
+    }
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.args([
+        "--host=127.0.0.1".to_string(),
+        format!("--port={}", site.http_port.wrapping_add(2000)),
+        "--user=root".to_string(),
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Change the MariaDB version a site runs on.
+///
+/// Downgrades are allowed but can fail, and they fail late: a data directory
+/// written by a newer server is not always readable by an older one, and that
+/// only shows up when the server refuses to start. So a failed start rolls the
+/// site back to the version it had and says why, rather than leaving a site that
+/// cannot be started at all.
+pub async fn change_db_version(state: &AppState, id: i64, version: &str) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let new_ver = version.trim().to_string();
+    if new_ver.split('.').count() != 3 || !new_ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(CmdError::Validation(format!(
+            "{new_ver} is not a MariaDB version"
+        )));
+    }
+    if new_ver == site.db_version {
+        return Ok(dto_for(state, &site));
+    }
+
+    // Acquire the server before stopping anything.
+    state.runtime.ensure(
+        wppond_runtime::Tool::MariaDb,
+        &new_ver,
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+
+    let was_running = site.status == SiteStatus::Running;
+    let rt = SiteRuntime::new(build_site_spec(state, &site));
+    rt.stop(&state.supervisor).await?;
+    repo::sites::update_db_version(&state.db, id, &new_ver)?;
+
+    // The new server has to come up at least once, whether or not the site was
+    // running: that is what proves the data directory is usable, and what the
+    // upgrade step needs.
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let bins = resolve_binaries(state, &updated);
+    let start = SiteRuntime::new(build_site_spec(state, &updated))
+        .start(&state.supervisor, &bins)
+        .await;
+
+    if let Err(e) = start {
+        // Roll back to a version that is known to work with this datadir.
+        repo::sites::update_db_version(&state.db, id, &site.db_version)?;
+        let _ = SiteRuntime::new(build_site_spec(state, &site))
+            .stop(&state.supervisor)
+            .await;
+        if was_running {
+            let restored = repo::sites::get_site(&state.db, id)?
+                .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+            let bins = resolve_binaries(state, &restored);
+            let _ = SiteRuntime::new(build_site_spec(state, &restored))
+                .start(&state.supervisor, &bins)
+                .await;
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+        } else {
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
+        }
+        return Err(CmdError::Service(format!(
+            "MariaDB {new_ver} could not open this site's data directory, so the site was \
+             left on {}. A data directory can usually be moved to a newer MariaDB but not \
+             back to an older one. ({e})",
+            site.db_version
+        )));
+    }
+
+    repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+    let mut warnings = Vec::new();
+    if let Err(e) = run_mariadb_upgrade(state, &updated).await {
+        warnings.push(format!("mariadb-upgrade reported: {e}"));
+    }
+
+    if !was_running {
+        let _ = stop_site(state, id).await;
+    } else {
+        warnings.extend(access::ensure(state, &updated).await);
+    }
+
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
 /// Install the local CA into the system trust store via the privileged helper.
 pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
     access::trust_ca(state).await
