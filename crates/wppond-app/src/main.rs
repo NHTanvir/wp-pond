@@ -175,24 +175,6 @@ async fn change_wp_version(
 }
 
 #[tauri::command]
-async fn list_mariadb_versions(
-    state: tauri::State<'_, AppStateHandle>,
-) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
-    ops::list_mariadb_versions(&s).await
-}
-
-#[tauri::command]
-async fn change_db_version(
-    state: tauri::State<'_, AppStateHandle>,
-    id: i64,
-    version: String,
-) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
-    ops::change_db_version(&s, id, &version).await
-}
-
-#[tauri::command]
 async fn list_web_servers(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<ops::WebServerOption>, CmdError> {
@@ -352,8 +334,6 @@ fn main() {
             change_php_version,
             list_wp_versions,
             change_wp_version,
-            list_mariadb_versions,
-            change_db_version,
             list_web_servers,
             change_web_server,
             site_access,

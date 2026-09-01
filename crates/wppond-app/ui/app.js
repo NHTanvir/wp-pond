@@ -493,40 +493,6 @@ async function changeWp() {
 }
 $('ovChangeWp').addEventListener('click', changeWp);
 
-// ── MariaDB version change ──
-// The list is fetched on demand: unlike PHP and WordPress it is only ever
-// needed by this dialog, so there is no reason to pull it at startup.
-let MARIADB_VERSIONS = [];
-async function changeDb() {
-  if (!sel) return;
-  if (!MARIADB_VERSIONS.length) {
-    try {
-      const list = await invoke('list_mariadb_versions');
-      if (Array.isArray(list)) MARIADB_VERSIONS = list;
-    } catch (e) {
-      console.warn('MariaDB version index unavailable:', e);
-    }
-  }
-  if (!MARIADB_VERSIONS.length) MARIADB_VERSIONS = [sel.dbVersion || '11.8.8'];
-  const v = await searchSelectDialog(
-    'Change MariaDB version',
-    'MariaDB version for ' + sel.name,
-    () => MARIADB_VERSIONS,
-    sel.dbVersion,
-    'Switch',
-    MARIADB_VERSIONS.length + ' versions available — a downgrade may fail, since a data ' +
-      'directory cannot always be moved back to an older server'
-  );
-  if (!v || v === sel.dbVersion) return;
-  toast('Switching to MariaDB ' + v + '…');
-  try {
-    const updated = await call('change_db_version', { id: sel.id, version: v });
-    patchSite(updated);
-    toast('Now running MariaDB ' + updated.dbVersion, 'ok');
-  } catch (_) { await refresh(); }
-}
-$('ovChangeDb').addEventListener('click', changeDb);
-
 // ── Web server change ──
 async function changeWebServer() {
   if (!sel) return;
