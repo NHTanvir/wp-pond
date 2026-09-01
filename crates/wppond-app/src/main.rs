@@ -175,6 +175,31 @@ async fn change_wp_version(
 }
 
 #[tauri::command]
+async fn list_db_engines() -> Result<Vec<ops::DbEngineOption>, CmdError> {
+    Ok(ops::list_db_engines())
+}
+
+#[tauri::command]
+async fn list_db_versions(
+    state: tauri::State<'_, AppStateHandle>,
+    engine: String,
+) -> Result<Vec<String>, CmdError> {
+    let s = state.lock().await;
+    ops::list_db_versions(&s, &engine).await
+}
+
+#[tauri::command]
+async fn change_database(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    engine: String,
+    version: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.lock().await;
+    ops::change_database(&s, id, &engine, &version).await
+}
+
+#[tauri::command]
 async fn list_web_servers(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<ops::WebServerOption>, CmdError> {
@@ -334,6 +359,9 @@ fn main() {
             change_php_version,
             list_wp_versions,
             change_wp_version,
+            list_db_engines,
+            list_db_versions,
+            change_database,
             list_web_servers,
             change_web_server,
             site_access,

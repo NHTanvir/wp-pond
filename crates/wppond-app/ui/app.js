@@ -343,7 +343,7 @@ function renderDetail() {
   $('ov-domain').textContent = s.domain;
   $('ov-php').textContent = 'PHP ' + s.phpVersion;
   $('ov-web').textContent = s.webServer === 'apache' ? 'Apache' : 'nginx';
-  $('ov-db').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+  $('ov-db').textContent = dbLabel(s);
   $('ov-wp').textContent = (s.wpVersion && s.wpVersion !== '—') ? ('WordPress ' + s.wpVersion) : '—';
 
   const xd = !!s.xdebugEnabled;
@@ -352,9 +352,13 @@ function renderDetail() {
   $('ov-xdebug-label').textContent = xd ? 'On' : 'Off';
 
   $('db-name').textContent = s.name;
-  $('db-ver').textContent = 'MariaDB ' + (s.dbVersion || '11.8.8');
+  $('db-ver').textContent = dbLabel(s);
 
   renderAccess();
+}
+
+function dbLabel(s) {
+  return (s.dbEngine === 'mysql' ? 'MySQL ' : 'MariaDB ') + (s.dbVersion || '');
 }
 
 // ── Reachability banner ────────────────────────────────────────────────────
@@ -527,6 +531,90 @@ async function changeWebServer() {
   } catch (_) { await refresh(); }
 }
 $('ovChangeWeb').addEventListener('click', changeWebServer);
+
+// ── Database engine / version change ──
+// Engine and version are chosen together: each engine publishes its own
+// releases, so picking one without the other would offer versions that do not
+// exist for it.
+const DB_VERSIONS = {};
+async function dbVersionsFor(engine) {
+  if (!DB_VERSIONS[engine]) {
+    try {
+      const list = await invoke('list_db_versions', { engine });
+      DB_VERSIONS[engine] = Array.isArray(list) ? list : [];
+    } catch (e) {
+      console.warn('database version index unavailable:', e);
+      DB_VERSIONS[engine] = [];
+    }
+  }
+  return DB_VERSIONS[engine];
+}
+
+function databaseDialog(site, engines, versionsFor) {
+  return new Promise((resolve) => {
+    dlgResolve = resolve;
+    $('dlg-title').textContent = 'Change database';
+    const opts = engines.map((e) =>
+      '<option value="' + esc(e.id) + '"' + (e.id === site.dbEngine ? ' selected' : '') +
+      (e.available ? '' : ' disabled') + '>' + esc(e.label) + (e.available ? '' : ' — unavailable') +
+      '</option>').join('');
+    $('dlg-body').innerHTML =
+      '<div class="field"><label>Engine</label><select id="dlg-engine">' + opts + '</select>' +
+      '<div class="hint" id="dlg-engine-note"></div></div>' +
+      '<div class="field"><label>Version</label>' +
+      '<div class="combo"><input id="dlg-dbver" type="text" autocomplete="off" spellcheck="false" ' +
+      'placeholder="Search, e.g. 11.8"/><div class="combo-list" id="dlg-dbver-list" hidden></div></div>' +
+      '<div class="hint">Moving between engines exports the database and loads it into the ' +
+      'new one. If anything fails the site is left exactly as it is.</div></div>';
+
+    const engineSel = $('dlg-engine');
+    const verInput = $('dlg-dbver');
+    const ok = $('dlg-ok');
+    ok.textContent = 'Switch';
+    ok.className = 'btn btn-primary';
+    let list = [];
+
+    const sync = () => { ok.disabled = !isExactVersion(verInput.value); };
+    const loadVersions = async (engine, preferred) => {
+      $('dlg-engine-note').textContent =
+        (engines.find((e) => e.id === engine) || {}).note || '';
+      list = await versionsFor(engine);
+      verInput.value = (preferred && list.includes(preferred)) ? preferred : (list[0] || '');
+      sync();
+    };
+    attachCombo(verInput, $('dlg-dbver-list'), () => list, { onPick: sync });
+    engineSel.addEventListener('change', () => loadVersions(engineSel.value, null));
+    loadVersions(site.dbEngine, site.dbVersion);
+
+    ok.onclick = () => {
+      if (isExactVersion(verInput.value)) {
+        closeDialog({ engine: engineSel.value, version: verInput.value.trim() });
+      }
+    };
+    dlg.classList.add('show');
+  });
+}
+
+async function changeDatabase() {
+  if (!sel) return;
+  let engines = [];
+  try {
+    engines = await call('list_db_engines', {});
+  } catch (_) { return; }
+  const picked = await databaseDialog(sel, engines, dbVersionsFor);
+  if (!picked) return;
+  if (picked.engine === sel.dbEngine && picked.version === sel.dbVersion) return;
+  const label = (picked.engine === 'mysql' ? 'MySQL ' : 'MariaDB ') + picked.version;
+  toast('Moving the database to ' + label + '… it is downloaded the first time');
+  try {
+    const updated = await call('change_database', {
+      id: sel.id, engine: picked.engine, version: picked.version,
+    });
+    patchSite(updated);
+    toast('Now running ' + dbLabel(updated), 'ok');
+  } catch (_) { await refresh(); }
+}
+$('ovChangeDb').addEventListener('click', changeDatabase);
 
 // ── SSL trust ──
 $('ovTrustBtn').addEventListener('click', async () => {

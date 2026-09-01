@@ -270,13 +270,7 @@ impl SiteRuntime {
         sql: Option<&str>,
     ) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new(&bins.db_client);
-        if is_mysql(&self.spec.db_engine) {
-            cmd.arg("--protocol=SOCKET")
-                .arg(format!("--socket={}", fwd(&db_socket(&self.spec))));
-        } else {
-            cmd.arg("--host=127.0.0.1")
-                .arg(format!("--port={}", self.spec.mariadb_port));
-        }
+        self.db_connect_args(&mut cmd);
         cmd.args(extra);
         if let Some(text) = sql {
             cmd.arg("--execute").arg(text);
@@ -295,6 +289,102 @@ impl SiteRuntime {
                 String::from_utf8_lossy(&out.stdout).trim(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ))
+        }
+    }
+
+    /// Write every database in this site's schema to `dest` as SQL.
+    ///
+    /// This is how a site moves between engines: MariaDB and MySQL data
+    /// directories are not interchangeable, so the only safe path between them
+    /// is the one their own tools agree on.
+    pub async fn dump_database(
+        &self,
+        bins: &Binaries,
+        dest: &std::path::Path,
+    ) -> Result<(), ServiceError> {
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::File::create(dest)?;
+        let mut cmd = tokio::process::Command::new(&bins.db_dump);
+        self.db_connect_args(&mut cmd);
+        cmd.args([
+            "--user=root".to_string(),
+            // Without this a restore into a schema that already has tables
+            // fails halfway; with it the dump is self-contained.
+            "--add-drop-table".to_string(),
+            // A consistent snapshot without locking the site out meanwhile.
+            "--single-transaction".to_string(),
+            "--databases".to_string(),
+            self.spec.db_name.clone(),
+        ])
+        .stdout(std::process::Stdio::from(file));
+        if let Some(libs) = &bins.db_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| ServiceError::Other(format!("database dump: {e}")))?;
+        if !out.status.success() {
+            return Err(ServiceError::Other(format!(
+                "dumping {} failed: {}",
+                self.spec.db_name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        // An empty dump would restore an empty site over a working one.
+        if std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) == 0 {
+            return Err(ServiceError::Other(format!(
+                "dumping {} produced nothing",
+                self.spec.db_name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Load an SQL file into the site's database.
+    pub async fn restore_database(
+        &self,
+        bins: &Binaries,
+        src: &std::path::Path,
+    ) -> Result<(), ServiceError> {
+        let file = std::fs::File::open(src)?;
+        let mut cmd = tokio::process::Command::new(&bins.db_client);
+        self.db_connect_args(&mut cmd);
+        cmd.arg("--user=root")
+            .stdin(std::process::Stdio::from(file));
+        if let Some(libs) = &bins.db_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| ServiceError::Other(format!("database restore: {e}")))?;
+        if !out.status.success() {
+            return Err(ServiceError::Other(format!(
+                "restoring {} failed: {}",
+                self.spec.db_name,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// How to reach this site's server: MySQL's installer authorises root for
+    /// `localhost` only, which a TCP connection from 127.0.0.1 does not match,
+    /// so it is reached over its socket; MariaDB authorises 127.0.0.1 directly.
+    fn db_connect_args(&self, cmd: &mut tokio::process::Command) {
+        if is_mysql(&self.spec.db_engine) {
+            cmd.arg("--protocol=SOCKET")
+                .arg(format!("--socket={}", fwd(&db_socket(&self.spec))));
+        } else {
+            cmd.arg("--host=127.0.0.1")
+                .arg(format!("--port={}", self.spec.mariadb_port));
         }
     }
 

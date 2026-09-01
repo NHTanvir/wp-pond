@@ -740,6 +740,187 @@ fn dto_for(state: &AppState, site: &Site) -> SiteDto {
     dto
 }
 
+/// A database engine a site can be set to use.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbEngineOption {
+    /// Stored in the site row: `mariadb` or `mysql`.
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub note: String,
+}
+
+/// The database engines a site can be switched between on this platform.
+pub fn list_db_engines() -> Vec<DbEngineOption> {
+    // Both are published for every supported target; which *versions* exist
+    // does vary by architecture, and that is answered by list_db_versions.
+    vec![
+        DbEngineOption {
+            id: "mariadb".into(),
+            label: "MariaDB".into(),
+            available: true,
+            note: "What WordPress hosting most often runs. The default.".into(),
+        },
+        DbEngineOption {
+            id: "mysql".into(),
+            label: "MySQL".into(),
+            available: !matches!(
+                wppond_runtime::Platform::current(),
+                wppond_runtime::Platform::MacArm64 | wppond_runtime::Platform::MacX64
+            ),
+            note: "Oracle MySQL, for matching a production host that runs it.".into(),
+        },
+    ]
+}
+
+/// Every version of `engine` installable on this platform, newest first.
+pub async fn list_db_versions(state: &AppState, engine: &str) -> Result<Vec<String>, CmdError> {
+    let cache_dir = state.paths.cache_dir().to_path_buf();
+    let platform = wppond_runtime::Platform::current();
+    let mysql = wppond_services::is_mysql(engine);
+    tokio::task::spawn_blocking(move || {
+        let ttl = wppond_runtime::versions::DEFAULT_TTL;
+        if mysql {
+            wppond_runtime::versions::mysql_versions(platform, &cache_dir, ttl)
+        } else {
+            wppond_runtime::versions::mariadb_versions(platform, &cache_dir, ttl)
+        }
+    })
+    .await
+    .map_err(|e| CmdError::Internal(e.to_string()))?
+    .map_err(CmdError::from)
+}
+
+/// Move a site's database to another engine, or another version of the one it
+/// is on.
+///
+/// The two engines' data directories are not interchangeable, and neither are
+/// two distant versions of one engine, so this goes through SQL: dump from the
+/// server that is running, put the old data directory aside, initialise a fresh
+/// one with the new server, and load the dump back. If any step fails the old
+/// data directory is put back and the site is left on the engine it had — a
+/// half-migrated site would be worse than a refused switch.
+pub async fn change_database(
+    state: &AppState,
+    id: i64,
+    engine: &str,
+    version: &str,
+) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let engine = match engine.trim().to_ascii_lowercase().as_str() {
+        "mariadb" | "" => "mariadb",
+        "mysql" => "mysql",
+        other => {
+            return Err(CmdError::Validation(format!(
+                "{other} is not a database engine WP Pond can run"
+            )))
+        }
+    };
+    let version = version.trim().to_string();
+    if version.split('.').count() != 3 || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(CmdError::Validation(format!("{version} is not a version")));
+    }
+    if engine == site.db_engine && version == site.db_version {
+        return Ok(dto_for(state, &site));
+    }
+
+    // Acquire the new server before touching the running one.
+    let tool = if engine == "mysql" {
+        wppond_runtime::Tool::MySql
+    } else {
+        wppond_runtime::Tool::MariaDb
+    };
+    state.runtime.ensure(
+        tool,
+        &version,
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+
+    // The current server has to be up to dump from.
+    let was_running = site.status == SiteStatus::Running;
+    if !was_running {
+        start_site(state, id).await?;
+    }
+    let old_bins = resolve_binaries(state, &site);
+    let old_rt = SiteRuntime::new(build_site_spec(state, &site));
+    let dump = state
+        .paths
+        .site_dir(&site.name)
+        .join("db-export")
+        .join(format!("{}-{}.sql", site.db_engine, site.db_version));
+    old_rt.dump_database(&old_bins, &dump).await?;
+    old_rt.stop(&state.supervisor).await?;
+
+    // Keep the old data directory until the new one is known to work.
+    let datadir = state.paths.site_dir(&site.name).join("db");
+    let backup = state
+        .paths
+        .site_dir(&site.name)
+        .join(format!("db.{}-{}.bak", site.db_engine, site.db_version));
+    let _ = std::fs::remove_dir_all(&backup);
+    if datadir.exists() {
+        std::fs::rename(&datadir, &backup).map_err(|e| {
+            CmdError::Internal(format!("could not set the old data directory aside: {e}"))
+        })?;
+    }
+
+    repo::sites::update_database(&state.db, id, engine, &version)?;
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let new_bins = resolve_binaries(state, &updated);
+    let new_rt = SiteRuntime::new(build_site_spec(state, &updated));
+
+    // Start (which initialises the fresh data directory) and load the dump.
+    let migrated = match new_rt.start(&state.supervisor, &new_bins).await {
+        Ok(()) => new_rt.restore_database(&new_bins, &dump).await,
+        Err(e) => Err(e),
+    };
+
+    if let Err(e) = migrated {
+        // Put the site back exactly as it was.
+        let _ = new_rt.stop(&state.supervisor).await;
+        let _ = std::fs::remove_dir_all(&datadir);
+        if backup.exists() {
+            let _ = std::fs::rename(&backup, &datadir);
+        }
+        repo::sites::update_database(&state.db, id, &site.db_engine, &site.db_version)?;
+        if was_running {
+            let bins = resolve_binaries(state, &site);
+            let _ = SiteRuntime::new(build_site_spec(state, &site))
+                .start(&state.supervisor, &bins)
+                .await;
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+        } else {
+            repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
+        }
+        return Err(CmdError::Service(format!(
+            "the move to {engine} {version} failed, so the site was left on {} {}. \
+             Its data was not touched. ({e})",
+            site.db_engine, site.db_version
+        )));
+    }
+
+    // The dump loaded, so the old data directory is no longer the fallback —
+    // the SQL export stays behind, which is small, while the directory is not.
+    let _ = std::fs::remove_dir_all(&backup);
+    repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+
+    let mut warnings = Vec::new();
+    if was_running {
+        warnings.extend(access::ensure(state, &updated).await);
+    } else {
+        let _ = stop_site(state, id).await;
+    }
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
 /// A web server a site can be set to use.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
