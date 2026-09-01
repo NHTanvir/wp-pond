@@ -355,6 +355,9 @@ function renderDetail() {
   $('tools-xdebug').checked = xd;
   $('ov-xdebug-label').textContent = xd ? 'On' : 'Off';
 
+  const admin = rememberedAdmin(s.id);
+  $('wpAdminLabel').textContent = admin ? 'WP Admin (' + admin + ')' : 'WP Admin';
+
   $('db-name').textContent = s.name;
   $('db-ver').textContent = dbLabel(s);
 
@@ -441,24 +444,90 @@ $('toggleBtn').addEventListener('click', async () => {
 // ── Quick actions ──
 $('openSiteBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
 $('dvDomain').addEventListener('click', (e) => { e.preventDefault(); if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
-// One-click admin: mint a single-use login link and open that instead of the
-// login form. Falls back to /wp-admin, which is no worse than before, when the
-// site's PHP is too old for WP-CLI or the site has no administrator.
-$('wpAdminBtn').addEventListener('click', async () => {
+// ── One-click admin login ──
+// A site can have hundreds of administrators, so which one to log in as is a
+// choice, remembered per site. The plain button uses the remembered one (the
+// first administrator until something is chosen); "Log in as…" opens the list.
+const adminChoice = {};      // site id -> login
+const adminUsersById = {};   // site id -> [{login, displayName}]
+
+function rememberedAdmin(id) {
+  if (adminChoice[id]) return adminChoice[id];
+  try {
+    return window.localStorage.getItem('wppond.admin.' + id) || null;
+  } catch (_) { return null; }
+}
+function rememberAdmin(id, login) {
+  adminChoice[id] = login;
+  try { window.localStorage.setItem('wppond.admin.' + id, login); } catch (_) {}
+}
+
+async function adminUsersFor(id, refresh) {
+  if (refresh || !adminUsersById[id]) {
+    adminUsersById[id] = await call('list_admin_users', { id });
+  }
+  return adminUsersById[id];
+}
+
+async function openWpAdmin(login) {
   if (!sel) return;
+  const id = sel.id;
   const btn = $('wpAdminBtn');
   btn.disabled = true;
   try {
-    const url = await invoke('wp_admin_login', { id: sel.id });
+    const url = await invoke('wp_admin_login', { id, user: login || rememberedAdmin(id) });
     await call('open_url', { url });
   } catch (e) {
+    // No worse than before: open the login form and say why.
     console.warn('one-click login unavailable, opening the login form:', e);
     toast('Opening the login form — ' + errMsg(e));
     try { await call('open_url', { url: sel.adminUrl }); } catch (_) {}
   } finally {
     btn.disabled = false;
   }
+}
+
+$('wpAdminBtn').addEventListener('click', () => openWpAdmin(null));
+
+$('wpAdminAsBtn').addEventListener('click', async () => {
+  if (!sel) return;
+  const id = sel.id;
+  const btn = $('wpAdminAsBtn');
+  btn.disabled = true;
+  let users;
+  try {
+    users = await adminUsersFor(id, true);
+  } catch (_) {
+    btn.disabled = false;
+    return;
+  } finally {
+    btn.disabled = false;
+  }
+  if (!users.length) { toast('This site has no administrator'); return; }
+
+  const labels = users.map((u) =>
+    u.displayName && u.displayName !== u.login ? u.displayName + ' (' + u.login + ')' : u.login);
+  const current = rememberedAdmin(id) || users[0].login;
+  const currentLabel = labels[users.findIndex((u) => u.login === current)] || labels[0];
+  // The same searchable picker the version fields use: a hundred users is no
+  // more usable in a <select> than three hundred PHP releases were.
+  const picked = await searchSelectDialog(
+    'Log in to wp-admin as',
+    users.length + ' administrator' + (users.length === 1 ? '' : 's'),
+    () => labels,
+    currentLabel,
+    'Log in',
+    'Type to filter. The choice is remembered for this site.',
+    (v) => labels.includes(v.trim())
+  );
+  if (!picked) return;
+  const chosen = users[labels.indexOf(picked)];
+  if (!chosen) return;
+  rememberAdmin(id, chosen.login);
+  $('wpAdminLabel').textContent = 'WP Admin (' + chosen.login + ')';
+  await openWpAdmin(chosen.login);
 });
+
 $('folderBtn').addEventListener('click', () => { if (sel) call('open_folder', { id: sel.id }).catch(() => {}); });
 $('shellBtn').addEventListener('click', () => { if (sel) call('open_shell', { id: sel.id }).catch(() => {}); });
 

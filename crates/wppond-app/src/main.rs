@@ -188,9 +188,19 @@ async fn set_site_https(
 async fn wp_admin_login(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
+    user: Option<String>,
 ) -> Result<String, CmdError> {
     let s = state.lock().await;
-    ops::wp_admin_login(&s, id).await
+    ops::wp_admin_login(&s, id, user.as_deref()).await
+}
+
+#[tauri::command]
+async fn list_admin_users(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<Vec<ops::AdminUser>, CmdError> {
+    let s = state.lock().await;
+    ops::list_admin_users(&s, id).await
 }
 
 #[tauri::command]
@@ -412,6 +422,7 @@ fn main() {
             change_wp_version,
             set_site_https,
             wp_admin_login,
+            list_admin_users,
             list_db_engines,
             list_db_versions,
             change_database,

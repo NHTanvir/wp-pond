@@ -88,6 +88,38 @@ pub struct SiteSpec {
     pub title: String,
 }
 
+/// A WordPress user, as far as choosing one to log in as is concerned.
+#[derive(Debug, Clone)]
+pub struct WpUser {
+    pub login: String,
+    pub display_name: String,
+}
+
+/// Split one CSV record, honouring the quoting WP-CLI applies.
+///
+/// A display name routinely contains a comma ("Doe, Jane"), which WP-CLI quotes;
+/// splitting on commas alone would tear those records in half and mis-attribute
+/// every field after them.
+fn split_csv(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes && chars.peek() == Some(&'"') => {
+                current.push('"'); // an escaped quote inside a quoted field
+                chars.next();
+            }
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => fields.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
 /// Builds argv vectors for invoking `php wp-cli.phar ...` against a webroot.
 pub struct WpCli<'a> {
     pub php_bin: &'a Path,
@@ -453,15 +485,15 @@ impl Provisioner {
         Ok(())
     }
 
-    /// The login name of an administrator on this site.
+    /// The administrators of this site, in the order WordPress lists them.
     ///
-    /// The name is not recorded when the site is created — and would go stale if
-    /// it were, since it can be changed from inside WordPress — so it is asked
-    /// of the site itself.
-    pub async fn first_admin_user(&self, spec: &SiteSpec) -> Result<String, ProvisionError> {
+    /// Asked of the site rather than recorded at creation: users are added,
+    /// renamed and promoted from inside WordPress, so anything stored here would
+    /// be a guess about the past.
+    pub async fn admin_users(&self, spec: &SiteSpec) -> Result<Vec<WpUser>, ProvisionError> {
         if !self.php_version.is_empty() && !legacy::can_run_wp_cli(&self.php_version) {
             return Err(ProvisionError::Other(format!(
-                "PHP {} cannot run WP-CLI, so a login link cannot be minted",
+                "PHP {} cannot run WP-CLI, so the user list cannot be read",
                 self.php_version
             )));
         }
@@ -470,7 +502,7 @@ impl Provisioner {
             "user",
             "list",
             "--role=administrator",
-            "--field=user_login",
+            "--fields=user_login,display_name",
             "--format=csv",
         ]);
         let out = self
@@ -481,11 +513,42 @@ impl Provisioner {
                 code,
                 stderr,
             })?;
-        out.lines()
+        let users: Vec<WpUser> = out
+            .lines()
             .map(str::trim)
-            .find(|l| !l.is_empty() && *l != "user_login")
-            .map(str::to_string)
-            .ok_or_else(|| ProvisionError::Other("this site has no administrator".into()))
+            .filter(|l| !l.is_empty() && !l.starts_with("user_login"))
+            .map(|line| {
+                let mut fields = split_csv(line).into_iter();
+                let login = fields.next().unwrap_or_default();
+                let display_name = fields.next().unwrap_or_default();
+                WpUser {
+                    display_name: if display_name.is_empty() {
+                        login.clone()
+                    } else {
+                        display_name
+                    },
+                    login,
+                }
+            })
+            .filter(|u| !u.login.is_empty())
+            .collect();
+        if users.is_empty() {
+            return Err(ProvisionError::Other(
+                "this site has no administrator".into(),
+            ));
+        }
+        Ok(users)
+    }
+
+    /// The administrator to use when the caller has no preference.
+    pub async fn first_admin_user(&self, spec: &SiteSpec) -> Result<String, ProvisionError> {
+        Ok(self
+            .admin_users(spec)
+            .await?
+            .into_iter()
+            .next()
+            .map(|u| u.login)
+            .expect("admin_users rejects an empty list"))
     }
 
     /// Run `php <args>` in `cwd` with `XDEBUG_MODE=off`, mapping failure to (exit, stderr).
@@ -594,6 +657,21 @@ mod tests {
             assert!(call.iter().any(|a| a.starts_with("--path=")));
             assert!(call.last().unwrap() == "--no-color");
         }
+    }
+
+    #[test]
+    fn csv_records_survive_a_comma_in_a_display_name() {
+        // WP-CLI quotes such a field; splitting on commas alone would shift
+        // every column after it and log the user in as the wrong account.
+        assert_eq!(
+            split_csv(r#"jdoe,"Doe, Jane""#),
+            vec!["jdoe".to_string(), "Doe, Jane".to_string()]
+        );
+        assert_eq!(
+            split_csv(r#"quoter,"He said ""hi""""#),
+            vec!["quoter".to_string(), r#"He said "hi""#.to_string()]
+        );
+        assert_eq!(split_csv("admin,Admin"), vec!["admin", "Admin"]);
     }
 
     #[test]

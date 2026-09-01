@@ -886,7 +886,7 @@ fn dto_for(state: &AppState, site: &Site) -> SiteDto {
 /// at provisioning: it exchanges a token for a session and redirects. The token
 /// is a five-minute, single-use transient, minted here through WP-CLI — so the
 /// site has to be running, and its password is never handled.
-pub async fn wp_admin_login(state: &AppState, id: i64) -> CmdResult<String> {
+pub async fn wp_admin_login(state: &AppState, id: i64, user: Option<&str>) -> CmdResult<String> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     if site.status != SiteStatus::Running {
@@ -901,8 +901,57 @@ pub async fn wp_admin_login(state: &AppState, id: i64) -> CmdResult<String> {
     let wp_version = read_wp_version(&state.paths.site_app(&site.name));
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
     let spec = provision_spec(state, &site, &wp_version);
-    let user = prov.first_admin_user(&spec).await?;
-    Ok(prov.magic_login_url(&spec, &user).await?)
+    // An explicit choice is checked against the site rather than trusted: a
+    // stale pick from the UI must not mint a link for an account that has been
+    // renamed, deleted, or demoted out of the administrator role.
+    let admins = prov.admin_users(&spec).await?;
+    let login = match user {
+        Some(wanted) if admins.iter().any(|u| u.login == wanted) => wanted.to_string(),
+        Some(wanted) => {
+            return Err(CmdError::NotFound(format!(
+                "{wanted} is not an administrator of this site"
+            )))
+        }
+        None => admins[0].login.clone(),
+    };
+    Ok(prov.magic_login_url(&spec, &login).await?)
+}
+
+/// An administrator that can be logged in as.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUser {
+    pub login: String,
+    pub display_name: String,
+}
+
+/// The site's administrators, for choosing which one to log in as.
+///
+/// A site can have hundreds, so this hands back all of them and lets the UI
+/// filter rather than picking one and hoping.
+pub async fn list_admin_users(state: &AppState, id: i64) -> CmdResult<Vec<AdminUser>> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    if site.status != SiteStatus::Running {
+        start_site(state, id).await?;
+    }
+    let wp_phar = state.runtime.ensure(
+        wppond_runtime::Tool::WpCli,
+        "2.12.0",
+        wppond_runtime::Platform::current(),
+        |_, _| {},
+    )?;
+    let wp_version = read_wp_version(&state.paths.site_app(&site.name));
+    let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
+    Ok(prov
+        .admin_users(&provision_spec(state, &site, &wp_version))
+        .await?
+        .into_iter()
+        .map(|u| AdminUser {
+            login: u.login,
+            display_name: u.display_name,
+        })
+        .collect())
 }
 
 /// A database engine a site can be set to use.
