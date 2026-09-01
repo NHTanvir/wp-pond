@@ -260,6 +260,62 @@ impl NginxRouter {
         self.prefix_dir.join("logs").join("nginx.pid")
     }
 
+    /// The master's pid as recorded on disk, if it is actually there.
+    ///
+    /// An empty file is not "no file": `nginx -t` *creates* the pid file without
+    /// writing to it whenever one is absent, so a config check leaves behind a
+    /// zero-byte file that looks like a running master and makes every
+    /// pid-file-driven command fail with `invalid PID number ""`.
+    fn pid_from_file(&self) -> Option<u32> {
+        std::fs::read_to_string(self.pid_file())
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Remove a pid file that names no process, so nothing later mistakes it
+    /// for a live master.
+    fn discard_empty_pid_file(&self) {
+        if self.pid_file().exists() && self.pid_from_file().is_none() {
+            let _ = std::fs::remove_file(self.pid_file());
+        }
+    }
+
+    /// Ask the master this process started to reload its configuration.
+    ///
+    /// `nginx -s reload` reads the pid file, which is exactly what cannot be
+    /// relied on here. The child handle is authoritative, so on Unix the signal
+    /// goes straight to it; Windows has no signals, so there the pid file is
+    /// rewritten from the pid we know before handing over to nginx.
+    async fn reload_master(&self) -> Result<(), RouterError> {
+        let pid = {
+            let guard = self.child.lock().await;
+            guard.as_ref().and_then(|c| c.id())
+        };
+        let Some(pid) = pid else {
+            return Err(RouterError::StartFailed(
+                "no front proxy is running to reload".into(),
+            ));
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: SIGHUP to a child of this process; nginx's reload signal.
+            let sent = unsafe { libc::kill(pid as i32, libc::SIGHUP) } == 0;
+            if sent {
+                return Ok(());
+            }
+            Err(RouterError::NginxReload(format!(
+                "could not signal the front proxy (pid {pid})"
+            )))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(self.pid_file(), pid.to_string());
+            self.nginx_ctl(&["-s", "reload"]).await
+        }
+    }
+
     /// Last few lines of the front proxy's error log.
     ///
     /// A master that dies during startup writes why it died here and nowhere
@@ -286,7 +342,9 @@ impl NginxRouter {
     /// without this a fresh run finds the ports "occupied", falls back to
     /// localhost mode, and every site keeps resolving to the stale config.
     async fn quit_stale_master(&self) {
-        if !self.pid_file().exists() {
+        if self.pid_from_file().is_none() {
+            // Either nothing ran, or only a config check touched the file.
+            self.discard_empty_pid_file();
             return;
         }
         let _ = self.nginx_ctl(&["-s", "quit"]).await;
@@ -307,6 +365,8 @@ impl NginxRouter {
     async fn spawn_master(&self, routes: &[SiteRoute]) -> Result<(), RouterError> {
         self.render_and_write(routes)?;
         self.validate_conf().await?;
+        // The check above may have left a zero-byte pid file behind.
+        self.discard_empty_pid_file();
         self.quit_stale_master().await;
 
         let mut cmd = tokio::process::Command::new(&self.nginx_exe);
@@ -338,6 +398,12 @@ impl NginxRouter {
 
         match listening {
             Ok(Ok(())) => {
+                // Record the pid ourselves rather than trusting nginx to have
+                // done it: if this process is killed, the pid file is the only
+                // way the next run can find and stop the master it left behind.
+                if let Some(pid) = child.id() {
+                    let _ = std::fs::write(self.pid_file(), pid.to_string());
+                }
                 *self.child.lock().await = Some(child);
                 Ok(())
             }
@@ -417,7 +483,7 @@ impl Router for NginxRouter {
         }
         self.render_and_write(routes)?;
         self.validate_conf().await?; // fail-closed: never reload an invalid conf
-        self.nginx_ctl(&["-s", "reload"]).await
+        self.reload_master().await
     }
 
     async fn stop(&self) -> Result<(), RouterError> {
@@ -470,6 +536,27 @@ mod tests {
         // Relative to the `-p` prefix; without these a failed start is silent.
         assert!(c.contains("error_log logs/error.log;"));
         assert!(c.contains("pid logs/nginx.pid;"));
+    }
+
+    #[test]
+    fn an_empty_pid_file_is_not_a_running_master() {
+        let dir = std::env::temp_dir().join(format!("wppond-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = NginxRouter::new(PathBuf::from("nginx"), dir.clone());
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+
+        // What `nginx -t` leaves behind when no pid file existed.
+        std::fs::write(r.pid_file(), b"").unwrap();
+        assert_eq!(r.pid_from_file(), None);
+        r.discard_empty_pid_file();
+        assert!(!r.pid_file().exists(), "an empty pid file must not survive");
+
+        std::fs::write(r.pid_file(), b"4321\n").unwrap();
+        assert_eq!(r.pid_from_file(), Some(4321));
+        r.discard_empty_pid_file();
+        assert!(r.pid_file().exists(), "a real pid must be left alone");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
