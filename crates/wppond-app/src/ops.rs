@@ -906,30 +906,22 @@ pub async fn wp_admin_login(state: &AppState, id: i64, user: Option<&str>) -> Cm
     // renamed, deleted, or demoted out of the administrator role.
     let admins = prov.admin_users(&spec).await?;
     let login = match user {
-        Some(wanted) if admins.iter().any(|u| u.login == wanted) => wanted.to_string(),
+        Some(wanted) if admins.iter().any(|u| u == wanted) => wanted.to_string(),
         Some(wanted) => {
             return Err(CmdError::NotFound(format!(
                 "{wanted} is not an administrator of this site"
             )))
         }
-        None => admins[0].login.clone(),
+        None => admins[0].clone(),
     };
     Ok(prov.magic_login_url(&spec, &login).await?)
 }
 
-/// An administrator that can be logged in as.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdminUser {
-    pub login: String,
-    pub display_name: String,
-}
-
-/// The site's administrators, for choosing which one to log in as.
+/// The site's administrator usernames, for choosing which one to log in as.
 ///
 /// A site can have hundreds, so this hands back all of them and lets the UI
 /// filter rather than picking one and hoping.
-pub async fn list_admin_users(state: &AppState, id: i64) -> CmdResult<Vec<AdminUser>> {
+pub async fn list_admin_users(state: &AppState, id: i64) -> CmdResult<Vec<String>> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     if site.status != SiteStatus::Running {
@@ -945,13 +937,7 @@ pub async fn list_admin_users(state: &AppState, id: i64) -> CmdResult<Vec<AdminU
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
     Ok(prov
         .admin_users(&provision_spec(state, &site, &wp_version))
-        .await?
-        .into_iter()
-        .map(|u| AdminUser {
-            login: u.login,
-            display_name: u.display_name,
-        })
-        .collect())
+        .await?)
 }
 
 /// A database engine a site can be set to use.

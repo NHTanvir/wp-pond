@@ -355,8 +355,7 @@ function renderDetail() {
   $('tools-xdebug').checked = xd;
   $('ov-xdebug-label').textContent = xd ? 'On' : 'Off';
 
-  const admin = rememberedAdmin(s.id);
-  $('wpAdminLabel').textContent = admin ? 'WP Admin (' + admin + ')' : 'WP Admin';
+  renderOneClick(s);
 
   $('db-name').textContent = s.name;
   $('db-ver').textContent = dbLabel(s);
@@ -444,88 +443,120 @@ $('toggleBtn').addEventListener('click', async () => {
 // ── Quick actions ──
 $('openSiteBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
 $('dvDomain').addEventListener('click', (e) => { e.preventDefault(); if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
-// ── One-click admin login ──
-// A site can have hundreds of administrators, so which one to log in as is a
-// choice, remembered per site. The plain button uses the remembered one (the
-// first administrator until something is chosen); "Log in as…" opens the list.
-const adminChoice = {};      // site id -> login
-const adminUsersById = {};   // site id -> [{login, displayName}]
+// ── One-click admin ──
+// Laid out the way the rest of the Overview is: a toggle in its own row, and the
+// account to use beside it. Off, WP Admin opens the login form; on, it opens an
+// already-authenticated session as the selected user. The choice is per site.
+const adminUsersById = {}; // site id -> [login]
 
-function rememberedAdmin(id) {
-  if (adminChoice[id]) return adminChoice[id];
+function oneClickOn(id) {
   try {
-    return window.localStorage.getItem('wppond.admin.' + id) || null;
-  } catch (_) { return null; }
+    return window.localStorage.getItem('wppond.oneclick.' + id) === '1';
+  } catch (_) { return false; }
 }
-function rememberAdmin(id, login) {
-  adminChoice[id] = login;
+function setOneClick(id, on) {
+  try { window.localStorage.setItem('wppond.oneclick.' + id, on ? '1' : '0'); } catch (_) {}
+}
+function chosenAdmin(id) {
+  try { return window.localStorage.getItem('wppond.admin.' + id) || null; } catch (_) { return null; }
+}
+function setChosenAdmin(id, login) {
   try { window.localStorage.setItem('wppond.admin.' + id, login); } catch (_) {}
 }
 
-async function adminUsersFor(id, refresh) {
-  if (refresh || !adminUsersById[id]) {
-    adminUsersById[id] = await call('list_admin_users', { id });
-  }
-  return adminUsersById[id];
+function fillAdminSelect(id, users) {
+  const sel1 = $('ov-admin-user');
+  const chosen = chosenAdmin(id);
+  sel1.innerHTML = users
+    .map((u) => '<option value="' + esc(u) + '"' + (u === chosen ? ' selected' : '') + '>' + esc(u) + '</option>')
+    .join('');
+  if (!chosen && users.length) setChosenAdmin(id, users[0]);
 }
 
-async function openWpAdmin(login) {
+function renderOneClick(site) {
+  const on = oneClickOn(site.id);
+  $('ov-oneclick').checked = on;
+  const picker = $('ov-admin-user');
+  picker.hidden = !on;
+  $('ov-oneclick-hint').textContent = on
+    ? 'WP Admin opens signed in as this user'
+    : 'Open WP Admin already logged in';
+  if (on) {
+    const cached = adminUsersById[site.id];
+    if (cached) fillAdminSelect(site.id, cached);
+    else {
+      // Show the remembered account immediately; the real list needs the site
+      // running, so it is only fetched when the user opens the dropdown.
+      const chosen = chosenAdmin(site.id);
+      picker.innerHTML = chosen ? '<option value="' + esc(chosen) + '">' + esc(chosen) + '</option>' : '';
+    }
+  }
+}
+
+$('ov-oneclick').addEventListener('change', async (e) => {
   if (!sel) return;
   const id = sel.id;
+  const on = e.target.checked;
+  if (!on) {
+    setOneClick(id, false);
+    renderOneClick(sel);
+    return;
+  }
+  e.target.disabled = true;
+  try {
+    // Reading the user list needs the site's database, so this starts it.
+    const users = await call('list_admin_users', { id });
+    adminUsersById[id] = users;
+    setOneClick(id, true);
+    fillAdminSelect(id, users);
+    renderOneClick(sel);
+    toast('One-click admin on', 'ok');
+  } catch (_) {
+    e.target.checked = false;
+    setOneClick(id, false);
+    renderOneClick(sel);
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
+// Refresh the list when the dropdown is opened, so a user added inside
+// WordPress since the toggle was switched on still appears.
+$('ov-admin-user').addEventListener('mousedown', async () => {
+  if (!sel || adminUsersById[sel.id]) return;
+  const id = sel.id;
+  try {
+    adminUsersById[id] = await call('list_admin_users', { id });
+    if (sel && sel.id === id) fillAdminSelect(id, adminUsersById[id]);
+  } catch (_) {}
+});
+
+$('ov-admin-user').addEventListener('change', (e) => {
+  if (!sel) return;
+  setChosenAdmin(sel.id, e.target.value);
+  toast('WP Admin will sign in as ' + e.target.value, 'ok');
+});
+
+$('wpAdminBtn').addEventListener('click', async () => {
+  if (!sel) return;
+  const id = sel.id;
+  // Off means off: open the login form, exactly as the browser would.
+  if (!oneClickOn(id)) {
+    call('open_url', { url: sel.adminUrl }).catch(() => {});
+    return;
+  }
   const btn = $('wpAdminBtn');
   btn.disabled = true;
   try {
-    const url = await invoke('wp_admin_login', { id, user: login || rememberedAdmin(id) });
+    const url = await invoke('wp_admin_login', { id, user: chosenAdmin(id) });
     await call('open_url', { url });
   } catch (e) {
-    // No worse than before: open the login form and say why.
     console.warn('one-click login unavailable, opening the login form:', e);
     toast('Opening the login form — ' + errMsg(e));
     try { await call('open_url', { url: sel.adminUrl }); } catch (_) {}
   } finally {
     btn.disabled = false;
   }
-}
-
-$('wpAdminBtn').addEventListener('click', () => openWpAdmin(null));
-
-$('wpAdminAsBtn').addEventListener('click', async () => {
-  if (!sel) return;
-  const id = sel.id;
-  const btn = $('wpAdminAsBtn');
-  btn.disabled = true;
-  let users;
-  try {
-    users = await adminUsersFor(id, true);
-  } catch (_) {
-    btn.disabled = false;
-    return;
-  } finally {
-    btn.disabled = false;
-  }
-  if (!users.length) { toast('This site has no administrator'); return; }
-
-  const labels = users.map((u) =>
-    u.displayName && u.displayName !== u.login ? u.displayName + ' (' + u.login + ')' : u.login);
-  const current = rememberedAdmin(id) || users[0].login;
-  const currentLabel = labels[users.findIndex((u) => u.login === current)] || labels[0];
-  // The same searchable picker the version fields use: a hundred users is no
-  // more usable in a <select> than three hundred PHP releases were.
-  const picked = await searchSelectDialog(
-    'Log in to wp-admin as',
-    users.length + ' administrator' + (users.length === 1 ? '' : 's'),
-    () => labels,
-    currentLabel,
-    'Log in',
-    'Type to filter. The choice is remembered for this site.',
-    (v) => labels.includes(v.trim())
-  );
-  if (!picked) return;
-  const chosen = users[labels.indexOf(picked)];
-  if (!chosen) return;
-  rememberAdmin(id, chosen.login);
-  $('wpAdminLabel').textContent = 'WP Admin (' + chosen.login + ')';
-  await openWpAdmin(chosen.login);
 });
 
 $('folderBtn').addEventListener('click', () => { if (sel) call('open_folder', { id: sel.id }).catch(() => {}); });

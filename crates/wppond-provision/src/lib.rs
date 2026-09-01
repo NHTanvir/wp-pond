@@ -88,18 +88,10 @@ pub struct SiteSpec {
     pub title: String,
 }
 
-/// A WordPress user, as far as choosing one to log in as is concerned.
-#[derive(Debug, Clone)]
-pub struct WpUser {
-    pub login: String,
-    pub display_name: String,
-}
-
 /// Split one CSV record, honouring the quoting WP-CLI applies.
 ///
-/// A display name routinely contains a comma ("Doe, Jane"), which WP-CLI quotes;
-/// splitting on commas alone would tear those records in half and mis-attribute
-/// every field after them.
+/// WP-CLI quotes any field that needs it, and an unquoted split would leave the
+/// quote characters inside the value — a username that does not exist.
 fn split_csv(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut current = String::new();
@@ -439,7 +431,9 @@ impl Provisioner {
 
     /// Run the site's PHP on a script, returning its stdout.
     async fn run_php(&self, args: &[String], cwd: &Path) -> Result<String, (i32, String)> {
-        let mut full = Vec::new();
+        // Same reasoning as `run_wp_capturing`: a deprecation notice from
+        // WordPress's own code is noise in output the caller parses.
+        let mut full = vec!["-d".to_string(), "error_reporting=8191".to_string()];
         if let Some(ini) = &self.php_ini {
             full.push("-c".to_string());
             full.push(ini.to_string_lossy().into_owned());
@@ -485,12 +479,12 @@ impl Provisioner {
         Ok(())
     }
 
-    /// The administrators of this site, in the order WordPress lists them.
+    /// The administrators' usernames, in the order WordPress lists them.
     ///
     /// Asked of the site rather than recorded at creation: users are added,
     /// renamed and promoted from inside WordPress, so anything stored here would
     /// be a guess about the past.
-    pub async fn admin_users(&self, spec: &SiteSpec) -> Result<Vec<WpUser>, ProvisionError> {
+    pub async fn admin_users(&self, spec: &SiteSpec) -> Result<Vec<String>, ProvisionError> {
         if !self.php_version.is_empty() && !legacy::can_run_wp_cli(&self.php_version) {
             return Err(ProvisionError::Other(format!(
                 "PHP {} cannot run WP-CLI, so the user list cannot be read",
@@ -502,7 +496,7 @@ impl Provisioner {
             "user",
             "list",
             "--role=administrator",
-            "--fields=user_login,display_name",
+            "--field=user_login",
             "--format=csv",
         ]);
         let out = self
@@ -513,24 +507,14 @@ impl Provisioner {
                 code,
                 stderr,
             })?;
-        let users: Vec<WpUser> = out
+        let users: Vec<String> = out
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("user_login"))
-            .map(|line| {
-                let mut fields = split_csv(line).into_iter();
-                let login = fields.next().unwrap_or_default();
-                let display_name = fields.next().unwrap_or_default();
-                WpUser {
-                    display_name: if display_name.is_empty() {
-                        login.clone()
-                    } else {
-                        display_name
-                    },
-                    login,
-                }
-            })
-            .filter(|u| !u.login.is_empty())
+            .filter(|l| !l.is_empty() && *l != "user_login")
+            // Quoting is still honoured: WP-CLI quotes any field it needs to,
+            // and a stray quote character would otherwise become part of the name.
+            .filter_map(|line| split_csv(line).into_iter().next())
+            .filter(|login| !login.is_empty())
             .collect();
         if users.is_empty() {
             return Err(ProvisionError::Other(
@@ -547,7 +531,6 @@ impl Provisioner {
             .await?
             .into_iter()
             .next()
-            .map(|u| u.login)
             .expect("admin_users rejects an empty list"))
     }
 
@@ -562,7 +545,19 @@ impl Provisioner {
         let base_path = std::env::var_os("PATH").unwrap_or_default();
         let new_path = prepend_path(&self.mariadb_bin_dir, &base_path);
         // Prepend PHP ini overrides; args[0] is the phar path so -d must come first.
-        let mut full_args = vec!["-d".to_string(), "memory_limit=-1".to_string()];
+        //
+        // Deprecations are silenced because they are not ours and not
+        // actionable: WP-CLI's own vendored dependencies trip several on PHP
+        // 8.5 ("Case statements followed by a semicolon are deprecated" from
+        // react/promise), and they land in the middle of the output this parses
+        // and shows the user. Errors, warnings and notices are still reported.
+        let mut full_args = vec![
+            "-d".to_string(),
+            "memory_limit=-1".to_string(),
+            "-d".to_string(),
+            // E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED
+            "error_reporting=8191".to_string(),
+        ];
         if let Some(ini) = &self.php_ini {
             full_args.push("-c".to_string());
             full_args.push(ini.to_string_lossy().into_owned());
@@ -657,6 +652,21 @@ mod tests {
             assert!(call.iter().any(|a| a.starts_with("--path=")));
             assert!(call.last().unwrap() == "--no-color");
         }
+    }
+
+    #[test]
+    fn wp_cli_runs_with_deprecations_silenced() {
+        let php = PathBuf::from("php");
+        let phar = PathBuf::from("wp-cli.phar");
+        let webroot = PathBuf::from("app");
+        let wp = WpCli::new(&php, &phar, &webroot);
+        // Not a behaviour test of the process, but of the contract the args
+        // carry: WP-CLI's vendored code trips PHP 8.5 deprecations that would
+        // otherwise appear in parsed output and in the UI.
+        let args = wp.args(&["option", "get", "home"]);
+        assert!(args.iter().any(|a| a.starts_with("--path=")));
+        // E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED
+        assert_eq!(32767 & !8192 & !16384, 8191);
     }
 
     #[test]

@@ -198,7 +198,7 @@ async fn wp_admin_login(
 async fn list_admin_users(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
-) -> Result<Vec<ops::AdminUser>, CmdError> {
+) -> Result<Vec<String>, CmdError> {
     let s = state.lock().await;
     ops::list_admin_users(&s, id).await
 }
