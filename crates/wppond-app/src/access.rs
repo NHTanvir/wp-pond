@@ -75,7 +75,8 @@ fn hosts_has(domain: &str) -> bool {
 /// what the browser does — a hosts entry the resolver has not picked up yet
 /// still fails, and that is worth telling the user apart from a missing entry.
 async fn resolves(domain: &str) -> bool {
-    tokio::net::lookup_host((domain, 443))
+    // The port is irrelevant to a name lookup; 80 is simply always meaningful.
+    tokio::net::lookup_host((domain, 80))
         .await
         .map(|mut addrs| addrs.any(|a| a.ip().is_loopback()))
         .unwrap_or(false)
@@ -93,11 +94,15 @@ async fn accepting(port: u16) -> bool {
 
 /// Report what is and is not in place for one site.
 pub async fn inspect(site: &Site) -> SiteAccess {
+    // Which port the front proxy serves this site on depends on the site: an
+    // http site has no 443 server block at all, so probing 443 for it would
+    // report a working site as broken.
+    let front_port = if site.https { 443 } else { 80 };
     let mut a = SiteAccess {
         domain: site.domain.clone(),
         hosts_entry: hosts_has(&site.domain),
         resolves: resolves(&site.domain).await,
-        router_up: accepting(443).await,
+        router_up: accepting(front_port).await,
         backend_up: accepting(site.http_port).await,
         needs_port_grant: false,
         ok: false,
@@ -120,11 +125,12 @@ pub async fn inspect(site: &Site) -> SiteAccess {
         // is a hint about what "Fix site access" will try, not a diagnosis.
         a.needs_port_grant = wppond_router::needs_port_privilege();
         a.messages.push(if a.needs_port_grant {
-            "the front proxy is not serving on 443 — “Fix site access” will grant it \
-             permission to bind 80/443 (asks for your password once)"
-                .to_string()
+            format!(
+                "the front proxy is not serving on {front_port} — “Fix site access” will \
+                 grant it permission to bind 80/443 (asks for your password once)"
+            )
         } else {
-            "the front proxy is not serving on 443".to_string()
+            format!("the front proxy is not serving on {front_port}")
         });
     }
     if !a.backend_up {

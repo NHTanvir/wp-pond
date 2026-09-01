@@ -351,7 +351,11 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_core_cache);
     prov.create_site(&wppond_provision::SiteSpec {
         slug: name.clone(),
-        url: format!("https://{domain}"),
+        // The scheme WordPress records here is the one it builds every URL and
+        // redirect from, so it has to be the site's own — a site served over
+        // http that thinks it is https redirects wp-admin to a port nothing
+        // listens on.
+        url: site_url(&site),
         site_path: state.paths.site_app(&name),
         wp_version,
         locale: None,
