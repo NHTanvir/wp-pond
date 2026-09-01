@@ -14,7 +14,7 @@ use wppond_router::Router;
 use wppond_store::Site;
 
 use crate::elevate;
-use crate::error::{CmdError, CmdResult};
+use crate::error::CmdResult;
 use crate::state::AppState;
 
 /// Why a site is (or is not) reachable at its URL.
@@ -246,19 +246,149 @@ pub async fn ensure(state: &AppState, site: &Site) -> Vec<String> {
     warnings
 }
 
-/// Install the local CA into the system trust store.
-pub async fn trust_ca(state: &AppState) -> CmdResult<()> {
+/// The name the CA is filed under in every store.
+const CA_NICKNAME: &str = "WP Pond Development CA";
+
+/// Install the local CA everywhere a browser will look for it.
+///
+/// Two stores, for two reasons. The system bundle needs root and is what
+/// command-line tools read. Browsers on Linux do not read it at all: Chrome and
+/// every Chromium derivative use a per-user NSS database under `~/.pki/nssdb`,
+/// and each Firefox profile has its own — which is why "Trust certificate" could
+/// report success while the browser still showed
+/// `ERR_CERT_AUTHORITY_INVALID`. Those live in the user's home, so they need no
+/// privilege and are done here rather than in the helper.
+pub async fn trust_ca(state: &AppState) -> CmdResult<Vec<String>> {
     let ca_cert = state.tls_paths.ca_cert();
-    elevate::run_ok(&[
+    let mut warnings = Vec::new();
+
+    if let Err(e) = elevate::run_ok(&[
         "install-ca".into(),
         "--cert-path".into(),
         ca_cert.display().to_string(),
         "--friendly-name".into(),
-        "WP Pond Development CA".into(),
+        CA_NICKNAME.into(),
     ])
     .await
-    .map(|_| ())
-    .map_err(|e| CmdError::ElevationRequired(e.to_string()))
+    {
+        // Worth reporting, but not fatal: the browser stores below are what
+        // actually decide whether the site loads without a warning.
+        warnings.push(format!("system trust store: {e}"));
+    }
+
+    warnings.extend(trust_ca_in_browser_stores(&ca_cert).await);
+    Ok(warnings)
+}
+
+/// Add the CA to every per-user certificate database on this machine.
+#[cfg(not(windows))]
+async fn trust_ca_in_browser_stores(ca_cert: &std::path::Path) -> Vec<String> {
+    let Some(certutil) = which_certutil() else {
+        return vec![format!(
+            "browsers keep their own certificate store and `certutil` is not installed, so              the CA could not be added to it. Install it (Debian/Ubuntu: `sudo apt install              libnss3-tools`) and press Trust certificate again, or add {} to your browser by              hand.",
+            ca_cert.display()
+        )];
+    };
+
+    let mut warnings = Vec::new();
+    let mut touched = 0usize;
+    for db in browser_cert_dbs() {
+        match add_to_nss_db(&certutil, &db, ca_cert).await {
+            Ok(()) => touched += 1,
+            Err(e) => warnings.push(format!("{}: {e}", db.display())),
+        }
+    }
+    if touched == 0 && warnings.is_empty() {
+        warnings.push("no browser certificate store was found to add the CA to".into());
+    }
+    warnings
+}
+
+#[cfg(windows)]
+async fn trust_ca_in_browser_stores(_ca_cert: &std::path::Path) -> Vec<String> {
+    // Windows browsers read the system store the helper just wrote to.
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn which_certutil() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("certutil"))
+        .find(|p| p.is_file())
+}
+
+/// Every per-user NSS database worth writing to.
+///
+/// `~/.pki/nssdb` is shared by Chrome, Chromium and their derivatives; Firefox
+/// keeps one per profile, and the snap package puts those somewhere else again.
+#[cfg(not(windows))]
+fn browser_cert_dbs() -> Vec<std::path::PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    let mut dbs = vec![home.join(".pki").join("nssdb")];
+    for root in [
+        home.join(".mozilla").join("firefox"),
+        home.join("snap/firefox/common/.mozilla/firefox"),
+        home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            // A profile is a directory with an NSS database in it.
+            if p.join("cert9.db").exists() || p.join("cert8.db").exists() {
+                dbs.push(p);
+            }
+        }
+    }
+    dbs
+}
+
+/// Add the CA to one NSS database, creating it if this is a fresh profile.
+#[cfg(not(windows))]
+async fn add_to_nss_db(
+    certutil: &std::path::Path,
+    db: &std::path::Path,
+    ca_cert: &std::path::Path,
+) -> Result<(), String> {
+    let target = format!("sql:{}", db.display());
+    if !db.join("cert9.db").exists() {
+        // Chrome creates its database on first launch; a user who has not
+        // started it yet would otherwise have nowhere to put the CA.
+        std::fs::create_dir_all(db).map_err(|e| e.to_string())?;
+        let out = tokio::process::Command::new(certutil)
+            .args(["-N", "--empty-password", "-d", &target])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "could not create the certificate database: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    // Replacing an existing entry is the point of deleting first: -A on a
+    // duplicate nickname fails, so re-pressing Trust certificate would error.
+    let _ = tokio::process::Command::new(certutil)
+        .args(["-D", "-n", CA_NICKNAME, "-d", &target])
+        .output()
+        .await;
+    // "C,," trusts it to issue server certificates and nothing else.
+    let out = tokio::process::Command::new(certutil)
+        .args(["-A", "-n", CA_NICKNAME, "-t", "C,,", "-d", &target, "-i"])
+        .arg(ca_cert)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 #[cfg(test)]

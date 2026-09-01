@@ -1046,8 +1046,9 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
     Ok(dto)
 }
 
-/// Install the local CA into the system trust store via the privileged helper.
-pub async fn trust_ssl(state: &AppState) -> CmdResult<()> {
+/// Install the local CA into the system trust store and into every browser's
+/// own store. Returns whatever could not be done, for the UI to show.
+pub async fn trust_ssl(state: &AppState) -> CmdResult<Vec<String>> {
     access::trust_ca(state).await
 }
 

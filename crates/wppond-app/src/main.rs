@@ -236,7 +236,7 @@ async fn fix_site_access(
 }
 
 #[tauri::command]
-async fn trust_ssl(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+async fn trust_ssl(state: tauri::State<'_, AppStateHandle>) -> Result<Vec<String>, CmdError> {
     let s = state.lock().await;
     ops::trust_ssl(&s).await
 }

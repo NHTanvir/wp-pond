@@ -14,8 +14,6 @@ pub enum CmdError {
     Validation(String),
     #[error("no free port available")]
     PortBusy,
-    #[error("elevation required: {0}")]
-    ElevationRequired(String),
     #[error("runtime: {0}")]
     Runtime(String),
     #[error("tls: {0}")]

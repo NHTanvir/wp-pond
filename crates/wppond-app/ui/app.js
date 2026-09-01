@@ -622,7 +622,16 @@ $('ovTrustBtn').addEventListener('click', async () => {
     'Install WP Pond’s local certificate authority into the system trust store so https://*.local sites load without warnings. This will ask for administrator approval.', 'Trust');
   if (!ok) return;
   toast('Installing certificate…');
-  try { await call('trust_ssl', {}); toast('Certificate trusted — restart your browser', 'ok'); } catch (_) {}
+  try {
+    const problems = await call('trust_ssl', {});
+    if (problems && problems.length) {
+      // Browsers keep their own store; if that part failed the site still shows
+      // a warning, so it has to be said rather than toasted away.
+      await confirmDialog('Certificate partly installed', problems.join('\n\n'), 'Close');
+    } else {
+      toast('Certificate trusted — restart your browser', 'ok');
+    }
+  } catch (_) {}
 });
 
 // ── Change domain (informational for MVP) ──
