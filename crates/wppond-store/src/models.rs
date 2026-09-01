@@ -39,6 +39,8 @@ pub struct Site {
     pub path: String,
     pub php_version: String,
     pub web_server: String,
+    /// `mariadb` or `mysql`.
+    pub db_engine: String,
     pub db_version: String,
     pub db_name: String,
     pub http_port: u16,
@@ -57,6 +59,7 @@ pub struct NewSite {
     pub path: String,
     pub php_version: String,
     pub web_server: String,
+    pub db_engine: String,
     pub db_version: String,
     pub db_name: String,
     pub http_port: u16,

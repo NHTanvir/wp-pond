@@ -9,10 +9,16 @@ pub struct Migration {
 }
 
 /// All migrations, in ascending version order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("migrations/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("migrations/0002_db_engine.sql"),
+    },
+];
 
 /// Apply every migration newer than the recorded schema version, each in its
 /// own transaction. Idempotent: a second run applies nothing.

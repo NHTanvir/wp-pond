@@ -28,6 +28,8 @@ pub struct SiteSpec {
     pub domain: String,
     pub site_root: PathBuf,
     pub php_version: String,
+    /// `mariadb` or `mysql`.
+    pub db_engine: String,
     pub db_version: String,
     pub db_name: String,
     pub db_user: String,
@@ -44,6 +46,14 @@ pub struct SiteSpec {
     pub php_fastcgi: bool,
     /// Which web server serves this site: `nginx` or `apache`.
     pub web_server: String,
+}
+
+/// Whether a site's `db_engine` value selects Oracle MySQL.
+///
+/// MariaDB is the default and the fallback: an unrecognised value should serve
+/// the site, not fail it.
+pub fn is_mysql(db_engine: &str) -> bool {
+    db_engine.eq_ignore_ascii_case("mysql")
 }
 
 /// Whether a site's `web_server` value selects Apache.
@@ -144,7 +154,7 @@ impl SiteRuntime {
     ) -> Result<(), ServiceError> {
         self.render_all_config(bins)?;
         if self.needs_datadir_init() {
-            self.init_mariadb_datadir(bins).await?;
+            self.init_datadir(bins).await?;
         }
         for spec in build_service_specs(&self.spec, bins) {
             sup.start(spec)
@@ -152,86 +162,135 @@ impl SiteRuntime {
                 .map_err(|e| ServiceError::Other(e.to_string()))?;
         }
         // After MariaDB is running, create the site DB and WordPress user.
-        self.provision_mariadb(bins).await?;
+        self.provision_database(bins).await?;
         Ok(())
     }
 
-    /// Run `mariadb-install-db` to bootstrap a fresh MariaDB data directory.
-    /// On Windows the bundled `mariadb-install-db.exe` accepts only `--datadir`
-    /// (forward-slashed); `--basedir` is auto-detected from the exe location.
-    async fn init_mariadb_datadir(&self, bins: &Binaries) -> Result<(), ServiceError> {
+    /// Bootstrap a fresh data directory for whichever engine the site uses.
+    ///
+    /// MariaDB has a dedicated program for this; MySQL does it with the server
+    /// itself. Both are given the config the server will later run with, so the
+    /// directory is initialised for the same port, socket and settings.
+    async fn init_datadir(&self, bins: &Binaries) -> Result<(), ServiceError> {
         let datadir = self.spec.site_root.join("db");
         // Remove any partial state from a previous failed init attempt.
         if datadir.exists() {
             std::fs::remove_dir_all(&datadir)?;
         }
         std::fs::create_dir_all(&datadir)?;
-        let install_db = &bins.mariadb_install_db;
-        // The bundled MariaDB 11.8 Windows `mariadb-install-db.exe` accepts ONLY
-        // `--datadir` — it rejects `--no-defaults`/`--auth-root-authentication-method`
-        // (verified live: "unknown option"). basedir is auto-detected from the exe.
-        let mut cmd = tokio::process::Command::new(install_db);
-        cmd.arg(format!("--datadir={}", fwd(&datadir)));
-        // The Linux script lives in scripts/, not next to mariadbd, so it cannot
-        // infer the install root and must be told where it is.
-        #[cfg(not(windows))]
-        if let Some(basedir) = install_db.parent().and_then(|p| p.parent()) {
-            cmd.arg(format!("--basedir={}", fwd(basedir)));
-            cmd.arg("--auth-root-authentication-method=normal");
+        let conf = self.spec.site_root.join("conf").join("mariadb").join("my.cnf");
+
+        let mut cmd = tokio::process::Command::new(&bins.db_install);
+        if is_mysql(&self.spec.db_engine) {
+            // `--initialize-insecure` creates root@localhost with no password,
+            // reachable over the socket, which is how provisioning connects.
+            cmd.arg(format!("--defaults-file={}", fwd(&conf)));
+            if let Some(basedir) = bins.db_server.parent().and_then(|p| p.parent()) {
+                cmd.arg(format!("--basedir={}", fwd(basedir)));
+            }
+            cmd.arg("--initialize-insecure");
+        } else {
+            // The bundled MariaDB 11.8 Windows `mariadb-install-db.exe` accepts
+            // ONLY `--datadir` — it rejects `--no-defaults` and
+            // `--auth-root-authentication-method` (verified live: "unknown
+            // option"). basedir is auto-detected there from the exe location.
+            cmd.arg(format!("--datadir={}", fwd(&datadir)));
+            #[cfg(not(windows))]
+            if let Some(basedir) = bins.db_install.parent().and_then(|p| p.parent()) {
+                // The Linux script lives in scripts/, not next to the server, so
+                // it cannot infer the install root and must be told.
+                cmd.arg(format!("--basedir={}", fwd(basedir)));
+                cmd.arg("--auth-root-authentication-method=normal");
+            }
+        }
+        if let Some(libs) = &bins.db_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
         }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let status = cmd
-            .status()
+        let out = cmd
+            .output()
             .await
-            .map_err(|e| ServiceError::Other(format!("mariadb-install-db: {e}")))?;
-        if !status.success() {
+            .map_err(|e| ServiceError::Other(format!("database init: {e}")))?;
+        if !out.status.success() {
             return Err(ServiceError::Other(format!(
-                "mariadb-install-db exited with code {:?}",
-                status.code()
+                "initialising the {} data directory failed: {}{}",
+                self.spec.db_engine,
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim(),
             )));
         }
         Ok(())
     }
 
-    /// Connect to the running MariaDB and create the site database + user.
-    async fn provision_mariadb(&self, bins: &Binaries) -> Result<(), ServiceError> {
-        let client = bins
-            .mariadbd
-            .parent()
-            .and_then(|bin| bin.parent())
-            .map(|root| mariadb_tool(root, &["mariadb", "mysql"]))
-            .unwrap_or_else(|| PathBuf::from(exe_name("mariadb")));
+    /// Connect to the running server and create the site database + user.
+    ///
+    /// MariaDB is reached over TCP as root, which its installer authorises from
+    /// 127.0.0.1. MySQL's installer authorises root only for `localhost`, and a
+    /// TCP connection from 127.0.0.1 does not match that, so it is reached over
+    /// its unix socket instead.
+    async fn provision_database(&self, bins: &Binaries) -> Result<(), ServiceError> {
+        let mysql = is_mysql(&self.spec.db_engine);
+        // MySQL 8.4 no longer enables mysql_native_password by default, and the
+        // mysqlnd in PHP 5.6/7.x cannot speak caching_sha2_password at all, so
+        // the site user is created with the plugin every PHP can authenticate
+        // against. MariaDB has no such distinction.
+        let auth = if mysql {
+            " IDENTIFIED WITH mysql_native_password BY 'PASS'".replace("PASS", &self.spec.db_pass)
+        } else {
+            format!(" IDENTIFIED BY '{}'", self.spec.db_pass)
+        };
         let sql = format!(
             "CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\
-             CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{pass}';\
+             CREATE USER IF NOT EXISTS '{user}'@'%'{auth};\
              GRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'%';\
              FLUSH PRIVILEGES;",
             db = self.spec.db_name,
             user = self.spec.db_user,
-            pass = self.spec.db_pass,
         );
-        let mut cmd = tokio::process::Command::new(&client);
-        cmd.args([
-            "--host=127.0.0.1",
-            &format!("--port={}", self.spec.mariadb_port),
-            "--user=root",
-            "--execute",
-            &sql,
-        ]);
+        self.run_db_client(bins, &["--user=root".to_string()], Some(&sql))
+            .await
+            .map_err(|e| ServiceError::Other(format!("database provisioning failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Run the bundled client against this site's server, optionally with SQL.
+    ///
+    /// `stdin_sql` is passed through stdin rather than `--execute` when it is a
+    /// script: a dump is far larger than a command line can carry.
+    pub async fn run_db_client(
+        &self,
+        bins: &Binaries,
+        extra: &[String],
+        sql: Option<&str>,
+    ) -> Result<String, String> {
+        let mut cmd = tokio::process::Command::new(&bins.db_client);
+        if is_mysql(&self.spec.db_engine) {
+            cmd.arg("--protocol=SOCKET")
+                .arg(format!("--socket={}", fwd(&db_socket(&self.spec))));
+        } else {
+            cmd.arg("--host=127.0.0.1")
+                .arg(format!("--port={}", self.spec.mariadb_port));
+        }
+        cmd.args(extra);
+        if let Some(text) = sql {
+            cmd.arg("--execute").arg(text);
+        }
+        if let Some(libs) = &bins.db_lib_path {
+            cmd.env("LD_LIBRARY_PATH", libs);
+        }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let status = cmd
-            .status()
-            .await
-            .map_err(|e| ServiceError::Other(format!("mariadb provision: {e}")))?;
-        if !status.success() {
-            return Err(ServiceError::Other(format!(
-                "mariadb provisioning exited with {:?}",
-                status.code()
-            )));
+        let out = cmd.output().await.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         }
-        Ok(())
     }
 
     /// Stop the site's services in reverse order.
@@ -279,8 +338,18 @@ pub struct ApacheBins {
 /// Resolved paths to the bundled service binaries for a site.
 #[derive(Debug, Clone)]
 pub struct Binaries {
-    pub mariadbd: PathBuf,
-    pub mariadb_install_db: PathBuf,
+    /// The database server: `mariadbd` or `mysqld`.
+    pub db_server: PathBuf,
+    /// The tool that bootstraps a fresh data directory.
+    pub db_install: PathBuf,
+    /// The command-line client, for provisioning the site's database.
+    pub db_client: PathBuf,
+    /// The dump tool, used when moving a site between engines.
+    pub db_dump: PathBuf,
+    /// `LD_LIBRARY_PATH` for a database that ships or needs its own libraries —
+    /// MySQL's Linux build links `libaio.so.1`, which current distributions no
+    /// longer provide.
+    pub db_lib_path: Option<String>,
     pub php_cgi: PathBuf,
     pub nginx: PathBuf,
     /// `LD_LIBRARY_PATH` for a package-based PHP, which runs against the
@@ -296,10 +365,16 @@ pub struct Binaries {
 impl Binaries {
     /// Resolve the bundled binaries from their runtime install roots, applying
     /// the per-platform layout so callers do not hardcode `.exe`.
-    pub fn resolve(php_dir: &Path, mariadb_dir: &Path, nginx_dir: &Path) -> Self {
+    ///
+    /// The database programs are looked up by every name they have carried:
+    /// MariaDB renamed them in 10.5, and MySQL never used the new names at all.
+    pub fn resolve(php_dir: &Path, db_dir: &Path, db_engine: &str, nginx_dir: &Path) -> Self {
         Binaries {
-            mariadbd: mariadb_tool(mariadb_dir, &["mariadbd", "mysqld"]),
-            mariadb_install_db: mariadb_install_db_path(mariadb_dir),
+            db_server: db_tool(db_dir, &["mariadbd", "mysqld"]),
+            db_install: db_install_path(db_dir, db_engine),
+            db_client: db_tool(db_dir, &["mariadb", "mysql"]),
+            db_dump: db_tool(db_dir, &["mariadb-dump", "mysqldump"]),
+            db_lib_path: None,
             php_cgi: php_dir.join(exe_name("php")),
             nginx: nginx_dir.join(exe_name("nginx")),
             php_lib_path: None,
@@ -324,42 +399,62 @@ fn first_existing(candidates: &[PathBuf]) -> PathBuf {
         .unwrap_or_else(|| candidates[0].clone())
 }
 
-/// Resolve a MariaDB tool by trying its modern name and then its MySQL-era one.
+/// Resolve a database tool by trying each name it is published under.
 ///
 /// MariaDB renamed its binaries in 10.5 (`mysqld` → `mariadbd`, `mysql` →
-/// `mariadb`) and only kept compatibility symlinks going forward — a 10.4
-/// bintar has the old names only. Since the version is now the user's choice,
-/// both spellings have to be looked for.
-pub fn mariadb_tool(mariadb_dir: &Path, names: &[&str]) -> PathBuf {
+/// `mariadb`) and only kept compatibility symlinks going forward, so a 10.4
+/// bintar has the old names only — and MySQL uses those old names exclusively.
+pub fn db_tool(db_dir: &Path, names: &[&str]) -> PathBuf {
     let candidates: Vec<PathBuf> = names
         .iter()
         .flat_map(|n| {
             [
-                mariadb_dir.join("bin").join(exe_name(n)),
-                mariadb_dir.join("scripts").join(exe_name(n)),
-                mariadb_dir.join("scripts").join(n),
+                db_dir.join("bin").join(exe_name(n)),
+                db_dir.join("scripts").join(exe_name(n)),
+                db_dir.join("scripts").join(n),
             ]
         })
         .collect();
     first_existing(&candidates)
 }
 
-/// The data-directory bootstrapper moves between distributions: the Windows
-/// package ships `bin/mariadb-install-db.exe`, while the Linux bintar ships
-/// `scripts/mariadb-install-db`, a shell script that needs an explicit
-/// `--basedir` because it does not sit next to the server binary.
-pub fn mariadb_install_db_path(mariadb_dir: &Path) -> PathBuf {
+/// What bootstraps a fresh data directory.
+///
+/// MySQL has no separate program: the server does it itself with
+/// `--initialize-insecure`. MariaDB ships one, and where it lives moves between
+/// distributions — the Windows package puts `mariadb-install-db.exe` in `bin/`,
+/// while the Linux bintar ships `scripts/mariadb-install-db`, a shell script
+/// that needs an explicit `--basedir` because it does not sit next to the server.
+pub fn db_install_path(db_dir: &Path, db_engine: &str) -> PathBuf {
+    if is_mysql(db_engine) {
+        return db_tool(db_dir, &["mysqld"]);
+    }
     if cfg!(windows) {
         first_existing(&[
-            mariadb_dir.join("bin").join("mariadb-install-db.exe"),
-            mariadb_dir.join("bin").join("mysql_install_db.exe"),
+            db_dir.join("bin").join("mariadb-install-db.exe"),
+            db_dir.join("bin").join("mysql_install_db.exe"),
         ])
     } else {
         first_existing(&[
-            mariadb_dir.join("scripts").join("mariadb-install-db"),
-            mariadb_dir.join("scripts").join("mysql_install_db"),
+            db_dir.join("scripts").join("mariadb-install-db"),
+            db_dir.join("scripts").join("mysql_install_db"),
         ])
     }
+}
+
+/// The unix socket the site's database listens on.
+///
+/// Both engines open one whether or not anything uses it, and both default to a
+/// shared path under `/tmp`, so without an explicit per-site socket the second
+/// site to start collides with the first. MySQL additionally refuses to start
+/// if the path exceeds 107 bytes, which a deeply nested site directory can, so
+/// an over-long path falls back to a short one keyed by the site.
+pub fn db_socket(spec: &SiteSpec) -> PathBuf {
+    let preferred = spec.site_root.join("run").join("db.sock");
+    if preferred.as_os_str().len() <= 100 {
+        return preferred;
+    }
+    std::env::temp_dir().join(format!("wppond-{}-{}.sock", spec.slug, spec.mariadb_port))
 }
 
 fn default_backoff() -> wppond_supervisor::Backoff {
@@ -390,15 +485,26 @@ pub fn build_service_specs(
     };
     let disp = |p: &Path| p.to_string_lossy().replace('\\', "/");
 
+    let mut db_args = vec![
+        format!("--defaults-file={}", disp(&conf.join("mariadb/my.cnf"))),
+        format!("--datadir={}", disp(&spec.site_root.join("db"))),
+    ];
+    if is_mysql(&spec.db_engine) {
+        // MySQL will not find its error messages and character sets without
+        // being told where it was unpacked.
+        if let Some(basedir) = bins.db_server.parent().and_then(|p| p.parent()) {
+            db_args.push(format!("--basedir={}", disp(basedir)));
+        }
+    }
     let mariadb = ServiceSpec {
         id: ServiceId(format!("site:{}/mariadb", spec.slug)),
-        program: bins.mariadbd.clone(),
-        args: vec![
-            format!("--defaults-file={}", disp(&conf.join("mariadb/my.cnf"))),
-            format!("--datadir={}", disp(&spec.site_root.join("db"))),
-        ],
+        program: bins.db_server.clone(),
+        args: db_args,
         cwd: spec.site_root.clone(),
-        env: vec![],
+        env: match &bins.db_lib_path {
+            Some(p) => vec![("LD_LIBRARY_PATH".to_string(), p.clone())],
+            None => vec![],
+        },
         readiness: Readiness::TcpPort {
             host: loopback,
             port: spec.mariadb_port,
@@ -856,28 +962,66 @@ require __DIR__ . '/index.php';
         s
     }
 
-    /// my.cnf for the per-site MariaDB instance (TCP on loopback + named pipe).
+    /// my.cnf for the site's database server.
+    ///
+    /// The two engines disagree about enough of this to be worth spelling out:
+    /// an option the running server does not recognise is fatal, not a warning,
+    /// so nothing here may be emitted unconditionally.
     pub fn render_my_cnf(spec: &SiteSpec) -> String {
         let datadir = fwd(&spec.site_root.join("db"));
+        let run = fwd(&spec.site_root.join("run"));
+        let logs = fwd(&spec.site_root.join("logs"));
+        let mysql = super::is_mysql(&spec.db_engine);
         let mut s = String::new();
         s.push_str("[mysqld]\n");
         s.push_str(&format!("port={}\n", spec.mariadb_port));
         s.push_str(&format!("datadir=\"{datadir}\"\n"));
         s.push_str("bind-address=127.0.0.1\n");
-        // named_pipe is a Windows-only transport; mariadbd aborts with
-        // "unknown variable" if it appears on Linux. lower_case_table_names=2
-        // (store as given, compare case-insensitively) likewise requires a
-        // case-insensitive filesystem — on Linux it must be 0, or the server
-        // silently downgrades it and warns on every start.
-        if cfg!(windows) {
-            s.push_str("named_pipe=ON\n");
-            s.push_str("lower_case_table_names=2\n");
-        } else {
-            s.push_str("lower_case_table_names=0\n");
-        }
+        // Both engines open a socket whether or not anything uses it, and both
+        // default to a shared path under /tmp, so two sites would collide.
+        s.push_str(&format!("socket=\"{}\"\n", fwd(&super::db_socket(spec))));
+        s.push_str(&format!("pid-file=\"{run}/db.pid\"\n"));
         s.push_str("innodb_buffer_pool_size=256M\n");
-        s.push_str("skip-name-resolve=ON\n");
+
+        if mysql {
+            s.push_str(&format!("log-error=\"{logs}/mysql-error.log\"\n"));
+            // X Protocol would take port 33060 from whichever site starts first.
+            s.push_str("mysqlx=OFF\n");
+            s.push_str("lower_case_table_names=0\n");
+            // How the site user is allowed to authenticate. 8.4 dropped
+            // default_authentication_plugin and gates the old plugin behind its
+            // own switch instead; emitting the wrong one aborts startup.
+            let (maj, min) = mysql_series(&spec.db_version);
+            if (maj, min) >= (8, 4) {
+                s.push_str("mysql_native_password=ON\n");
+            } else {
+                s.push_str("default_authentication_plugin=mysql_native_password\n");
+            }
+            // skip-name-resolve is deliberately absent: MySQL's initializer
+            // authorises root for `localhost` only, and provisioning reaches it
+            // over the socket, so nothing needs the reverse lookup suppressed.
+        } else {
+            // named_pipe is a Windows-only transport; mariadbd aborts with
+            // "unknown variable" if it appears on Linux. lower_case_table_names=2
+            // (store as given, compare case-insensitively) likewise requires a
+            // case-insensitive filesystem — on Linux it must be 0, or the server
+            // silently downgrades it and warns on every start.
+            if cfg!(windows) {
+                s.push_str("named_pipe=ON\n");
+                s.push_str("lower_case_table_names=2\n");
+            } else {
+                s.push_str("lower_case_table_names=0\n");
+            }
+            s.push_str("skip-name-resolve=ON\n");
+        }
         s
+    }
+
+    /// The `major.minor` series of a MySQL version, which decides which
+    /// authentication options the server accepts.
+    fn mysql_series(version: &str) -> (u32, u32) {
+        let mut it = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        (it.next().unwrap_or(8), it.next().unwrap_or(0))
     }
 }
 
@@ -891,6 +1035,7 @@ mod tests {
             domain: "demo.local".into(),
             site_root: PathBuf::from("D:\\wppond\\data\\sites\\demo"),
             php_version: "8.5.5".into(),
+            db_engine: "mariadb".into(),
             db_version: "11.8.8".into(),
             db_name: "demo".into(),
             db_user: "wp".into(),
@@ -926,8 +1071,11 @@ mod tests {
     fn php_ini_flag_precedes_the_router_script() {
         let spec = spec();
         let bins = Binaries {
-            mariadbd: PathBuf::from("mariadbd"),
-            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            db_server: PathBuf::from("mariadbd"),
+            db_install: PathBuf::from("mariadb-install-db"),
+            db_client: PathBuf::from("mariadb"),
+            db_dump: PathBuf::from("mariadb-dump"),
+            db_lib_path: None,
             php_cgi: PathBuf::from("php"),
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
@@ -954,8 +1102,11 @@ mod tests {
         let mut spec = spec();
         spec.php_fastcgi = true;
         let bins = Binaries {
-            mariadbd: PathBuf::from("mariadbd"),
-            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            db_server: PathBuf::from("mariadbd"),
+            db_install: PathBuf::from("mariadb-install-db"),
+            db_client: PathBuf::from("mariadb"),
+            db_dump: PathBuf::from("mariadb-dump"),
+            db_lib_path: None,
             php_cgi: PathBuf::from("php"),
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
@@ -1025,8 +1176,11 @@ mod tests {
     #[test]
     fn the_site_runs_apache_only_when_it_is_selected_and_installed() {
         let bins = |apache: Option<ApacheBins>| Binaries {
-            mariadbd: PathBuf::from("mariadbd"),
-            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            db_server: PathBuf::from("mariadbd"),
+            db_install: PathBuf::from("mariadb-install-db"),
+            db_client: PathBuf::from("mariadb"),
+            db_dump: PathBuf::from("mariadb-dump"),
+            db_lib_path: None,
             php_cgi: PathBuf::from("php"),
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
@@ -1066,6 +1220,31 @@ mod tests {
     }
 
     #[test]
+    fn my_cnf_for_mysql_differs_where_the_engines_do() {
+        let mut spec = spec();
+        spec.db_engine = "mysql".into();
+        spec.db_version = "8.4.6".into();
+        let c = config::render_my_cnf(&spec);
+        // X Protocol would take 33060 from whichever site started first.
+        assert!(c.contains("mysqlx=OFF"));
+        // 8.4 gates the old auth plugin behind its own switch...
+        assert!(c.contains("mysql_native_password=ON"));
+        assert!(!c.contains("default_authentication_plugin"));
+        // ...and MySQL rejects MariaDB-only options outright.
+        assert!(!c.contains("named_pipe"));
+        // Provisioning reaches root over the socket, which needs name
+        // resolution left alone.
+        assert!(!c.contains("skip-name-resolve"));
+        assert!(c.contains("socket="));
+
+        // 8.0 spells the same intent the other way round.
+        spec.db_version = "8.0.43".into();
+        let c = config::render_my_cnf(&spec);
+        assert!(c.contains("default_authentication_plugin=mysql_native_password"));
+        assert!(!c.contains("mysql_native_password=ON"));
+    }
+
+    #[test]
     fn my_cnf_omits_windows_only_settings_off_windows() {
         let c = config::render_my_cnf(&spec());
         if cfg!(windows) {
@@ -1086,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn mariadb_tools_fall_back_to_the_mysql_era_names() {
+    fn db_tools_fall_back_to_the_mysql_era_names() {
         let dir = std::env::temp_dir().join(format!("wppond-mdbnames-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -1095,14 +1274,16 @@ mod tests {
         // A 10.4-era layout: only the old names exist.
         std::fs::write(dir.join("bin").join(exe_name("mysqld")), b"x").unwrap();
         std::fs::write(dir.join("scripts").join("mysql_install_db"), b"x").unwrap();
-        assert!(mariadb_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mysqld")));
+        assert!(db_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mysqld")));
         if !cfg!(windows) {
-            assert!(mariadb_install_db_path(&dir).ends_with("mysql_install_db"));
+            assert!(db_install_path(&dir, "mariadb").ends_with("mysql_install_db"));
         }
+        // MySQL initialises its own data directory, so the server is the tool.
+        assert!(db_install_path(&dir, "mysql").ends_with(exe_name("mysqld")));
 
         // Once the modern name is there it wins.
         std::fs::write(dir.join("bin").join(exe_name("mariadbd")), b"x").unwrap();
-        assert!(mariadb_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mariadbd")));
+        assert!(db_tool(&dir, &["mariadbd", "mysqld"]).ends_with(exe_name("mariadbd")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1110,8 +1291,11 @@ mod tests {
     #[test]
     fn every_service_records_its_own_pid_file() {
         let bins = Binaries {
-            mariadbd: PathBuf::from("mariadbd"),
-            mariadb_install_db: PathBuf::from("mariadb-install-db"),
+            db_server: PathBuf::from("mariadbd"),
+            db_install: PathBuf::from("mariadb-install-db"),
+            db_client: PathBuf::from("mariadb"),
+            db_dump: PathBuf::from("mariadb-dump"),
+            db_lib_path: None,
             php_cgi: PathBuf::from("php"),
             nginx: PathBuf::from("nginx"),
             php_lib_path: None,
@@ -1143,8 +1327,11 @@ mod tests {
             php_lib_path: None,
             php_fcgi: None,
             apache: None,
-            mariadbd: PathBuf::from("mariadbd.exe"),
-            mariadb_install_db: PathBuf::from("mariadb-install-db.exe"),
+            db_server: PathBuf::from("mariadbd.exe"),
+            db_install: PathBuf::from("mariadb-install-db.exe"),
+            db_client: PathBuf::from("mariadb.exe"),
+            db_dump: PathBuf::from("mariadb-dump.exe"),
+            db_lib_path: None,
             php_cgi: PathBuf::from("php.exe"),
             nginx: PathBuf::from("nginx.exe"),
         };

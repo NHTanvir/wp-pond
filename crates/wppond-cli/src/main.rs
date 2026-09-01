@@ -150,6 +150,7 @@ async fn cmd_create(
         path: paths.site_dir(name).to_string_lossy().into_owned(),
         php_version: php.to_string(),
         web_server: "nginx".into(),
+        db_engine: "mariadb".into(),
         db_version: cfg.default_mariadb.clone(),
         db_name: name.to_string(),
         http_port: http,

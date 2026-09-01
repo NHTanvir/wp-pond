@@ -41,6 +41,7 @@ pub fn tool_dir(tool: Tool) -> &'static str {
     match tool {
         Tool::Php => "php",
         Tool::MariaDb => "mariadb",
+        Tool::MySql => "mysql",
         Tool::Nginx => "nginx",
         Tool::Apache => "apache",
         Tool::WpCli => "wp-cli",

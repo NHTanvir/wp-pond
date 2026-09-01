@@ -4,7 +4,7 @@ use crate::db::Db;
 use crate::error::Result;
 use crate::models::{NewSite, Site, SiteStatus};
 
-const COLS: &str = "id,name,domain,path,php_version,web_server,db_version,db_name,\
+const COLS: &str = "id,name,domain,path,php_version,web_server,db_engine,db_version,db_name,\
 http_port,https_port,status,xdebug_enabled,created_at,updated_at";
 
 fn row_to_site(r: &Row) -> rusqlite::Result<Site> {
@@ -15,6 +15,7 @@ fn row_to_site(r: &Row) -> rusqlite::Result<Site> {
         path: r.get("path")?,
         php_version: r.get("php_version")?,
         web_server: r.get("web_server")?,
+        db_engine: r.get("db_engine")?,
         db_version: r.get("db_version")?,
         db_name: r.get("db_name")?,
         http_port: r.get::<_, i64>("http_port")? as u16,
@@ -30,14 +31,16 @@ pub fn create_site(db: &Db, n: &NewSite) -> Result<Site> {
     db.with_conn(|c| {
         c.execute(
             "INSERT INTO sites
-             (name,domain,path,php_version,web_server,db_version,db_name,http_port,https_port)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             (name,domain,path,php_version,web_server,db_engine,db_version,db_name,
+              http_port,https_port)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 n.name,
                 n.domain,
                 n.path,
                 n.php_version,
                 n.web_server,
+                n.db_engine,
                 n.db_version,
                 n.db_name,
                 n.http_port as i64,
@@ -113,11 +116,16 @@ pub fn update_php_version(db: &Db, id: i64, php_version: &str) -> Result<()> {
     })
 }
 
-pub fn update_db_version(db: &Db, id: i64, db_version: &str) -> Result<()> {
+/// Record the engine and version a site's database now runs on.
+///
+/// One statement, because they only ever change together: an engine without its
+/// version names a runtime that was never downloaded.
+pub fn update_database(db: &Db, id: i64, engine: &str, version: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
-            "UPDATE sites SET db_version=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
-            params![id, db_version],
+            "UPDATE sites SET db_engine=?2, db_version=?3, \
+             updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, engine, version],
         )?;
         Ok(())
     })
@@ -169,6 +177,7 @@ mod tests {
                 path: "/sites/demo".into(),
                 php_version: "8.5.5".into(),
                 web_server: "nginx".into(),
+                db_engine: "mariadb".into(),
                 db_version: "11.8.8".into(),
                 db_name: "demo".into(),
                 http_port: 10000,
@@ -184,12 +193,13 @@ mod tests {
         let site = seed(&db);
 
         update_php_version(&db, site.id, "7.4.33").unwrap();
-        update_db_version(&db, site.id, "10.6.21").unwrap();
+        update_database(&db, site.id, "mysql", "8.4.6").unwrap();
         update_web_server(&db, site.id, "apache").unwrap();
 
         let got = get_site(&db, site.id).unwrap().expect("site");
         assert_eq!(got.php_version, "7.4.33");
-        assert_eq!(got.db_version, "10.6.21");
+        assert_eq!(got.db_engine, "mysql");
+        assert_eq!(got.db_version, "8.4.6");
         assert_eq!(got.web_server, "apache");
         // Every switch is a change worth recording.
         assert!(got.updated_at >= site.updated_at);

@@ -24,6 +24,8 @@ pub use resolver::{tool_dir, Resolver};
 pub enum Tool {
     Php,
     MariaDb,
+    /// Oracle MySQL, the alternative database engine.
+    MySql,
     Nginx,
     /// Apache httpd, the alternative per-site web server.
     Apache,
@@ -75,6 +77,7 @@ impl Platform {
 pub enum ArchiveKind {
     Zip,
     TarGz,
+    TarXz,
     RawExe,
     RawPhar,
     RawPhp,
@@ -428,12 +431,53 @@ fn dynamic_mariadb_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
     })
 }
 
+/// Build a download spec for any MySQL version.
+///
+/// Oracle keeps every release under one archive path, so a version the user
+/// picks resolves without the manifest knowing it. The **minimal** server
+/// tarball is used deliberately: the full Linux distribution is ~900 MB, almost
+/// all of it debug symbols and the test suite, while the minimal one is ~66 MB
+/// and carries the server and client programs a site needs.
+fn dynamic_mysql_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
+    let mut it = version.split('.');
+    let series = format!("{}.{}", it.next()?, it.next()?);
+    let base = format!("https://cdn.mysql.com/archives/mysql-{series}");
+    let (file, kind, dir, exe_rel) = match platform {
+        Platform::LinuxX64 => (
+            format!("mysql-{version}-linux-glibc2.28-x86_64-minimal.tar.xz"),
+            ArchiveKind::TarXz,
+            format!("mysql-{version}-linux-glibc2.28-x86_64-minimal/"),
+            "bin/mysqld".to_string(),
+        ),
+        Platform::WindowsX64 => (
+            format!("mysql-{version}-winx64.zip"),
+            ArchiveKind::Zip,
+            format!("mysql-{version}-winx64/"),
+            "bin/mysqld.exe".to_string(),
+        ),
+        Platform::MacArm64 | Platform::MacX64 => return None,
+    };
+    Some(ToolSpec {
+        tool: Tool::MySql,
+        version: version.to_string(),
+        platform,
+        url: format!("{base}/{file}"),
+        sha256: String::new(),
+        size: None,
+        kind,
+        strip_prefix: Some(dir),
+        exe_rel,
+        license_files: Vec::new(),
+    })
+}
+
 /// A spec for a version the pinned manifest does not carry, if one can be
 /// synthesized for this tool.
 fn dynamic_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
     match tool {
         Tool::Php => dynamic_php_spec(tool, version, platform),
         Tool::MariaDb => dynamic_mariadb_spec(version, platform),
+        Tool::MySql => dynamic_mysql_spec(version, platform),
         _ => None,
     }
 }
@@ -654,6 +698,9 @@ impl RuntimeManager {
             ArchiveKind::Zip => extract::extract_zip(archive, &tmp, spec.strip_prefix.as_deref())?,
             ArchiveKind::TarGz => {
                 extract::extract_tar_gz(archive, &tmp, spec.strip_prefix.as_deref())?
+            }
+            ArchiveKind::TarXz => {
+                extract::extract_tar_xz(archive, &tmp, spec.strip_prefix.as_deref())?
             }
             ArchiveKind::RawExe | ArchiveKind::RawPhar | ArchiveKind::RawPhp => {
                 let dest = tmp.join(&spec.exe_rel);
@@ -876,6 +923,27 @@ mod tests {
 
         // nginx has no such pattern wired up, so it stays manifest-only.
         assert!(dynamic_spec(Tool::Nginx, "1.30.4", Platform::LinuxX64).is_none());
+    }
+
+    #[test]
+    fn any_mysql_release_resolves_to_the_minimal_tarball() {
+        let spec = dynamic_spec(Tool::MySql, "8.4.6", Platform::LinuxX64).expect("linux spec");
+        assert_eq!(
+            spec.url,
+            "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.6-linux-glibc2.28-x86_64-minimal.tar.xz"
+        );
+        // The full tarball is ~900 MB and mostly debug symbols.
+        assert!(spec.url.contains("-minimal."), "{}", spec.url);
+        assert_eq!(spec.kind, ArchiveKind::TarXz);
+        assert_eq!(spec.exe_rel, "bin/mysqld");
+        assert_eq!(
+            spec.strip_prefix.as_deref(),
+            Some("mysql-8.4.6-linux-glibc2.28-x86_64-minimal/")
+        );
+
+        let win = dynamic_spec(Tool::MySql, "9.4.0", Platform::WindowsX64).expect("win spec");
+        assert!(win.url.ends_with("mysql-9.4.0-winx64.zip"), "{}", win.url);
+        assert_eq!(win.exe_rel, "bin/mysqld.exe");
     }
 
     #[test]

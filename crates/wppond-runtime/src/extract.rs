@@ -110,6 +110,25 @@ pub fn extract_zip(
     Ok(())
 }
 
+/// Extract a `.tar.xz` archive.
+///
+/// The payload is expanded in memory first: the pure-Rust xz decoder here is
+/// whole-buffer, and pulling in a streaming one would mean a liblzma C build,
+/// which the rest of this crate is deliberately free of. That is affordable
+/// because the archives this reads are the *minimal* server tarballs — tens of
+/// megabytes, not the ~900 MB full distributions.
+pub fn extract_tar_xz(
+    archive: &Path,
+    dest: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let file = fs::File::open(archive)?;
+    let mut plain = Vec::new();
+    lzma_rs::xz_decompress(&mut io::BufReader::new(file), &mut plain)
+        .map_err(|e| RuntimeError::Other(format!("xz decode {}: {e}", archive.display())))?;
+    unpack_tar(tar::Archive::new(io::Cursor::new(plain)), dest, strip_prefix)
+}
+
 /// Extract a `.tar.gz` into `dest`, applying `strip_prefix` and rejecting unsafe paths.
 pub fn extract_tar_gz(
     archive: &Path,
@@ -118,7 +137,15 @@ pub fn extract_tar_gz(
 ) -> Result<(), RuntimeError> {
     let file = fs::File::open(archive)?;
     let gz = flate2::read::GzDecoder::new(file);
-    let mut ar = tar::Archive::new(gz);
+    unpack_tar(tar::Archive::new(gz), dest, strip_prefix)
+}
+
+/// Unpack tar entries into `dest`, rejecting any path that escapes it.
+fn unpack_tar<R: io::Read>(
+    mut ar: tar::Archive<R>,
+    dest: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<(), RuntimeError> {
     for entry in ar.entries()? {
         let mut entry = entry?;
         let name = entry.path()?.to_string_lossy().into_owned();

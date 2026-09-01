@@ -8,6 +8,7 @@ fn sample() -> NewSite {
         path: "D:/wppond/data/sites/demo".into(),
         php_version: "8.5.5".into(),
         web_server: "nginx".into(),
+        db_engine: "mariadb".into(),
         db_version: "11.8.8".into(),
         db_name: "demo".into(),
         http_port: 10000,

@@ -24,6 +24,12 @@ const LINUX_INDEX: &str = "https://dl.static-php.dev/static-php-cli/bulk/";
 const WINDOWS_INDEX: &str = "https://windows.php.net/downloads/releases/archives/";
 /// Directory index of every MariaDB release ever published.
 const MARIADB_INDEX: &str = "https://archive.mariadb.org/";
+/// Oracle's archive page, which lists every MySQL release in a select element.
+const MYSQL_INDEX: &str = "https://downloads.mysql.com/archives/community/";
+
+/// Oldest MySQL offered. WordPress needs 5.7+, and the minimal tarballs this
+/// installs from only exist for 8.0 onwards.
+const MYSQL_OLDEST: (u32, u32) = (8, 0);
 
 /// Oldest MariaDB offered. Older series have no `bintar-linux-systemd-x86_64`
 /// artifact, and their data directories predate what a modern `mariadb-upgrade`
@@ -104,6 +110,41 @@ pub fn mariadb_versions(cache_dir: &Path, ttl: Duration) -> Result<Vec<String>, 
         });
         v
     })
+}
+
+/// Every installable MySQL version, newest first.
+pub fn mysql_versions(cache_dir: &Path, ttl: Duration) -> Result<Vec<String>, RuntimeError> {
+    let path = cache_dir.join("mysql-versions.json");
+    cached_list(&path, ttl, || {
+        let body = download::fetch_text(MYSQL_INDEX)?;
+        Ok(scrape_mysql(&body))
+    })
+    .map(|mut v| {
+        v.retain(|s| {
+            let (maj, min, _) = parse_semver(s);
+            (maj, min) >= MYSQL_OLDEST
+        });
+        v
+    })
+}
+
+/// Pull `x.y.z` out of the version options on Oracle's archive page.
+fn scrape_mysql(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in body.split('"') {
+        if part.len() > 12
+            || part.split('.').count() != 3
+            || !part.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            continue;
+        }
+        if seen.insert(part.to_string()) {
+            out.push(part.to_string());
+        }
+    }
+    sort_desc(&mut out);
+    out
 }
 
 /// Pull `x.y.z` out of the archive index's `mariadb-<version>/` directory links.
@@ -358,6 +399,36 @@ mod tests {
         .unwrap();
         let got = mariadb_versions(&dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["11.8.8", "10.4.34"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrapes_the_mysql_archive_page() {
+        let body = r#"<option value="8.0.43">8.0.43</option>
+                      <option value="8.4.6">8.4.6</option>
+                      <option value="9.4.0">9.4.0</option>
+                      <option value="5.7.44">5.7.44</option>
+                      <a href="/x/1.2">not a release</a>"#;
+        let v = scrape_mysql(body);
+        assert_eq!(v, vec!["9.4.0", "8.4.6", "8.0.43", "5.7.44"]);
+    }
+
+    #[test]
+    fn mysql_list_drops_releases_with_no_minimal_tarball() {
+        let dir = std::env::temp_dir().join(format!("wppond-mysqlv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = CachedIndex {
+            fetched_at: now_secs(),
+            versions: vec!["9.4.0".into(), "8.0.43".into(), "5.7.44".into()],
+        };
+        fs::write(
+            dir.join("mysql-versions.json"),
+            serde_json::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+        let got = mysql_versions(&dir, DEFAULT_TTL).unwrap();
+        assert_eq!(got, vec!["9.4.0", "8.0.43"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
