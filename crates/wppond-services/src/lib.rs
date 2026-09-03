@@ -324,21 +324,24 @@ impl SiteRuntime {
             "--databases".to_string(),
             self.spec.db_name.clone(),
         ])
-        .stdout(std::process::Stdio::from(file));
+        .stdout(std::process::Stdio::from(file))
+        .stderr(std::process::Stdio::piped());
         if let Some(libs) = &bins.db_lib_path {
             cmd.env("LD_LIBRARY_PATH", libs);
         }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let out = cmd
-            .output()
+        // Spawned rather than `output()`: that convenience method *replaces*
+        // whatever stdio was configured with pipes of its own, so the dump went
+        // into a buffer nobody read and the file stayed empty.
+        let (status, stderr) = run_with_stdio(cmd)
             .await
             .map_err(|e| ServiceError::Other(format!("database dump: {e}")))?;
-        if !out.status.success() {
+        if !status.success() {
             return Err(ServiceError::Other(format!(
                 "dumping {} failed: {}",
                 self.spec.db_name,
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr.trim()
             )));
         }
         // An empty dump would restore an empty site over a working one.
@@ -361,21 +364,23 @@ impl SiteRuntime {
         let mut cmd = tokio::process::Command::new(&bins.db_client);
         self.db_connect_args(&mut cmd);
         cmd.arg("--user=root")
-            .stdin(std::process::Stdio::from(file));
+            .stdin(std::process::Stdio::from(file))
+            .stderr(std::process::Stdio::piped());
         if let Some(libs) = &bins.db_lib_path {
             cmd.env("LD_LIBRARY_PATH", libs);
         }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let out = cmd
-            .output()
+        // As with the dump: `output()` would have replaced this stdin with an
+        // empty pipe, and the restore would have "succeeded" having read nothing.
+        let (status, stderr) = run_with_stdio(cmd)
             .await
             .map_err(|e| ServiceError::Other(format!("database restore: {e}")))?;
-        if !out.status.success() {
+        if !status.success() {
             return Err(ServiceError::Other(format!(
                 "restoring {} failed: {}",
                 self.spec.db_name,
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr.trim()
             )));
         }
         Ok(())
@@ -724,6 +729,24 @@ pub fn build_service_specs(
     };
 
     vec![mariadb, php, web]
+}
+
+/// Run a command whose stdio is already configured, returning its status and
+/// whatever it wrote to stderr.
+///
+/// `Command::output()` cannot be used for these: it overrides stdout *and*
+/// stdin with pipes of its own, which silently defeats a redirect to a file.
+async fn run_with_stdio(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    use tokio::io::AsyncReadExt as _;
+    let mut child = cmd.spawn()?;
+    let mut stderr = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut stderr).await;
+    }
+    let status = child.wait().await?;
+    Ok((status, stderr))
 }
 
 /// nginx requires forward slashes in paths even on Windows.
