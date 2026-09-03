@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[lib]
+name = "wppond_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "wppond-app"
 path = "src/main.rs"

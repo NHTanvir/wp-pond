@@ -386,7 +386,7 @@ function renderAccess() {
   banner.hidden = false;
 }
 
-async function probeAccess(id) {
+async function probeAccess(id, attempt) {
   try {
     accessById[id] = await invoke('site_access', { id });
   } catch (e) {
@@ -394,6 +394,14 @@ async function probeAccess(id) {
     return;
   }
   if (sel && sel.id === id) renderAccess();
+  // The front proxy is spawned and waited on during create/start, but a probe
+  // that lands in the same instant can still catch it mid-startup — and a
+  // banner saying a working site will not load is worse than a slow one. Retry
+  // once, quietly, before leaving the warning on screen.
+  const a = accessById[id];
+  if (a && !a.ok && !attempt) {
+    setTimeout(() => probeAccess(id, 1), 2500);
+  }
 }
 
 $('accessFix').addEventListener('click', async () => {

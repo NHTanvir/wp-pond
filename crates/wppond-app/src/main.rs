@@ -4,37 +4,35 @@
 //! lives in the engine ([`state::AppState`] + [`ops`]). See plan §10.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod access;
-mod dto;
-mod elevate;
-mod error;
-mod ops;
-mod state;
-
 use std::sync::Arc;
-
-use tokio::sync::Mutex;
 
 use tauri::Manager;
 use wppond_router::Router;
 
-use dto::{CreateSiteOpts, SiteDto};
-use error::CmdError;
-use state::AppState;
+use wppond_app::dto::{CreateSiteOpts, SiteDto};
+use wppond_app::{access, ops, AppState, CmdError};
 
-type AppStateHandle = Arc<Mutex<AppState>>;
+/// The engine, shared by every command.
+///
+/// Deliberately **not** behind one big mutex. Each subsystem already guards its
+/// own state (the store holds a mutex over its connection, the supervisor and
+/// the router over their process handles), and a single lock around all of them
+/// meant a long operation — downloading a PHP release, moving WordPress between
+/// versions — blocked every other command, including the ones the UI needs to
+/// stay responsive. The window froze for the duration.
+type AppStateHandle = Arc<AppState>;
 
 #[tauri::command]
 async fn list_php_versions(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_php_versions(&s).await
 }
 
 #[tauri::command]
 async fn list_sites(state: tauri::State<'_, AppStateHandle>) -> Result<Vec<SiteDto>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_sites(&s)
 }
 
@@ -43,25 +41,25 @@ async fn create_site(
     state: tauri::State<'_, AppStateHandle>,
     opts: CreateSiteOpts,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::create_site(&s, &opts).await
 }
 
 #[tauri::command]
 async fn start_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::start_site(&s, id).await
 }
 
 #[tauri::command]
 async fn stop_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::stop_site(&s, id).await
 }
 
 #[tauri::command]
 async fn delete_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::delete_site(&s, id).await
 }
 
@@ -71,7 +69,7 @@ async fn set_xdebug(
     id: i64,
     on: bool,
 ) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::set_xdebug(&s, id, on)
 }
 
@@ -79,7 +77,7 @@ async fn set_xdebug(
 async fn list_blueprints(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<wppond_store::Blueprint>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_blueprints(&s)
 }
 
@@ -90,7 +88,7 @@ async fn create_blueprint(
     php_version: String,
     wp_version: String,
 ) -> Result<i64, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::create_blueprint(&s, &name, &php_version, &wp_version)
 }
 
@@ -100,7 +98,7 @@ async fn export_site(
     id: i64,
     dest: String,
 ) -> Result<String, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::export_site(&s, id, std::path::PathBuf::from(dest))
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -111,7 +109,7 @@ async fn import_site(
     zip: String,
     name: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::import_site(&s, std::path::PathBuf::from(zip), &name).await
 }
 
@@ -121,19 +119,19 @@ async fn clone_site(
     id: i64,
     new_name: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::clone_site(&s, id, &new_name).await
 }
 
 #[tauri::command]
 async fn start_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::start_mailpit(&s).await
 }
 
 #[tauri::command]
 async fn stop_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::stop_mailpit(&s).await
 }
 
@@ -142,7 +140,7 @@ async fn enable_adminer(
     state: tauri::State<'_, AppStateHandle>,
     site_id: i64,
 ) -> Result<String, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::enable_adminer(&s, site_id).await
 }
 
@@ -152,7 +150,7 @@ async fn change_php_version(
     id: i64,
     version: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::change_php_version(&s, id, &version).await
 }
 
@@ -160,7 +158,7 @@ async fn change_php_version(
 async fn list_wp_versions(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_wp_versions(&s).await
 }
 
@@ -170,7 +168,7 @@ async fn change_wp_version(
     id: i64,
     version: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::change_wp_version(&s, id, &version).await
 }
 
@@ -180,7 +178,7 @@ async fn set_site_https(
     id: i64,
     on: bool,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::set_site_https(&s, id, on).await
 }
 
@@ -190,7 +188,7 @@ async fn wp_admin_login(
     id: i64,
     user: Option<String>,
 ) -> Result<String, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::wp_admin_login(&s, id, user.as_deref()).await
 }
 
@@ -199,7 +197,7 @@ async fn list_admin_users(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
 ) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_admin_users(&s, id).await
 }
 
@@ -213,7 +211,7 @@ async fn list_db_versions(
     state: tauri::State<'_, AppStateHandle>,
     engine: String,
 ) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::list_db_versions(&s, &engine).await
 }
 
@@ -224,7 +222,7 @@ async fn change_database(
     engine: String,
     version: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::change_database(&s, id, &engine, &version).await
 }
 
@@ -232,7 +230,7 @@ async fn change_database(
 async fn list_web_servers(
     state: tauri::State<'_, AppStateHandle>,
 ) -> Result<Vec<ops::WebServerOption>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     Ok(ops::list_web_servers(&s))
 }
 
@@ -242,7 +240,7 @@ async fn change_web_server(
     id: i64,
     server: String,
 ) -> Result<SiteDto, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::change_web_server(&s, id, &server).await
 }
 
@@ -251,7 +249,7 @@ async fn site_access(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
 ) -> Result<access::SiteAccess, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::site_access(&s, id).await
 }
 
@@ -260,13 +258,13 @@ async fn fix_site_access(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
 ) -> Result<access::SiteAccess, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::fix_site_access(&s, id).await
 }
 
 #[tauri::command]
 async fn trust_ssl(state: tauri::State<'_, AppStateHandle>) -> Result<Vec<String>, CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     ops::trust_ssl(&s).await
 }
 
@@ -277,7 +275,7 @@ fn open_url(url: String) -> Result<(), CmdError> {
 
 #[tauri::command]
 async fn open_folder(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     let site = wppond_store::repo::sites::get_site(&s.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let path = s.paths.site_app(&site.name);
@@ -286,7 +284,7 @@ async fn open_folder(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result
 
 #[tauri::command]
 async fn open_shell(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
-    let s = state.lock().await;
+    let s = state.inner().clone();
     let site = wppond_store::repo::sites::get_site(&s.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let path = s.paths.site_app(&site.name);
@@ -373,6 +371,19 @@ fn reconcile_on_start(state: &AppState) {
             }
         }
     }
+    // The front proxy is left behind the same way a site's services are — and
+    // its workers survive their master, holding 80/443 with a configuration
+    // from a previous session.
+    let router_pid = state.paths.router_dir().join("logs").join("nginx.pid");
+    if let Ok(text) = std::fs::read_to_string(&router_pid) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            if wppond_supervisor::pid_alive(pid) {
+                tracing::info!(pid, "reaping a front proxy left over from an earlier run");
+                wppond_router::signal_process_group(pid);
+            }
+        }
+        let _ = std::fs::remove_file(&router_pid);
+    }
     match wppond_store::repo::sites::mark_all_stopped(&state.db) {
         Ok(n) if n > 0 => tracing::info!(sites = n, "reset stale running status at start-up"),
         Ok(_) => {}
@@ -385,7 +396,7 @@ fn main() {
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
     tracing::info!(data = %state.paths.data_dir().display(), "WP Pond starting");
     reconcile_on_start(&state);
-    let handle: AppStateHandle = Arc::new(Mutex::new(state));
+    let handle: AppStateHandle = Arc::new(state);
 
     tauri::Builder::default()
         .manage(handle)
@@ -395,9 +406,8 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let st = window.state::<AppStateHandle>().inner().clone();
                 tauri::async_runtime::block_on(async move {
-                    let s = st.lock().await;
-                    let _ = s.router.stop().await;
-                    let _ = s.supervisor.stop_all().await;
+                    let _ = st.router.stop().await;
+                    let _ = st.supervisor.stop_all().await;
                 });
             }
         })

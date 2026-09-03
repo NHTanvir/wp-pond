@@ -13,6 +13,7 @@ name = "wppond"
 path = "src/main.rs"
 
 [dependencies]
+wppond-app = { path = "../wppond-app" }
 wppond-core.workspace = true
 wppond-store.workspace = true
 wppond-runtime.workspace = true

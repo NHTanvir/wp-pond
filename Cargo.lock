@@ -5556,6 +5556,7 @@ dependencies = [
  "anyhow",
  "clap",
  "tokio",
+ "wppond-app",
  "wppond-core",
  "wppond-provision",
  "wppond-router",

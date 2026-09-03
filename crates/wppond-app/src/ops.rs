@@ -10,6 +10,35 @@ use crate::dto::{CreateSiteOpts, SiteDto};
 use crate::error::{CmdError, CmdResult};
 use crate::state::AppState;
 
+/// Run blocking work — a download, an archive extraction — without stalling the
+/// async runtime.
+///
+/// The runtime crate is synchronous on purpose (no async HTTP stack), so calling
+/// it directly from a command holds a runtime worker for as long as the download
+/// takes. With every Tauri command sharing those workers, moving WordPress
+/// between versions or fetching a PHP release froze the window until it
+/// finished. `block_in_place` hands this worker's other tasks to a sibling
+/// thread for the duration.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
+}
+
+/// Acquire a bundled runtime, off the async path.
+fn ensure_tool(
+    state: &AppState,
+    tool: wppond_runtime::Tool,
+    version: &str,
+) -> CmdResult<std::path::PathBuf> {
+    Ok(blocking(|| {
+        state.runtime.ensure(
+            tool,
+            version,
+            wppond_runtime::Platform::current(),
+            |_, _| {},
+        )
+    })?)
+}
+
 pub fn list_sites(state: &AppState) -> CmdResult<Vec<SiteDto>> {
     Ok(repo::sites::list_sites(&state.db)?
         .iter()
@@ -198,12 +227,7 @@ pub async fn clone_site(state: &AppState, id: i64, new_name: &str) -> CmdResult<
 /// Start the global Mailpit mail-capture service (SMTP + web UI). Requires the
 /// Mailpit runtime (downloaded on demand).
 pub async fn start_mailpit(state: &AppState) -> CmdResult<()> {
-    let exe = state.runtime.ensure(
-        wppond_runtime::Tool::Mailpit,
-        "1.28.0",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let exe = ensure_tool(state, wppond_runtime::Tool::Mailpit, "1.28.0")?;
     let spec = wppond_supervisor::ServiceSpec {
         id: wppond_supervisor::ServiceId("global/mailpit".into()),
         program: exe,
@@ -245,12 +269,7 @@ pub async fn stop_mailpit(state: &AppState) -> CmdResult<()> {
 pub async fn enable_adminer(state: &AppState, site_id: i64) -> CmdResult<String> {
     let site = repo::sites::get_site(&state.db, site_id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {site_id}")))?;
-    let adminer = state.runtime.ensure(
-        wppond_runtime::Tool::Adminer,
-        "5.4.2",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let adminer = ensure_tool(state, wppond_runtime::Tool::Adminer, "5.4.2")?;
     let dest = state.paths.site_app(&site.name).join("adminer.php");
     if let Some(p) = dest.parent() {
         std::fs::create_dir_all(p).map_err(|e| CmdError::Internal(e.to_string()))?;
@@ -284,12 +303,12 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     )
     .map_err(|_| CmdError::PortBusy)?;
 
-    let php_version = wppond_runtime::normalize_php_version(
+    let php_version = wppond_runtime::resolve_php_version(
         opts.php_version
             .as_deref()
             .unwrap_or(&state.config.default_php),
-    )
-    .to_string();
+        wppond_runtime::Platform::current(),
+    );
     let site_root = state.paths.site_dir(&name);
     let new = NewSite {
         name: name.clone(),
@@ -313,23 +332,12 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
 
     // 2. Acquire the bundled runtimes (download-on-demand, cached by version).
     let platform = wppond_runtime::Platform::current();
-    state.runtime.ensure(
-        wppond_runtime::Tool::Php,
-        &site.php_version,
-        platform,
-        |_, _| {},
-    )?;
-    state.runtime.ensure(
-        wppond_runtime::Tool::MariaDb,
-        &site.db_version,
-        platform,
-        |_, _| {},
-    )?;
-    state.runtime.ensure(
+    ensure_tool(state, wppond_runtime::Tool::Php, &site.php_version)?;
+    ensure_tool(state, wppond_runtime::Tool::MariaDb, &site.db_version)?;
+    ensure_tool(
+        state,
         wppond_runtime::Tool::Nginx,
         &state.config.default_nginx,
-        platform,
-        |_, _| {},
     )?;
     let wp_phar =
         state
@@ -413,14 +421,16 @@ fn precache_wordpress(wp_version: &str) -> CmdResult<std::path::PathBuf> {
         let f = cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
         if !f.exists() {
             let url = format!("https://wordpress.org/wordpress-{wp_version}.{ext}");
-            wppond_runtime::download::download_to(&url, &f, |_, _| {}).map_err(|e| {
-                // A version that does not exist upstream is a user-facing
-                // mistake, not an internal failure.
-                let _ = std::fs::remove_file(&f);
-                CmdError::Validation(format!(
-                    "WordPress {wp_version} could not be downloaded: {e}"
-                ))
-            })?;
+            blocking(|| wppond_runtime::download::download_to(&url, &f, |_, _| {})).map_err(
+                |e| {
+                    // A version that does not exist upstream is a user-facing
+                    // mistake, not an internal failure.
+                    let _ = std::fs::remove_file(&f);
+                    CmdError::Validation(format!(
+                        "WordPress {wp_version} could not be downloaded: {e}"
+                    ))
+                },
+            )?;
         }
     }
     Ok(cache)
@@ -649,15 +659,10 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
 pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
-    let new_ver = wppond_runtime::normalize_php_version(version).to_string();
+    let new_ver = wppond_runtime::resolve_php_version(version, wppond_runtime::Platform::current());
 
     // Ensure the binary is available before touching the running site.
-    state.runtime.ensure(
-        wppond_runtime::Tool::Php,
-        &new_ver,
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    ensure_tool(state, wppond_runtime::Tool::Php, &new_ver)?;
 
     let was_running = site.status == wppond_store::SiteStatus::Running;
     if was_running {
@@ -717,12 +722,7 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
     // Fetch the release before touching a working install: a version that does
     // not exist upstream should fail with nothing changed.
     let core_cache = precache_wordpress(&wp_version)?;
-    let wp_phar = state.runtime.ensure(
-        wppond_runtime::Tool::WpCli,
-        "2.12.0",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
 
     let was_running = site.status == SiteStatus::Running;
     if !was_running {
@@ -859,12 +859,7 @@ fn rewrite_wp_url_constants(state: &AppState, site: &Site) -> CmdResult<bool> {
 
 /// Move the `home` and `siteurl` options through WP-CLI.
 async fn update_wp_url_options(state: &AppState, site: &Site) -> CmdResult<()> {
-    let wp_phar = state.runtime.ensure(
-        wppond_runtime::Tool::WpCli,
-        "2.12.0",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
     let wp_version = read_wp_version(&state.paths.site_app(&site.name));
     let prov = provisioner_for(state, site, wp_phar, &wp_version, &wp_cli_core_cache());
     prov.set_site_url(&provision_spec(state, site, &wp_version))
@@ -892,12 +887,7 @@ pub async fn wp_admin_login(state: &AppState, id: i64, user: Option<&str>) -> Cm
     if site.status != SiteStatus::Running {
         start_site(state, id).await?;
     }
-    let wp_phar = state.runtime.ensure(
-        wppond_runtime::Tool::WpCli,
-        "2.12.0",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
     let wp_version = read_wp_version(&state.paths.site_app(&site.name));
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
     let spec = provision_spec(state, &site, &wp_version);
@@ -927,12 +917,7 @@ pub async fn list_admin_users(state: &AppState, id: i64) -> CmdResult<Vec<String
     if site.status != SiteStatus::Running {
         start_site(state, id).await?;
     }
-    let wp_phar = state.runtime.ensure(
-        wppond_runtime::Tool::WpCli,
-        "2.12.0",
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
     let wp_version = read_wp_version(&state.paths.site_app(&site.name));
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_cli_core_cache());
     Ok(prov
@@ -1032,12 +1017,7 @@ pub async fn change_database(
     } else {
         wppond_runtime::Tool::MariaDb
     };
-    state.runtime.ensure(
-        tool,
-        &version,
-        wppond_runtime::Platform::current(),
-        |_, _| {},
-    )?;
+    ensure_tool(state, tool, &version)?;
 
     // The current server has to be up to dump from.
     let was_running = site.status == SiteStatus::Running;
@@ -1190,12 +1170,8 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
     // Acquire the server before stopping anything. Apache is a package bundle
     // of its own, ~20 MB, fetched the first time it is chosen.
     if choice == "apache" {
-        state.runtime.ensure(
-            wppond_runtime::Tool::Apache,
-            &wppond_runtime::apachebundle::bundle()?.version,
-            wppond_runtime::Platform::current(),
-            |_, _| {},
-        )?;
+        let version = wppond_runtime::apachebundle::bundle()?.version;
+        ensure_tool(state, wppond_runtime::Tool::Apache, &version)?;
     }
 
     let was_running = site.status == SiteStatus::Running;
