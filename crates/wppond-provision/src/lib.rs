@@ -332,6 +332,10 @@ impl Provisioner {
                 })?;
         }
 
+        // The version just installed is the one the user asked for; WordPress
+        // must not replace it on its own.
+        self.pin_core_version(spec).await?;
+
         // Drop the single-use login mu-plugin.
         let mu = spec.site_path.join("wp-content").join("mu-plugins");
         std::fs::create_dir_all(&mu)?;
@@ -378,6 +382,33 @@ impl Provisioner {
                 stderr,
             })?;
         self.align_bundled_theme(spec).await?;
+        self.pin_core_version(spec).await?;
+        Ok(())
+    }
+
+    /// Stop WordPress from replacing the version the user chose.
+    ///
+    /// Since 5.6 a new install has automatic *major* core updates enabled, so a
+    /// site pinned to an older release quietly updates itself back to the
+    /// newest one — a 5.7.13 install was found running 6.9.7 minutes later,
+    /// with `wp-content/upgrade` freshly created. A tool whose whole purpose is
+    /// choosing versions cannot leave that on. Updates applied deliberately,
+    /// from the admin or through this tool, are unaffected.
+    pub async fn pin_core_version(&self, spec: &SiteSpec) -> Result<(), ProvisionError> {
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        for (constant, value) in [
+            ("WP_AUTO_UPDATE_CORE", "false"),
+            ("AUTOMATIC_UPDATER_DISABLED", "true"),
+        ] {
+            let args = wp.args(&["config", "set", constant, value, "--raw", "--type=constant"]);
+            self.run_wp(&args, &spec.site_path)
+                .await
+                .map_err(|(code, stderr)| ProvisionError::WpCli {
+                    step: ProvisionStep::Config,
+                    code,
+                    stderr,
+                })?;
+        }
         Ok(())
     }
 
