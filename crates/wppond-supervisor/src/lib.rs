@@ -16,6 +16,8 @@ use tokio::sync::{broadcast, Mutex};
 
 use platform::JobGroup;
 
+pub use platform::pid_alive;
+
 /// How many recent output lines to keep per service, so a startup failure can be
 /// reported with the reason the process itself printed.
 const OUTPUT_TAIL: usize = 20;
@@ -491,6 +493,25 @@ impl Supervisor {
             let _ = mp.stop().await;
         }
         Ok(())
+    }
+
+    /// Leave every supervised process running after this process exits.
+    ///
+    /// The GUI wants the opposite — closing the window must not orphan a
+    /// database — so kill-on-drop is the default. A headless `start` is the
+    /// other case entirely: the command exits immediately and the site is
+    /// expected to stay up, so the handles are deliberately leaked rather than
+    /// dropped. The pid files are what a later run uses to find these again.
+    pub async fn detach_all(&self) {
+        let drained: Vec<ManagedProcess> = {
+            let mut g = self.procs.lock().await;
+            g.drain().map(|(_, mp)| mp).collect()
+        };
+        for mp in drained {
+            // Dropping would close the Job Object (Windows) or signal the
+            // process group (Unix); forgetting is how the child is kept.
+            std::mem::forget(mp);
+        }
     }
 
     pub async fn running_count(&self) -> usize {

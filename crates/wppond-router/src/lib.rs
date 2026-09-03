@@ -200,6 +200,32 @@ pub async fn detect_router_mode() -> RouterMode {
     }
 }
 
+/// Signal a process group by its leader's pid, escalating to a forced kill.
+///
+/// Used for a front proxy left behind by an earlier run: its workers are in the
+/// same group, and they are what keeps holding the port.
+pub fn signal_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: signalling a group we created; a dead group is ESRCH.
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGTERM);
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+}
+
 /// Whether nginx failed because it may not bind a privileged port.
 ///
 /// `nginx -t` is not only a syntax check: it opens the listen sockets, so a
@@ -366,20 +392,42 @@ impl NginxRouter {
     /// without this a fresh run finds the ports "occupied", falls back to
     /// localhost mode, and every site keeps resolving to the stale config.
     async fn quit_stale_master(&self) {
-        if self.pid_from_file().is_none() {
+        let Some(pid) = self.pid_from_file() else {
             // Either nothing ran, or only a config check touched the file.
             self.discard_empty_pid_file();
             return;
-        }
+        };
         let _ = self.nginx_ctl(&["-s", "quit"]).await;
         for _ in 0..40 {
             // Either port is enough to tell that the old master has let go.
             if probe_port(443) != PortState::Occupied && probe_port(80) != PortState::Occupied {
+                let _ = std::fs::remove_file(self.pid_file());
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // A polite quit reaches the master through the pid file. If the master
+        // is already gone its workers are not — they were reparented and still
+        // hold the ports — so the whole group is signalled by pid.
+        tracing::warn!(
+            pid,
+            "front proxy did not release 80/443; signalling its process group"
+        );
+        signal_process_group(pid);
+        for _ in 0..20 {
+            if probe_port(80) != PortState::Occupied {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let _ = std::fs::remove_file(self.pid_file());
+    }
+
+    /// Leave the front proxy running after this process exits (headless use).
+    pub async fn detach(&self) {
+        if let Some(child) = self.child.lock().await.take() {
+            std::mem::forget(child);
+        }
     }
 
     /// Render, validate, spawn, and confirm the master is really accepting.
@@ -399,9 +447,22 @@ impl NginxRouter {
             .arg(&self.prefix_dir)
             .arg("-c")
             .arg(self.conf_path())
+            // Everything nginx has to say goes to the error_log named in the
+            // generated config. Inheriting this process's stdio instead would
+            // keep its pipes open for as long as the proxy runs, so a caller
+            // that reads its own output to EOF — a shell pipeline around the
+            // headless CLI — would wait for a process that never exits.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
+        // Its own process group, so the master and its workers can be signalled
+        // as a unit. nginx workers are children of the master and survive it
+        // being killed — orphaned workers then hold ports 80/443 with whatever
+        // configuration they started with, and nothing could reach them.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn()?;
 
         // Wait on a port this config actually listens on: with no https site
