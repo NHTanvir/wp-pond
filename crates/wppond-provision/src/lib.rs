@@ -88,6 +88,45 @@ pub struct SiteSpec {
     pub title: String,
 }
 
+/// Copy each entry of `src` into `dest`, returning the entry names.
+///
+/// Used to put a release's bundled themes into a site. Existing files are
+/// overwritten, which is what an update means; anything already there that the
+/// release does not carry is left alone.
+fn copy_dir_entries(src: &Path, dest: &Path) -> Result<Vec<String>, ProvisionError> {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return Ok(Vec::new());
+    };
+    std::fs::create_dir_all(dest)?;
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let from = entry.path();
+        let to = dest.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+            names.push(name);
+        } else if std::fs::copy(&from, &to).is_ok() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), ProvisionError> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// Split one CSV record, honouring the quoting WP-CLI applies.
 ///
 /// WP-CLI quotes any field that needs it, and an unquoted split would leave the
@@ -129,10 +168,19 @@ impl<'a> WpCli<'a> {
     }
 
     /// The argv to pass to the PHP binary: `[wp-cli.phar, --path=<webroot>, <sub...>, --no-color]`.
+    ///
+    /// Themes and plugins are never loaded. A developer's site is broken as a
+    /// matter of course, and the tool that has to fix it must not run its code
+    /// to do so: a theme left over from a newer WordPress fatals inside
+    /// `load_wordpress()`, and every command — including the `core update` that
+    /// would repair it — died before doing anything. Nothing here needs a theme
+    /// or a plugin to be loaded.
     pub fn args(&self, sub: &[&str]) -> Vec<String> {
         let mut v = vec![
             self.wp_phar.to_string_lossy().into_owned(),
             format!("--path={}", self.webroot.to_string_lossy()),
+            "--skip-themes".into(),
+            "--skip-plugins".into(),
         ];
         v.extend(sub.iter().map(|s| s.to_string()));
         v.push("--no-color".into());
@@ -329,7 +377,73 @@ impl Provisioner {
                 code,
                 stderr,
             })?;
+        self.align_bundled_theme(spec).await?;
         Ok(())
+    }
+
+    /// After a core version change, leave a theme the new core can actually run.
+    ///
+    /// `wp core update` replaces core and never touches `wp-content`, so moving
+    /// a site *down* a version leaves the theme that shipped with the old one
+    /// active — and a theme calling functions its core does not have is a fatal
+    /// error on every request, front end and admin alike. Downgrading from 7.1
+    /// to 5.7 left `twentytwentyfive` calling `register_block_bindings_source()`.
+    ///
+    /// So the target release's own bundled themes are put in place, and one is
+    /// activated *only* if the active theme is itself a WordPress-bundled theme
+    /// that the target release does not have. A theme the user brought is their
+    /// business and is left alone.
+    pub async fn align_bundled_theme(
+        &self,
+        spec: &SiteSpec,
+    ) -> Result<Option<String>, ProvisionError> {
+        let Some(archive) = self.wp_archive.as_ref() else {
+            return Ok(None); // nothing cached to take themes from
+        };
+        let staging = self
+            .cache_dir
+            .join(format!("themes-{}-{}", spec.slug, spec.wp_version));
+        let _ = std::fs::remove_dir_all(&staging);
+        legacy::unpack_core(archive, &staging)?;
+
+        let src = staging.join("wp-content").join("themes");
+        let dest = spec.site_path.join("wp-content").join("themes");
+        let bundled = copy_dir_entries(&src, &dest)?;
+        let _ = std::fs::remove_dir_all(&staging);
+        if bundled.is_empty() {
+            return Ok(None);
+        }
+
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let active = self
+            .run_wp_capturing(
+                &wp.args(&["theme", "list", "--status=active", "--field=name"]),
+                &spec.site_path,
+            )
+            .await
+            .map(|out| {
+                out.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default();
+
+        // Only a WordPress-bundled theme is ever swapped out from under the user.
+        let active_is_bundled = active.starts_with("twenty");
+        if active.is_empty() || (active_is_bundled && !bundled.contains(&active)) {
+            let pick = bundled.iter().max().cloned().expect("bundled is non-empty");
+            self.run_wp(&wp.args(&["theme", "activate", &pick]), &spec.site_path)
+                .await
+                .map_err(|(code, stderr)| ProvisionError::WpCli {
+                    step: ProvisionStep::CoreInstall,
+                    code,
+                    stderr,
+                })?;
+            return Ok(Some(pick));
+        }
+        Ok(None)
     }
 
     /// Change core on a PHP too old for WP-CLI: unpack the target release over
@@ -647,9 +761,12 @@ mod tests {
         assert!(seq[1].iter().any(|a| a == "--skip-salts"));
         assert!(seq[1].iter().any(|a| a == "--force"));
         assert!(seq[2].iter().any(|a| a == "--url=https://demo.local"));
-        // every call is path-scoped and color-free
+        // every call is path-scoped, color-free, and runs none of the site's
+        // own code — a broken theme must not stop the tool that fixes it
         for call in &seq {
             assert!(call.iter().any(|a| a.starts_with("--path=")));
+            assert!(call.iter().any(|a| a == "--skip-themes"));
+            assert!(call.iter().any(|a| a == "--skip-plugins"));
             assert!(call.last().unwrap() == "--no-color");
         }
     }
