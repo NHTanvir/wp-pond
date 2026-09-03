@@ -24,6 +24,13 @@ const MANIFEST_JSON: &str = include_str!("../../../dist/manifests/php-linux-deb.
 pub struct DebBundle {
     /// Path of the PHP binary inside the extracted prefix, e.g. `usr/bin/php7.4`.
     pub exe: String,
+    /// The glibc these binaries were linked against, e.g. `2.28`.
+    ///
+    /// glibc is forward compatible and not backward compatible, so a host below
+    /// this cannot load the bundle at all — the version must not be offered
+    /// there. Absent in older manifests, which is treated as "unknown, allow".
+    #[serde(default)]
+    pub min_glibc: Option<String>,
     /// The CGI binary, used for releases older than PHP 5.4, which predate the
     /// built-in web server and can only be served over FastCGI.
     #[serde(default)]
@@ -46,14 +53,80 @@ pub fn bundle_for(version: &str) -> Option<DebBundle> {
     manifest().ok()?.versions.get(version).cloned()
 }
 
-/// Every PHP version installable from packages, newest first.
+/// Every PHP version installable from packages that *this host can run*,
+/// newest first.
+///
+/// A bundle linked against a newer glibc than the host has will not load at
+/// all, so offering it would produce a site that cannot start. Bundles whose
+/// requirement is unknown are offered, since that is how older manifests read.
 pub fn available_versions() -> Vec<String> {
+    let Ok(m) = manifest() else {
+        return Vec::new();
+    };
+    let host = host_glibc();
+    let mut v: Vec<String> = m
+        .versions
+        .iter()
+        .filter(|(_, b)| match (&b.min_glibc, host) {
+            (Some(need), Some(have)) => parse_pair(need) <= have,
+            _ => true,
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    v.sort_by_key(|s| std::cmp::Reverse(crate::versions::parse_semver(s)));
+    v
+}
+
+/// Every packaged version, whether or not this host can run it.
+pub fn all_versions() -> Vec<String> {
     let Ok(m) = manifest() else {
         return Vec::new();
     };
     let mut v: Vec<String> = m.versions.keys().cloned().collect();
     v.sort_by_key(|s| std::cmp::Reverse(crate::versions::parse_semver(s)));
     v
+}
+
+/// The newest packaged version whose number starts with `prefix`.
+///
+/// Lets a user ask for "7.3" without knowing that the packaged release is
+/// 7.3.31 rather than the 7.3.33 that Windows happens to publish.
+pub fn newest_matching(prefix: &str) -> Option<String> {
+    let want = format!("{}.", prefix.trim_end_matches('.'));
+    available_versions()
+        .into_iter()
+        .find(|v| v.starts_with(&want))
+}
+
+/// The glibc this host provides, as `(major, minor)`.
+///
+/// Probed by asking `ldd`, which every glibc system ships, rather than by
+/// linking against a version-specific symbol — this crate must not itself
+/// require anything newer than the oldest supported target.
+pub fn host_glibc() -> Option<(u32, u32)> {
+    static CACHE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let out = std::process::Command::new("ldd")
+            .arg("--version")
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        // "ldd (Ubuntu GLIBC 2.39-0ubuntu8.4) 2.39"
+        let first = text.lines().next()?;
+        let last = first.split_whitespace().last()?;
+        Some(parse_pair(last))
+    })
+}
+
+fn parse_pair(v: &str) -> (u32, u32) {
+    let mut it = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
 /// Read one member out of an `ar` archive.
@@ -269,21 +342,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_parses_and_covers_the_old_releases() {
-        let v = available_versions();
-        for want in [
-            "5.2.0", "5.2.6", "5.3.2", "5.3.3", "5.3.10", "5.4.45", "5.6.40", "7.0.33", "7.1.33",
-            "7.2.34", "7.3.33", "7.4.33",
+    fn manifest_covers_every_php_generation_it_can_source() {
+        let v = all_versions();
+        // Asserted by generation, not by an exact patch: which patch exists is
+        // whatever the frozen archive froze, and it changes when the source
+        // does. 7.1 is absent on purpose — no frozen archive carries it.
+        for prefix in [
+            "5.2.", "5.3.", "5.4.", "5.6.", "7.0.", "7.2.", "7.3.", "7.4.",
         ] {
-            assert!(v.contains(&want.to_string()), "missing {want} in {v:?}");
+            assert!(
+                v.iter().any(|x| x.starts_with(prefix)),
+                "no {prefix}x in {v:?}"
+            );
         }
-        // Newest first.
-        assert_eq!(v.first().map(String::as_str), Some("7.4.33"));
+        assert!(v.first().is_some_and(|x| x.starts_with("7.4.")), "{v:?}");
+        // Every bundle must say what it needs, or it cannot be filtered by host.
+        for ver in &v {
+            let b = bundle_for(ver).expect("bundle");
+            assert!(b.min_glibc.is_some(), "{ver} has no min_glibc");
+        }
     }
 
     #[test]
     fn every_bundle_has_a_binary_and_packages() {
-        for ver in available_versions() {
+        for ver in all_versions() {
             let b = bundle_for(&ver).expect("bundle");
             assert!(b.exe.starts_with("usr/bin/php"), "{ver}: {}", b.exe);
             assert!(b.debs.len() > 10, "{ver}: only {} debs", b.debs.len());

@@ -388,6 +388,26 @@ impl Manifest {
     }
 }
 
+/// Resolve a PHP version the user typed into one that can be installed here.
+///
+/// An exact `x.y.z` is taken as given. A `major.minor` is resolved against what
+/// this platform actually publishes, which is not the same everywhere: Windows
+/// has php.net's 7.3.33, while the Linux bundle is built from Debian buster's
+/// 7.3.31. Answering with a patch release that only exists elsewhere produced a
+/// download that 404s.
+pub fn resolve_php_version(v: &str, platform: Platform) -> String {
+    let trimmed = v.trim();
+    if trimmed.split('.').count() == 3 {
+        return trimmed.to_string();
+    }
+    if platform == Platform::LinuxX64 {
+        if let Some(found) = debbundle::newest_matching(trimmed) {
+            return found;
+        }
+    }
+    normalize_php_version(trimmed).to_string()
+}
+
 /// Map a short/major.minor PHP version to the canonical latest patch release.
 /// This lets users type "5.6", "7.4", "8.3" etc. and get a real build.
 pub fn normalize_php_version(v: &str) -> &str {

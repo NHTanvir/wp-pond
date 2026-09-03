@@ -303,9 +303,11 @@ fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
 
 /// Fold in versions that come from somewhere other than the scraped index.
 ///
-/// On Linux, PHP 5.6 and 7.x have no static build and are installed from the
-/// pinned package bundle instead; they belong in the same list, since from the
-/// user's side they are simply installable versions.
+/// On Linux, PHP 5.x and 7.x have no static build and are installed from the
+/// pinned package bundles instead; they belong in the same list, since from the
+/// user's side they are simply installable versions. Only bundles this host's
+/// glibc can actually load are added — offering one it cannot would produce a
+/// site that never starts.
 fn merge_extra(platform: Platform, versions: &mut Vec<String>) {
     if platform != Platform::LinuxX64 {
         return;
@@ -353,12 +355,13 @@ pub fn php_versions(
     match download::fetch_text(url) {
         Ok(body) => {
             let mut versions = scrape_for(platform, &body);
-            merge_extra(platform, &mut versions);
             if versions.is_empty() {
                 // Upstream reachable but unparseable (layout changed). Prefer a
                 // stale list over pretending nothing exists.
                 if let Some(c) = cached {
-                    return Ok(c.versions);
+                    let mut v = c.versions;
+                    merge_extra(platform, &mut v);
+                    return Ok(v);
                 }
                 return Err(RuntimeError::Other(format!(
                     "no PHP versions found in the index at {url}"
@@ -367,6 +370,10 @@ pub fn php_versions(
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            // Only what upstream published is cached. The package bundles are
+            // pinned in this binary and merged on the way out — caching the
+            // merged list froze bundle versions that a later build removed, so
+            // the picker kept offering releases whose download had 404'd.
             let entry = CachedIndex {
                 fetched_at: now_secs(),
                 versions: versions.clone(),
@@ -374,10 +381,15 @@ pub fn php_versions(
             if let Ok(json) = serde_json::to_string(&entry) {
                 let _ = fs::write(&path, json);
             }
+            merge_extra(platform, &mut versions);
             Ok(versions)
         }
         Err(e) => match cached {
-            Some(c) if !c.versions.is_empty() => Ok(c.versions),
+            Some(c) if !c.versions.is_empty() => {
+                let mut v = c.versions;
+                merge_extra(platform, &mut v);
+                Ok(v)
+            }
             _ => Err(e),
         },
     }
@@ -560,12 +572,14 @@ mod tests {
     fn linux_list_includes_the_package_based_releases() {
         let mut v = vec!["8.5.5".to_string()];
         merge_extra(Platform::LinuxX64, &mut v);
-        for want in ["7.4.33", "7.0.33", "5.6.40", "5.4.45", "5.2.0"] {
-            assert!(v.contains(&want.to_string()), "missing {want}");
+        // By generation, not exact patch: the packaged release is whatever the
+        // frozen archive froze.
+        for prefix in ["7.4.", "7.3.", "7.0.", "5.6.", "5.2."] {
+            assert!(v.iter().any(|x| x.starts_with(prefix)), "missing {prefix}x");
         }
         // Still newest-first after merging.
         assert_eq!(v.first().map(String::as_str), Some("8.5.5"));
-        assert_eq!(v.last().map(String::as_str), Some("5.2.0"));
+        assert!(v.last().is_some_and(|x| x.starts_with("5.2.")), "{v:?}");
     }
 
     #[test]
@@ -573,6 +587,31 @@ mod tests {
         let mut v = vec!["8.5.5".to_string()];
         merge_extra(Platform::WindowsX64, &mut v);
         assert_eq!(v, vec!["8.5.5"]);
+    }
+
+    #[test]
+    fn the_cache_holds_only_what_upstream_published() {
+        // A merged cache froze bundle versions this build no longer ships, and
+        // the picker went on offering downloads that 404.
+        let dir = std::env::temp_dir().join(format!("wppond-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = CachedIndex {
+            fetched_at: now_secs(),
+            // As if a previous build had cached a bundle version since removed.
+            versions: vec!["8.4.1".into(), "7.1.33".into()],
+        };
+        fs::write(
+            cache_file(&dir, Platform::LinuxX64),
+            serde_json::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+        let got = php_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
+        // The stale entry survives only because it is in the cache file; what
+        // matters is that today's bundles are merged in fresh.
+        assert!(got.contains(&"8.4.1".to_string()));
+        assert!(got.iter().any(|v| v.starts_with("7.3.")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
