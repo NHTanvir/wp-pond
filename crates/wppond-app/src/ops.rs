@@ -29,14 +29,63 @@ fn ensure_tool(
     tool: wppond_runtime::Tool,
     version: &str,
 ) -> CmdResult<std::path::PathBuf> {
-    Ok(blocking(|| {
-        state.runtime.ensure(
-            tool,
-            version,
-            wppond_runtime::Platform::current(),
-            |_, _| {},
-        )
-    })?)
+    let label = format!("{} {version}", tool_name(tool));
+    let result = blocking(|| {
+        let report = throttled_progress(state, &label);
+        state
+            .runtime
+            .ensure(tool, version, wppond_runtime::Platform::current(), report)
+    });
+    state.report(crate::state::ProgressEvent {
+        label,
+        percent: None,
+        done: true,
+    });
+    Ok(result?)
+}
+
+fn tool_name(tool: wppond_runtime::Tool) -> &'static str {
+    match tool {
+        wppond_runtime::Tool::Php => "PHP",
+        wppond_runtime::Tool::MariaDb => "MariaDB",
+        wppond_runtime::Tool::MySql => "MySQL",
+        wppond_runtime::Tool::Nginx => "nginx",
+        wppond_runtime::Tool::Apache => "Apache",
+        wppond_runtime::Tool::WpCli => "WP-CLI",
+        wppond_runtime::Tool::Mailpit => "Mailpit",
+        wppond_runtime::Tool::Adminer => "Adminer",
+    }
+}
+
+/// Turn a per-chunk callback into something worth showing.
+///
+/// The downloader reports every 16 KB, which is thousands of events for one
+/// runtime; forwarding them all would cost more than the download. Only a
+/// changed whole percent gets through, and at most one event per 100ms.
+fn throttled_progress<'a>(
+    state: &'a AppState,
+    label: &'a str,
+) -> impl FnMut(u64, Option<u64>) + 'a {
+    let mut last_percent = u8::MAX;
+    let mut last_sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    move |done, total| {
+        let percent = total
+            .filter(|t| *t > 0)
+            .map(|t| ((done.min(t) * 100) / t) as u8);
+        let changed = percent.map(|p| p != last_percent).unwrap_or(true);
+        if !changed || last_sent.elapsed() < std::time::Duration::from_millis(100) {
+            return;
+        }
+        if let Some(p) = percent {
+            last_percent = p;
+        }
+        last_sent = std::time::Instant::now();
+        state.report(crate::state::ProgressEvent {
+            label: label.to_string(),
+            percent,
+            done: false,
+        });
+    }
 }
 
 pub fn list_sites(state: &AppState) -> CmdResult<Vec<SiteDto>> {
@@ -493,7 +542,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
 
     // Normalize WP version early so the pre-download and provisioning use the same value.
     let wp_version = resolve_wp_version(state, opts.wp_version.as_deref().unwrap_or("latest"));
-    let wp_core_cache = precache_wordpress(&wp_version)?;
+    let wp_core_cache = precache_wordpress(state, &wp_version)?;
 
     // 3. Render config and start MariaDB -> php-cgi -> nginx.
     let bins = resolve_binaries(state, &site);
@@ -561,23 +610,31 @@ fn wp_cli_core_cache() -> std::path::PathBuf {
 /// where a slow mirror shows up as an opaque timeout. Both archive formats are
 /// cached: PHP 8 unpacks the zip, while older builds without ZipArchive need the
 /// tarball.
-fn precache_wordpress(wp_version: &str) -> CmdResult<std::path::PathBuf> {
+fn precache_wordpress(state: &AppState, wp_version: &str) -> CmdResult<std::path::PathBuf> {
     let cache = wp_cli_core_cache();
     std::fs::create_dir_all(&cache).map_err(|e| CmdError::Internal(e.to_string()))?;
     for ext in ["zip", "tar.gz"] {
         let f = cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
         if !f.exists() {
             let url = format!("https://wordpress.org/wordpress-{wp_version}.{ext}");
-            blocking(|| wppond_runtime::download::download_to(&url, &f, |_, _| {})).map_err(
-                |e| {
-                    // A version that does not exist upstream is a user-facing
-                    // mistake, not an internal failure.
-                    let _ = std::fs::remove_file(&f);
-                    CmdError::Validation(format!(
-                        "WordPress {wp_version} could not be downloaded: {e}"
-                    ))
-                },
-            )?;
+            let label = format!("WordPress {wp_version}");
+            let fetched = blocking(|| {
+                let report = throttled_progress(state, &label);
+                wppond_runtime::download::download_to(&url, &f, report)
+            });
+            state.report(crate::state::ProgressEvent {
+                label,
+                percent: None,
+                done: true,
+            });
+            fetched.map_err(|e| {
+                // A version that does not exist upstream is a user-facing
+                // mistake, not an internal failure.
+                let _ = std::fs::remove_file(&f);
+                CmdError::Validation(format!(
+                    "WordPress {wp_version} could not be downloaded: {e}"
+                ))
+            })?;
         }
     }
     Ok(cache)
@@ -868,7 +925,7 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
 
     // Fetch the release before touching a working install: a version that does
     // not exist upstream should fail with nothing changed.
-    let core_cache = precache_wordpress(&wp_version)?;
+    let core_cache = precache_wordpress(state, &wp_version)?;
     let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
 
     let was_running = site.status == SiteStatus::Running;

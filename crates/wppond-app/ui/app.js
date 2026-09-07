@@ -946,6 +946,19 @@ function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// ── Progress from long operations ──
+// Acquiring a runtime is the slow part of creating a site or changing a
+// version. The engine reports it; without showing that, the app looks stuck
+// for a minute even though it is answering everything else.
+if (window.__TAURI__ && window.__TAURI__.event) {
+  window.__TAURI__.event.listen('wppond://progress', (e) => {
+    const p = e.payload || {};
+    if (p.done) return;                       // the operation's own toast follows
+    const pct = (typeof p.percent === 'number') ? ' ' + p.percent + '%' : '…';
+    toast('Downloading ' + p.label + pct);
+  }).catch((err) => console.warn('progress events unavailable:', err));
+}
+
 // ── Init ──
 async function refresh() {
   try { sites = await call('list_sites', {}); } catch (_) { sites = []; }

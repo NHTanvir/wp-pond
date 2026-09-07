@@ -8,6 +8,26 @@ use wppond_store::Db;
 use wppond_supervisor::Supervisor;
 use wppond_tls::{Ca, TlsPaths};
 
+/// How far along a long operation is.
+///
+/// Acquiring a runtime is the slow part of most commands — a PHP bundle is
+/// ~80 packages, MySQL is 66 MB — and with no report of it the app looked
+/// stuck for the duration even once it had stopped actually blocking.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressEvent {
+    /// What is being fetched, in words: "PHP 7.3.31".
+    pub label: String,
+    /// 0-100, when the total is known.
+    pub percent: Option<u8>,
+    /// Whether this is the last event for this label.
+    pub done: bool,
+}
+
+/// Where progress is sent. The GUI forwards to the webview, the CLI prints it,
+/// and anything else may leave it unset.
+type ProgressSink = Box<dyn Fn(ProgressEvent) + Send + Sync>;
+
 pub struct AppState {
     pub paths: Paths,
     pub config: GlobalConfig,
@@ -17,6 +37,7 @@ pub struct AppState {
     pub tls_paths: TlsPaths,
     pub ca: Ca,
     pub router: NginxRouter,
+    progress: std::sync::RwLock<Option<ProgressSink>>,
 }
 
 impl AppState {
@@ -46,6 +67,23 @@ impl AppState {
             tls_paths,
             ca,
             router,
+            progress: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Send progress somewhere. Set once, at start-up, by whatever is driving.
+    pub fn on_progress(&self, sink: impl Fn(ProgressEvent) + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.progress.write() {
+            *slot = Some(Box::new(sink));
+        }
+    }
+
+    /// Report progress, if anyone is listening.
+    pub(crate) fn report(&self, event: ProgressEvent) {
+        if let Ok(slot) = self.progress.read() {
+            if let Some(sink) = slot.as_ref() {
+                sink(event);
+            }
+        }
     }
 }

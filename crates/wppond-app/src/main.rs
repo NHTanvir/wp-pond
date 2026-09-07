@@ -400,6 +400,17 @@ fn main() {
 
     tauri::Builder::default()
         .manage(handle)
+        .setup(|app| {
+            // Long operations report through the engine; the window is where
+            // that has to end up, or a download still looks like a hang.
+            use tauri::Emitter as _;
+            let state = app.state::<AppStateHandle>().inner().clone();
+            let emitter = app.handle().clone();
+            state.on_progress(move |event| {
+                let _ = emitter.emit("wppond://progress", event);
+            });
+            Ok(())
+        })
         .on_window_event(|window, event| {
             // On window close, stop the front router and every supervised service so
             // no nginx/php/mariadb children are orphaned (Job Objects + explicit stop).

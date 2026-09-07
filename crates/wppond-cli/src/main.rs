@@ -104,6 +104,24 @@ async fn main() -> Result<()> {
     let state = AppState::init()?;
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
 
+    // Downloads are the slow part of most commands; say so rather than sitting
+    // silent for a minute. Progress goes to stderr so stdout stays parseable,
+    // and rewrites one line rather than scrolling.
+    state.on_progress(|event| {
+        use std::io::Write as _;
+        let mut err = std::io::stderr();
+        if event.done {
+            let _ = writeln!(err, "\r{:<52}", format!("  {} ready", event.label));
+        } else {
+            let shown = match event.percent {
+                Some(p) => format!("  {} {p}%", event.label),
+                None => format!("  {}…", event.label),
+            };
+            let _ = write!(err, "\r{shown:<52}");
+            let _ = err.flush();
+        }
+    });
+
     let result = run(&state, cli.cmd).await;
 
     // Whatever this command started has to outlive it: a headless `start` that

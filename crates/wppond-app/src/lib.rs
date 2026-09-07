@@ -12,4 +12,4 @@ pub mod ops;
 pub mod state;
 
 pub use error::{CmdError, CmdResult};
-pub use state::AppState;
+pub use state::{AppState, ProgressEvent};
