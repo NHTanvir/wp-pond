@@ -102,17 +102,164 @@ async fn sync_router(state: &AppState) -> Vec<String> {
     warnings
 }
 
+/// Delete a site: its services, its files, its certificate and its row.
+///
+/// The files are removed *before* the row, and a failure to remove them keeps
+/// the row: deleting the record first is what left hundreds of megabytes per
+/// site stranded in `sites/`, invisible to the app because nothing referenced
+/// them any more.
 pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
-    // Best-effort: stop the site's services first so we don't orphan processes.
     if let Some(site) = repo::sites::get_site(&state.db, id)? {
+        // Stop first, or the database's own files are still open when they go.
         let rt = SiteRuntime::new(build_site_spec(state, &site));
         let _ = rt.stop(&state.supervisor).await;
+        remove_site_files(state, &site.name, &site.domain)?;
         access::remove_hosts_entry(id).await;
     }
     repo::sites::delete_site(&state.db, id)?;
     // Regenerate the router config from the remaining sites and remove the route.
     sync_router(state).await;
     Ok(())
+}
+
+/// Remove one site's directory and leaf certificate.
+///
+/// Each path is checked to be inside the tree it belongs to before anything is
+/// removed. A site name reaches this from a database row, and a recursive
+/// delete is not something to point at a path on trust.
+fn remove_site_files(state: &AppState, name: &str, domain: &str) -> CmdResult<()> {
+    let site_dir = state.paths.site_dir(name);
+    if !is_inside(&state.paths.sites_dir(), &site_dir) {
+        return Err(CmdError::Validation(format!(
+            "{} is not inside the sites directory; refusing to delete it",
+            site_dir.display()
+        )));
+    }
+    remove_dir_with_retry(&site_dir)?;
+
+    // The per-site certificate directory holds only this domain's leaf.
+    if let Some(cert_dir) = state.tls_paths.leaf_cert(domain).parent() {
+        if is_inside(&state.paths.ca_dir(), cert_dir) {
+            remove_dir_with_retry(cert_dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `child` is a path strictly inside `parent`.
+fn is_inside(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    child != parent && child.starts_with(parent) && child.file_name().is_some()
+}
+
+/// Remove a directory tree, retrying briefly.
+///
+/// A service that has just been stopped can still hold a handle for a moment —
+/// routinely on Windows, occasionally anywhere — and failing the delete on the
+/// first attempt would leave the files behind for good.
+fn remove_dir_with_retry(dir: &std::path::Path) -> CmdResult<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+            }
+        }
+    }
+    Err(CmdError::Internal(format!(
+        "could not remove {}: {}",
+        dir.display(),
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
+/// Data on disk that no site refers to any more.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanedData {
+    pub path: String,
+    /// What it is: `site` or `certificate`.
+    pub kind: String,
+    pub bytes: u64,
+}
+
+/// Find site directories and certificates left behind by earlier deletions.
+///
+/// Deleting a site used to remove only its row, so these accumulate at a few
+/// hundred megabytes each with nothing in the app aware of them.
+pub fn orphaned_data(state: &AppState) -> CmdResult<Vec<OrphanedData>> {
+    let sites = repo::sites::list_sites(&state.db)?;
+    let known_names: Vec<String> = sites.iter().map(|s| s.name.clone()).collect();
+    let known_domains: Vec<String> = sites.iter().map(|s| s.domain.clone()).collect();
+
+    let mut found = Vec::new();
+    for (dir, kind, known) in [
+        (state.paths.sites_dir(), "site", &known_names),
+        (
+            state.paths.ca_dir().join("sites"),
+            "certificate",
+            &known_domains,
+        ),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if known.contains(&name) {
+                continue;
+            }
+            found.push(OrphanedData {
+                bytes: dir_size(&path),
+                path: path.display().to_string(),
+                kind: kind.to_string(),
+            });
+        }
+    }
+    found.sort_by_key(|o| std::cmp::Reverse(o.bytes));
+    Ok(found)
+}
+
+/// Remove everything [`orphaned_data`] reports, returning what went.
+pub fn prune_orphaned_data(state: &AppState) -> CmdResult<Vec<OrphanedData>> {
+    let orphans = orphaned_data(state)?;
+    let sites_dir = state.paths.sites_dir();
+    let ca_dir = state.paths.ca_dir();
+    for o in &orphans {
+        let path = std::path::PathBuf::from(&o.path);
+        // Re-check containment here rather than trusting the list: this is a
+        // recursive delete, and the caller may have held the list a while.
+        if !is_inside(&sites_dir, &path) && !is_inside(&ca_dir, &path) {
+            return Err(CmdError::Validation(format!(
+                "{} is outside WP Pond's data directory; refusing to delete it",
+                path.display()
+            )));
+        }
+        remove_dir_with_retry(&path)?;
+    }
+    Ok(orphans)
+}
+
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Toggle Xdebug for a site: persist the flag and rewrite its `xdebug.ini`.
@@ -1247,6 +1394,21 @@ fn sanitize_slug(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_paths_inside_the_data_tree_are_removable() {
+        let sites = std::path::Path::new("/data/wppond/sites");
+        // What a site row produces.
+        assert!(is_inside(sites, &sites.join("demo")));
+        // What must never be deleted.
+        assert!(!is_inside(sites, sites), "the sites directory itself");
+        assert!(!is_inside(sites, std::path::Path::new("/data/wppond")));
+        assert!(!is_inside(sites, std::path::Path::new("/etc")));
+        assert!(!is_inside(
+            sites,
+            std::path::Path::new("/data/wppond/ca/sites/x")
+        ));
+    }
 
     #[test]
     fn slugs_are_sanitized() {

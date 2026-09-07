@@ -81,6 +81,12 @@ enum Cmd {
         /// Which administrator; the first one by default.
         user: Option<String>,
     },
+    /// Report data left behind by earlier deletions, and optionally remove it.
+    Prune {
+        /// Actually delete. Without it, nothing is removed.
+        #[arg(long)]
+        yes: bool,
+    },
     /// List the versions that can be installed.
     Versions {
         /// php, wp, mariadb, mysql
@@ -226,6 +232,38 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
             let url = ops::wp_admin_login(state, id_of(state, &name)?, user.as_deref()).await?;
             println!("{url}");
         }
+        Cmd::Prune { yes } => {
+            let orphans = if yes {
+                ops::prune_orphaned_data(state)?
+            } else {
+                ops::orphaned_data(state)?
+            };
+            if orphans.is_empty() {
+                println!("nothing left behind");
+            }
+            let mut total = 0u64;
+            for o in &orphans {
+                total += o.bytes;
+                println!(
+                    "{} {:>8}  {}",
+                    if yes { "removed" } else { "orphaned" },
+                    human(o.bytes),
+                    o.path
+                );
+            }
+            if !orphans.is_empty() {
+                println!(
+                    "{} {} in {} item{}",
+                    if yes { "reclaimed" } else { "reclaimable:" },
+                    human(total),
+                    orphans.len(),
+                    if orphans.len() == 1 { "" } else { "s" }
+                );
+                if !yes {
+                    println!("re-run with --yes to delete");
+                }
+            }
+        }
         Cmd::Versions { what, limit } => {
             let list = match what.as_str() {
                 "php" => ops::list_php_versions(state).await?,
@@ -239,6 +277,22 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Sizes for a person, not for a machine.
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit + 1 < UNITS.len() {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
 }
 
 fn yes(b: bool) -> &'static str {
