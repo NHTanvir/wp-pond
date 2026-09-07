@@ -178,12 +178,9 @@ pub fn extract_deb(deb: &Path, dest: &Path) -> Result<(), RuntimeError> {
     } else if name_hint.ends_with(".gz") {
         Box::new(flate2::read::GzDecoder::new(&data[..]))
     } else if name_hint.ends_with(".xz") {
-        // lzma-rs decodes whole-buffer rather than streaming, so the payload is
-        // expanded up front; package payloads are tens of MB at most.
-        let mut plain = Vec::new();
-        lzma_rs::xz_decompress(&mut std::io::BufReader::new(&data[..]), &mut plain)
-            .map_err(|e| RuntimeError::Other(format!("{}: xz: {e}", deb.display())))?;
-        Box::new(std::io::Cursor::new(plain))
+        // Owned rather than borrowed because the decoder requires it; a package
+        // payload is a few MB, so the copy is not worth avoiding.
+        Box::new(xz4rust::XzReader::new(std::io::Cursor::new(data.clone())))
     } else {
         return Err(RuntimeError::Other(format!(
             "{}: unsupported data compression '{name_hint}'",

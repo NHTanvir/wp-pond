@@ -17,11 +17,13 @@ flate2.workspace = true
 tar.workspace = true
 # .deb payloads are zstd-compressed on current Ubuntu and PPA packages.
 zstd = "0.13"
-# Pure-Rust xz decoder: older .deb payloads are xz, and this avoids the
-# liblzma C build that the rest of this crate is deliberately free of.
-lzma-rs = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
 # HTTP downloader: native-tls uses Windows SChannel (no aws-lc/CMake/asm build deps).
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
+# Pure-Rust xz decoder that streams. The obvious alternative accumulates its
+# whole output in memory before writing any of it, which peaked at 918 MB
+# unpacking MySQL's tarball; this needs no liblzma C build either, which the rest
+# of this crate is deliberately free of.
+xz4rust = "0.2.3"

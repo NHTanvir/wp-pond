@@ -855,6 +855,11 @@ pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     repo::sites::update_site_status(&state.db, id, SiteStatus::Starting)?;
+    // A site names the runtimes it needs; they are not necessarily present.
+    // The cache can be cleared, a site can arrive by import from a machine with
+    // a different set, and a version can be chosen and then never started.
+    // Without this the start failed on a missing binary rather than fetching it.
+    ensure_site_runtimes(state, &site)?;
 
     let bins = resolve_binaries(state, &site);
     let rt = SiteRuntime::new(build_site_spec(state, &site));
@@ -904,6 +909,28 @@ pub async fn list_php_versions(state: &AppState) -> Result<Vec<String>, CmdError
     .await
     .map_err(|e| CmdError::Internal(e.to_string()))?
     .map_err(CmdError::from)
+}
+
+/// Acquire everything this site needs to run. Already-installed runtimes are a
+/// no-op, so this costs nothing on a normal start.
+fn ensure_site_runtimes(state: &AppState, site: &Site) -> CmdResult<()> {
+    ensure_tool(state, wppond_runtime::Tool::Php, &site.php_version)?;
+    let db_tool = if wppond_services::is_mysql(&site.db_engine) {
+        wppond_runtime::Tool::MySql
+    } else {
+        wppond_runtime::Tool::MariaDb
+    };
+    ensure_tool(state, db_tool, &site.db_version)?;
+    ensure_tool(
+        state,
+        wppond_runtime::Tool::Nginx,
+        &state.config.default_nginx,
+    )?;
+    if wppond_services::is_apache(&site.web_server) {
+        let version = wppond_runtime::apachebundle::bundle()?.version;
+        ensure_tool(state, wppond_runtime::Tool::Apache, &version)?;
+    }
+    Ok(())
 }
 
 /// Layout of the PHP this site runs: a static single binary, or a package

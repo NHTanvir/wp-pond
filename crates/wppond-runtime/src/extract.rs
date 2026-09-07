@@ -112,25 +112,19 @@ pub fn extract_zip(
 
 /// Extract a `.tar.xz` archive.
 ///
-/// The payload is expanded in memory first: the pure-Rust xz decoder here is
-/// whole-buffer, and pulling in a streaming one would mean a liblzma C build,
-/// which the rest of this crate is deliberately free of. That is affordable
-/// because the archives this reads are the *minimal* server tarballs — tens of
-/// megabytes, not the ~900 MB full distributions.
+/// Decoded as a stream, so the memory this needs does not depend on how big the
+/// archive is. That is not a micro-optimisation: the obvious pure-Rust decoder
+/// accumulates its entire output before writing any of it — `LzAccumBuffer` with
+/// no bound — which made unpacking MySQL's 66 MB tarball peak at 918 MB of
+/// resident memory no matter where the output was pointed.
 pub fn extract_tar_xz(
     archive: &Path,
     dest: &Path,
     strip_prefix: Option<&str>,
 ) -> Result<(), RuntimeError> {
-    let file = fs::File::open(archive)?;
-    let mut plain = Vec::new();
-    lzma_rs::xz_decompress(&mut io::BufReader::new(file), &mut plain)
-        .map_err(|e| RuntimeError::Other(format!("xz decode {}: {e}", archive.display())))?;
-    unpack_tar(
-        tar::Archive::new(io::Cursor::new(plain)),
-        dest,
-        strip_prefix,
-    )
+    let file = io::BufReader::new(fs::File::open(archive)?);
+    let decoded = xz4rust::XzReader::new(file);
+    unpack_tar(tar::Archive::new(decoded), dest, strip_prefix)
 }
 
 /// Extract a `.tar.gz` into `dest`, applying `strip_prefix` and rejecting unsafe paths.
