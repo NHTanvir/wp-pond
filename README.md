@@ -20,6 +20,33 @@ is forward compatible and not backward compatible — see `CLAUDE.md`.
 above WordPress's minimum), so the version pickers offer what that architecture
 actually has.
 
+### What has been proven, and what has not
+
+The Linux floor is verified by running it, not by reasoning about it.
+`scripts/verify-oldest-target.sh [image]` executes every installed bundle inside
+a container of a given release and reports, per binary, whether it runs, is
+filtered out there, or is missing a library it should have carried:
+
+| target | result |
+|---|---|
+| Ubuntu 16.04 (glibc 2.23) | 10 bundles run, 0 fail, 4 correctly not offered |
+| Ubuntu 18.04 (2.27) | 10 run, 0 fail, 4 not offered |
+| Ubuntu 24.04 (2.39) | 14 run, 0 fail, nothing filtered |
+
+The versions "not offered" on an older host are the ones built against a newer
+system, and the app filters them there rather than letting a user choose a site
+that cannot start: PHP 7.3/7.4 (Debian buster and bullseye) and MariaDB 11.5 and
+newer, whose tarballs need glibc 2.28. Measured per series: 10.5 needs 2.16,
+10.11 through 11.4 need 2.17, 11.8 needs 2.28. Creating a site falls back to the
+newest database the machine can actually load.
+
+**Windows has never been run** — neither 32- nor 64-bit. The per-architecture
+version ceilings and the `x86` PHP archives are written and unit-tested, and
+that is all. Apache has no Windows bundle, since no archival URL for an httpd
+build exists to pin; the picker offers only nginx there and says so. PHP 7.1 is
+unavailable on Linux because no frozen archive carries it — every other release
+from 5.2 to 8.5 installs. macOS has no runtime artifacts at all.
+
 **Windows** is the primary platform, verified end-to-end.
 
 **Linux (x86_64)** now builds and runs natively. Every crate except the GUI
