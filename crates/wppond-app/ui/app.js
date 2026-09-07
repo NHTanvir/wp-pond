@@ -626,13 +626,14 @@ $('ovChangePhp').addEventListener('click', changePhp);
 async function changeWp() {
   if (!sel) return;
   const current = (sel.wpVersion && sel.wpVersion !== '—') ? sel.wpVersion : '';
+  const releases = WP_VERSIONS.filter(isWpVersion);
   const v = await searchSelectDialog(
     'Change WordPress version',
     'WordPress version for ' + sel.name,
-    () => WP_VERSIONS,
+    () => releases,
     current,
     'Switch',
-    WP_VERSIONS.length + ' releases available — type to filter (e.g. 6.8)',
+    releases.length + ' releases available — type to filter (e.g. 6.8)',
     isWpVersion
   );
   if (!v || v === current) return;
@@ -965,9 +966,17 @@ $('saveBlueprintBtn').addEventListener('click', async (e) => {
 function openCreate() {
   // populate version selects
   $('f-php').value = PHP_VERSIONS[0] || '8.5.5';
-  // "Latest" first, then every release newest-first.
-  const wpOpts = WP_VERSIONS[0] === 'latest' ? WP_VERSIONS : ['latest'].concat(WP_VERSIONS);
-  $('f-wp').innerHTML = wpOpts.map((v) => '<option value="' + esc(v) + '">' + (v === 'latest' ? 'Latest' : esc(v)) + '</option>').join('');
+  // "Latest" first, then every release newest-first. The word on its own says
+  // nothing about what is about to be installed, so the option is labelled
+  // with the release it resolves to — "7.1.1 (Latest)" — and that release is
+  // not repeated further down the list.
+  const releases = WP_VERSIONS.filter(isWpVersion);
+  const newest = releases[0] || '';
+  const wpOpts = [{ value: 'latest', label: newest ? newest + ' (Latest)' : 'Latest' }]
+    .concat(releases.slice(newest ? 1 : 0).map((v) => ({ value: v, label: v })));
+  $('f-wp').innerHTML = wpOpts
+    .map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>')
+    .join('');
   loadBlueprints();
   createModal.classList.add('show');
   setTimeout(() => $('f-name').focus(), 30);
