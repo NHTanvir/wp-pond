@@ -44,6 +44,33 @@ const MARIADB_NEWEST_WIN32: (u32, u32, u32) = (10, 1, 48);
 /// Newest MySQL with a 32-bit Windows package, for the same reason.
 const MYSQL_NEWEST_WIN32: (u32, u32, u32) = (5, 7, 44);
 
+/// The MariaDB series from which upstream's Linux tarballs need a newer glibc.
+///
+/// Measured, not assumed, by reading the `mariadbd` in each series' tarball:
+/// 10.5.27 needs 2.16, 10.11.10, 11.0.6 and 11.4.5 need 2.17 — and 11.8.8 needs
+/// **2.28**, which Ubuntu 16.04 (2.23) and 18.04 (2.27) do not have. Offering it
+/// there produces a site whose database cannot start at all.
+const MARIADB_NEEDS_MODERN_GLIBC: (u32, u32) = (11, 5);
+
+/// The glibc a MariaDB release needs.
+pub fn mariadb_needs_glibc(version: &str) -> (u32, u32) {
+    let (maj, min, _) = parse_semver(version);
+    if (maj, min) >= MARIADB_NEEDS_MODERN_GLIBC {
+        (2, 28)
+    } else {
+        (2, 16)
+    }
+}
+
+/// Whether this machine can actually run a given MariaDB release.
+pub fn mariadb_runs_here(version: &str) -> bool {
+    match crate::debbundle::host_glibc() {
+        Some(host) => mariadb_needs_glibc(version) <= host,
+        // Unknown (not glibc, or `ldd` unavailable): do not hide anything.
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedIndex {
     /// Unix seconds; compared against the TTL to decide on a refetch.
@@ -125,6 +152,10 @@ pub fn mariadb_versions(
                 let (maj, min, _) = parse_semver(s);
                 (maj, min) >= MARIADB_OLDEST
             });
+        }
+        // And on Linux, nothing this host's glibc cannot load.
+        if platform == Platform::LinuxX64 {
+            v.retain(|s| mariadb_runs_here(s));
         }
         v
     })
@@ -475,6 +506,27 @@ mod tests {
         let got = mysql_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["9.4.0", "8.0.43"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_mariadb_glibc_floor_matches_what_was_measured() {
+        // Measured from each series' own tarball; see the constant's comment.
+        // Everything up to 11.4 was measured at 2.16 or 2.17, all of which
+        // 16.04's 2.23 satisfies; 11.8.8 was measured at 2.28, which it does not.
+        for old in ["10.5.27", "10.11.10", "11.0.6", "11.4.5"] {
+            assert!(mariadb_needs_glibc(old) <= (2, 17), "{old}");
+            assert!(
+                mariadb_needs_glibc(old) <= (2, 23),
+                "{old} must run on 16.04"
+            );
+        }
+        assert_eq!(mariadb_needs_glibc("11.8.8"), (2, 28));
+        assert!(
+            mariadb_needs_glibc("11.8.8") > (2, 23),
+            "11.8 cannot run on 16.04"
+        );
+        // This host is far newer than either floor.
+        assert!(mariadb_runs_here("11.8.8"));
     }
 
     #[test]

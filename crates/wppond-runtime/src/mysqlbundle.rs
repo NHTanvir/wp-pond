@@ -1,12 +1,17 @@
 //! The extra pieces a bundled MySQL needs to run anywhere.
 //!
 //! Oracle's Linux tarballs ship most of their dependencies under `lib/private`,
-//! but not all of them. The server links `libaio.so.1` and the client links
-//! `libncurses.so.5`/`libtinfo.so.5` — packages rather than parts of any base
-//! system, and ones whose names have since moved on (`libaio1` → `libaio1t64`,
-//! ncurses 5 → 6). Nothing about a user's machine can be assumed, so all three
-//! are bundled with the server and reached through `LD_LIBRARY_PATH` inside the
-//! install prefix.
+//! but not all of them. The server links `libaio.so.1` and `libnuma.so.1`, and
+//! the client links `libncurses.so.5`/`libtinfo.so.5` — packages rather than
+//! parts of any base system, and ones whose names have since moved on
+//! (`libaio1` → `libaio1t64`, ncurses 5 → 6). Nothing about a user's machine
+//! can be assumed, so all of them are bundled with the server and reached
+//! through `LD_LIBRARY_PATH` inside the install prefix.
+//!
+//! `libnuma` is here because of the golden rule, not because of a bug report:
+//! the development host happened to have it, so the server started, and it took
+//! running the bundle inside the oldest supported release to see the failure a
+//! user would have hit.
 //!
 //! It is pinned from **xenial (16.04)**, the oldest supported target: glibc is
 //! forward compatible and not backward compatible, so a library taken from a
@@ -23,6 +28,7 @@ use crate::RuntimeError;
 /// client would fail to start on a modern machine without these.
 const EXTRA_DEBS: &[&str] = &[
     "http://archive.ubuntu.com/ubuntu/pool/main/liba/libaio/libaio1_0.3.110-2_amd64.deb",
+    "http://archive.ubuntu.com/ubuntu/pool/main/n/numactl/libnuma1_2.0.11-1ubuntu1_amd64.deb",
     "http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libncurses5_6.0+20160213-1ubuntu1_amd64.deb",
     "http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libtinfo5_6.0+20160213-1ubuntu1_amd64.deb",
 ];
@@ -71,6 +77,9 @@ mod tests {
         // Taken from a newer release these would need a newer glibc and fail to
         // load on 16.04 — the exact mistake the golden rule exists to prevent.
         assert!(EXTRA_DEBS.iter().any(|u| u.contains("libaio1_0.3.110-2")));
+        // Missing this only showed up when the bundle was run on 16.04; the
+        // development host had it.
+        assert!(EXTRA_DEBS.iter().any(|u| u.contains("libnuma1_2.0.11")));
         // The client links the ncurses 5 sonames, which no current release has.
         assert!(EXTRA_DEBS
             .iter()

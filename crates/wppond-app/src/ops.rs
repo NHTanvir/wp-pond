@@ -640,7 +640,7 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
         php_version,
         web_server: "nginx".into(),
         db_engine: "mariadb".into(),
-        db_version: state.config.default_mariadb.clone(),
+        db_version: default_db_version(state),
         db_name: name.clone(),
         http_port: http,
         https_port: https,
@@ -914,13 +914,26 @@ pub async fn list_php_versions(state: &AppState) -> Result<Vec<String>, CmdError
 /// Acquire everything this site needs to run. Already-installed runtimes are a
 /// no-op, so this costs nothing on a normal start.
 fn ensure_site_runtimes(state: &AppState, site: &Site) -> CmdResult<()> {
-    ensure_tool(state, wppond_runtime::Tool::Php, &site.php_version)?;
+    let php = ensure_tool(state, wppond_runtime::Tool::Php, &site.php_version)?;
+    let layout = php_layout(state, site);
+    can_run_here(
+        &php,
+        layout.lib_path.as_deref(),
+        &format!("PHP {}", site.php_version),
+    )?;
+
     let db_tool = if wppond_services::is_mysql(&site.db_engine) {
         wppond_runtime::Tool::MySql
     } else {
         wppond_runtime::Tool::MariaDb
     };
     ensure_tool(state, db_tool, &site.db_version)?;
+    let bins = resolve_binaries(state, site);
+    can_run_here(
+        &bins.db_server,
+        bins.db_lib_path.as_deref(),
+        &format!("{} {}", site.db_engine, site.db_version),
+    )?;
     ensure_tool(
         state,
         wppond_runtime::Tool::Nginx,
@@ -931,6 +944,92 @@ fn ensure_site_runtimes(state: &AppState, site: &Site) -> CmdResult<()> {
         ensure_tool(state, wppond_runtime::Tool::Apache, &version)?;
     }
     Ok(())
+}
+
+/// The MariaDB version to create a site with.
+///
+/// The configured default is the newest release, and upstream's newest tarballs
+/// need a glibc that Ubuntu 16.04 and 18.04 do not have — so on those hosts the
+/// default would create a site whose database cannot start. The newest release
+/// the machine can actually load is used instead.
+fn default_db_version(state: &AppState) -> String {
+    let configured = state.config.default_mariadb.clone();
+    if wppond_runtime::versions::mariadb_runs_here(&configured) {
+        return configured;
+    }
+    let runnable = wppond_runtime::versions::mariadb_versions(
+        wppond_runtime::Platform::current(),
+        state.paths.cache_dir(),
+        wppond_runtime::versions::DEFAULT_TTL,
+    )
+    .ok()
+    .and_then(|list| list.into_iter().next());
+    match runnable {
+        Some(v) => {
+            tracing::info!(
+                configured = %configured,
+                chosen = %v,
+                "the default MariaDB needs a newer glibc than this system has"
+            );
+            v
+        }
+        // The last series measured to run on the oldest supported target.
+        None => "11.4.5".to_string(),
+    }
+}
+
+/// Check that a freshly installed binary can actually execute on this machine.
+///
+/// A version being published is not the same as it running here: a bundle built
+/// against a newer glibc will not load at all, and the failure otherwise
+/// surfaces much later as a service that "did not become ready" with the real
+/// reason buried in a log. Asking the binary for its version is the cheapest
+/// way to find out, and it is the truth about this host rather than a table.
+fn can_run_here(exe: &std::path::Path, lib_path: Option<&str>, what: &str) -> CmdResult<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version");
+    if let Some(libs) = lib_path {
+        cmd.env("LD_LIBRARY_PATH", libs);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            return Err(CmdError::Runtime(format!(
+                "{what} could not be started ({}): {e}",
+                exe.display()
+            )))
+        }
+    };
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    // The dynamic loader names the version it wanted, which is the one piece of
+    // information that makes this actionable.
+    if let Some(needed) = detail.split("GLIBC_").nth(1).and_then(|rest| {
+        rest.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .next()
+    }) {
+        let have = wppond_runtime::debbundle::host_glibc()
+            .map(|(a, b)| format!("{a}.{b}"))
+            .unwrap_or_else(|| "an older version".into());
+        return Err(CmdError::Runtime(format!(
+            "{what} needs glibc {needed} and this system has {have}, so it cannot run here. \
+             Choose an older version, or MySQL, whose builds go back further."
+        )));
+    }
+    Err(CmdError::Runtime(format!(
+        "{what} does not run on this system: {detail}"
+    )))
 }
 
 /// Layout of the PHP this site runs: a static single binary, or a package
