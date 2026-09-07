@@ -471,3 +471,57 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running WP Pond");
 }
+
+#[cfg(test)]
+mod tests {
+    /// Every command the frontend calls by name must be registered.
+    ///
+    /// The two halves are strings in different files, so a renamed command
+    /// leaves a button that fails at runtime with "command not found" and
+    /// nothing at build time. That is not a class of bug worth finding by
+    /// clicking every control.
+    #[test]
+    fn the_frontend_calls_no_command_that_does_not_exist() {
+        let js = include_str!("../ui/app.js");
+        let rs = include_str!("main.rs");
+
+        let handler = rs
+            .split_once("generate_handler![")
+            .expect("the handler list")
+            .1;
+        let handler = handler.split_once(']').expect("end of the list").0;
+        let registered: Vec<&str> = handler
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // `invoke('name'` / `call('name'` with a literal name. Dynamically
+        // chosen names cannot be checked here and are few.
+        let mut called = Vec::new();
+        for prefix in ["invoke('", "call('"] {
+            for (_, rest) in js
+                .match_indices(prefix)
+                .map(|(i, _)| (i, &js[i + prefix.len()..]))
+            {
+                if let Some(name) = rest.split('\'').next() {
+                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    {
+                        called.push(name);
+                    }
+                }
+            }
+        }
+        assert!(called.len() > 15, "found only {} calls", called.len());
+
+        let missing: Vec<&str> = called
+            .iter()
+            .copied()
+            .filter(|c| !registered.contains(c))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the UI calls commands that are not registered: {missing:?}"
+        );
+    }
+}

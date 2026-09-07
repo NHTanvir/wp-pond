@@ -852,9 +852,29 @@ $('ctxClone').addEventListener('click', async () => {
   } catch (_) {}
 });
 
+// Import: the other half of Export, which had a backend and no way in.
+$('ctxImport').addEventListener('click', async () => {
+  const zip = await promptDialog('Import site', 'Path to an exported .zip', '', 'Next');
+  if (!zip || !zip.trim()) return;
+  const name = await promptDialog(
+    'Import site',
+    'New site name',
+    zip.trim().split(/[\\/]/).pop().replace(/\.zip$/i, ''),
+    'Import'
+  );
+  if (!name || !name.trim()) return;
+  toast('Importing…');
+  try {
+    const site = await call('import_site', { zip: zip.trim(), name: name.trim() });
+    sites.push(site); sel = site; renderList(); renderDetail();
+    toast('Imported as ' + site.name, 'ok');
+    probeAccess(site.id);
+  } catch (_) {}
+});
+
 $('ctxExport').addEventListener('click', async () => {
   if (!sel) return;
-  const dest = await promptDialog('Export site', 'Save .zip to path', 'D:\\' + sel.name + '.zip', 'Export');
+  const dest = await promptDialog('Export site', 'Save .zip to path', sel.name + '.zip', 'Export');
   if (!dest || !dest.trim()) return;
   toast('Exporting…');
   try { const path = await call('export_site', { id: sel.id, dest: dest.trim() }); toast('Exported to ' + path, 'ok'); } catch (_) {}
