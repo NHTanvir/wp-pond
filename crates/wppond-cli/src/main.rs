@@ -81,6 +81,10 @@ enum Cmd {
         /// Which administrator; the first one by default.
         user: Option<String>,
     },
+    /// Write a site's files and database to a zip.
+    Export { name: String, dest: String },
+    /// Create a site from an exported zip.
+    Import { zip: String, name: String },
     /// Report data left behind by earlier deletions, and optionally remove it.
     Prune {
         /// Actually delete. Without it, nothing is removed.
@@ -277,6 +281,15 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
         Cmd::Login { name, user } => {
             let url = ops::wp_admin_login(state, id_of(state, &name)?, user.as_deref()).await?;
             println!("{url}");
+        }
+        Cmd::Export { name, dest } => {
+            let path = ops::export_site(state, id_of(state, &name)?, dest.into())?;
+            println!("exported to {}", path.display());
+        }
+        Cmd::Import { zip, name } => {
+            let site = ops::import_site(state, zip.into(), &name).await?;
+            println!("imported {} at {}", site.name, site.url);
+            report_warnings(&site.warnings);
         }
         Cmd::Prune { yes } => {
             let orphans = if yes {

@@ -351,6 +351,28 @@ pub fn create_blueprint(
 }
 
 /// Export a site's full directory (files + DB datadir) to a zip.
+/// What an exported site was configured as.
+///
+/// The archive holds a site's files and its database directory, and none of that
+/// says which PHP ran it, which engine wrote the data directory, or what the
+/// database inside it is called. Without recording it, importing produced a row
+/// describing a different site than the one on disk — MariaDB pointed at a MySQL
+/// data directory, looking for a database named after the new site.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SiteManifest {
+    name: String,
+    domain: String,
+    php_version: String,
+    web_server: String,
+    db_engine: String,
+    db_version: String,
+    db_name: String,
+    https: bool,
+}
+
+/// The manifest's name inside a site directory.
+const MANIFEST_FILE: &str = "wppond-site.json";
+
 pub fn export_site(
     state: &AppState,
     id: i64,
@@ -359,12 +381,41 @@ pub fn export_site(
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let root = state.paths.site_dir(&site.name);
-    wppond_runtime::archive::zip_dir(&root, &dest_zip)
-        .map_err(|e| CmdError::Internal(e.to_string()))?;
+
+    let manifest = SiteManifest {
+        name: site.name.clone(),
+        domain: site.domain.clone(),
+        php_version: site.php_version.clone(),
+        web_server: site.web_server.clone(),
+        db_engine: site.db_engine.clone(),
+        db_version: site.db_version.clone(),
+        db_name: site.db_name.clone(),
+        https: site.https,
+    };
+    let manifest_path = root.join(MANIFEST_FILE);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).map_err(|e| CmdError::Internal(e.to_string()))?,
+    )
+    .map_err(|e| CmdError::Internal(e.to_string()))?;
+
+    let zipped = wppond_runtime::archive::zip_dir(&root, &dest_zip)
+        .map_err(|e| CmdError::Internal(e.to_string()));
+    // The manifest belongs in the archive, not in a live site.
+    let _ = std::fs::remove_file(&manifest_path);
+    zipped?;
     Ok(dest_zip)
 }
 
 /// Import a site from an exported zip under a new name (allocates ports, issues a cert).
+/// Create a site from an exported archive.
+///
+/// The row is rebuilt from the manifest the export wrote, not from the global
+/// defaults: the files on disk were written by a particular PHP, engine and
+/// engine version, and describing them as anything else produces a site that
+/// cannot start. Two things in the site itself also have to be moved — the
+/// database port, which is derived from the newly allocated ports, and the URL
+/// WordPress has recorded, which is still the domain it was exported from.
 pub async fn import_site(
     state: &AppState,
     zip_path: std::path::PathBuf,
@@ -380,7 +431,7 @@ pub async fn import_site(
             "domain {domain} already exists"
         )));
     }
-    let (http, https) = repo::ports::allocate_ports(
+    let (http, https_port) = repo::ports::allocate_ports(
         &state.db,
         state.config.http_port_base,
         state.config.https_port_base,
@@ -391,24 +442,100 @@ pub async fn import_site(
     wppond_runtime::extract::extract_zip(&zip_path, &site_root, None)
         .map_err(|e| CmdError::Internal(e.to_string()))?;
 
+    let manifest: Option<SiteManifest> = std::fs::read_to_string(site_root.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let _ = std::fs::remove_file(site_root.join(MANIFEST_FILE));
+
     let new = NewSite {
         name: name.clone(),
         domain: domain.clone(),
         path: site_root.to_string_lossy().into_owned(),
-        php_version: state.config.default_php.clone(),
-        web_server: "nginx".into(),
-        db_engine: "mariadb".into(),
-        db_version: state.config.default_mariadb.clone(),
-        db_name: name.clone(),
+        php_version: manifest
+            .as_ref()
+            .map(|m| m.php_version.clone())
+            .unwrap_or_else(|| state.config.default_php.clone()),
+        web_server: manifest
+            .as_ref()
+            .map(|m| m.web_server.clone())
+            .unwrap_or_else(|| "nginx".into()),
+        db_engine: manifest
+            .as_ref()
+            .map(|m| m.db_engine.clone())
+            .unwrap_or_else(|| "mariadb".into()),
+        db_version: manifest
+            .as_ref()
+            .map(|m| m.db_version.clone())
+            .unwrap_or_else(|| state.config.default_mariadb.clone()),
+        // The database inside the imported data directory keeps its own name.
+        db_name: manifest
+            .as_ref()
+            .map(|m| m.db_name.clone())
+            .unwrap_or_else(|| name.clone()),
         http_port: http,
-        https_port: https,
-        // New sites are plain HTTP: nothing should have to be trusted before a
-        // site will load. HTTPS is turned on per site, when the user wants it.
-        https: false,
+        https_port,
+        https: manifest.as_ref().map(|m| m.https).unwrap_or(false),
     };
     let site = repo::sites::create_site(&state.db, &new)?;
     state.ca.issue_leaf(&state.tls_paths, &domain)?;
-    Ok(SiteDto::from(&site))
+
+    // wp-config still names the port the exported site's database listened on.
+    let mut warnings = Vec::new();
+    if let Err(e) = rewrite_wp_db_host(state, &site) {
+        warnings.push(format!(
+            "wp-config.php still names the old database port: {e}"
+        ));
+    }
+
+    // Bring it up and move the URL to this site's own domain, or every request
+    // redirects to the site it came from.
+    match start_site(state, site.id).await {
+        Ok(started) => {
+            warnings.extend(started.warnings);
+            let updated = repo::sites::get_site(&state.db, site.id)?
+                .ok_or_else(|| CmdError::NotFound(format!("site {} was removed", site.id)))?;
+            if !rewrite_wp_url_constants(state, &updated)? {
+                if let Err(e) = update_wp_url_options(state, &updated).await {
+                    warnings.push(format!(
+                        "WordPress still has {}'s URL recorded: {e}",
+                        manifest
+                            .as_ref()
+                            .map(|m| m.domain.clone())
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        Err(e) => warnings.push(format!("imported, but it did not start: {e}")),
+    }
+
+    let final_site = repo::sites::get_site(&state.db, site.id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {} was removed", site.id)))?;
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
+/// Point wp-config's `DB_HOST` at this site's own database port.
+fn rewrite_wp_db_host(state: &AppState, site: &Site) -> CmdResult<()> {
+    let config = state.paths.site_app(&site.name).join("wp-config.php");
+    let Ok(text) = std::fs::read_to_string(&config) else {
+        return Ok(());
+    };
+    let host = format!("127.0.0.1:{}", site.http_port.wrapping_add(2000));
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.trim_start().starts_with("define('DB_HOST'")
+            || line.trim_start().starts_with("define( 'DB_HOST'")
+        {
+            out.push_str(&format!("define('DB_HOST', '{host}');\n"));
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(&config, out).map_err(|e| CmdError::Internal(e.to_string()))?;
+    Ok(())
 }
 
 /// Clone a site: export it to a temp zip, then import under `new_name`.
