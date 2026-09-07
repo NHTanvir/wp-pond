@@ -81,6 +81,16 @@ enum Cmd {
         /// Which administrator; the first one by default.
         user: Option<String>,
     },
+    /// List saved blueprints, or save one.
+    Blueprints {
+        /// Save a blueprint with this name instead of listing.
+        #[arg(long)]
+        save: Option<String>,
+        #[arg(long)]
+        php: Option<String>,
+        #[arg(long)]
+        wp: Option<String>,
+    },
     /// Write a site's files and database to a zip.
     Export { name: String, dest: String },
     /// Create a site from an exported zip.
@@ -108,6 +118,8 @@ impl Cmd {
         match self {
             // Reading only: safe alongside a running app.
             Cmd::Info | Cmd::List | Cmd::Access { .. } | Cmd::Versions { .. } => false,
+            // Listing reads; saving writes one row and touches no service.
+            Cmd::Blueprints { save, .. } => save.is_some(),
             Cmd::Prune { yes } => *yes,
             _ => true,
         }
@@ -282,6 +294,26 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
             let url = ops::wp_admin_login(state, id_of(state, &name)?, user.as_deref()).await?;
             println!("{url}");
         }
+        Cmd::Blueprints { save, php, wp } => match save {
+            Some(name) => {
+                let php = php.ok_or_else(|| anyhow!("--php is required when saving"))?;
+                let wp = wp.unwrap_or_else(|| "latest".into());
+                let id = ops::create_blueprint(state, &name, &php, &wp)?;
+                println!("saved blueprint {name} (id {id}): PHP {php}, WordPress {wp}");
+            }
+            None => {
+                let list = ops::list_blueprints(state)?;
+                if list.is_empty() {
+                    println!("(no blueprints yet)");
+                }
+                for b in list {
+                    println!(
+                        "{:<28} PHP {:<10} WordPress {}",
+                        b.name, b.php_version, b.wp_version
+                    );
+                }
+            }
+        },
         Cmd::Export { name, dest } => {
             let path = ops::export_site(state, id_of(state, &name)?, dest.into())?;
             println!("exported to {}", path.display());

@@ -816,6 +816,9 @@ async function openMailpit() {
   catch (_) {}
 }
 $('mailpitBtn').addEventListener('click', openMailpit);
+$('mailpitStopBtn').addEventListener('click', async () => {
+  try { await call('stop_mailpit', {}); toast('Mailpit stopped', 'ok'); } catch (_) {}
+});
 $('navMail').addEventListener('click', openMailpit);
 
 async function openAdminer() {
@@ -898,12 +901,59 @@ $('searchInput').addEventListener('input', (e) => { filter = e.target.value.trim
 
 // ── Create modal ──
 const createModal = $('createModal');
+// ── Blueprints ──
+// A blueprint is a saved PHP + WordPress pair. The engine has stored them all
+// along with nothing able to read or write them; this is the way in.
+let BLUEPRINTS = [];
+
+async function loadBlueprints() {
+  try {
+    BLUEPRINTS = await invoke('list_blueprints') || [];
+  } catch (e) {
+    console.warn('blueprints unavailable:', e);
+    BLUEPRINTS = [];
+  }
+  $('f-blueprint').innerHTML =
+    '<option value="">None — choose versions below</option>' +
+    BLUEPRINTS.map((b, i) =>
+      '<option value="' + i + '">' + esc(b.name) + ' — PHP ' + esc(b.php_version) +
+      ', WordPress ' + esc(b.wp_version) + '</option>').join('');
+}
+
+$('f-blueprint').addEventListener('change', (e) => {
+  const b = BLUEPRINTS[Number(e.target.value)];
+  if (!b) return;
+  $('f-php').value = b.php_version;
+  // The WordPress list is a <select>; add the value if it is not among them.
+  const wp = $('f-wp');
+  if (![...wp.options].some((o) => o.value === b.wp_version)) {
+    wp.add(new Option(b.wp_version, b.wp_version));
+  }
+  wp.value = b.wp_version;
+  toast('Using blueprint ' + b.name);
+});
+
+$('saveBlueprintBtn').addEventListener('click', async (e) => {
+  e.preventDefault();
+  const php = $('f-php').value.trim();
+  const wp = $('f-wp').value;
+  if (!isExactVersion(php)) { toast('Pick a full PHP version first'); return; }
+  const name = await promptDialog('Save blueprint', 'Name', 'PHP ' + php + ' + WP ' + wp, 'Save');
+  if (!name || !name.trim()) return;
+  try {
+    await call('create_blueprint', { name: name.trim(), phpVersion: php, wpVersion: wp });
+    await loadBlueprints();
+    toast('Blueprint saved', 'ok');
+  } catch (_) {}
+});
+
 function openCreate() {
   // populate version selects
   $('f-php').value = PHP_VERSIONS[0] || '8.5.5';
   // "Latest" first, then every release newest-first.
   const wpOpts = WP_VERSIONS[0] === 'latest' ? WP_VERSIONS : ['latest'].concat(WP_VERSIONS);
   $('f-wp').innerHTML = wpOpts.map((v) => '<option value="' + esc(v) + '">' + (v === 'latest' ? 'Latest' : esc(v)) + '</option>').join('');
+  loadBlueprints();
   createModal.classList.add('show');
   setTimeout(() => $('f-name').focus(), 30);
 }

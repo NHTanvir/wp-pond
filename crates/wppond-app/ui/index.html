@@ -461,7 +461,7 @@
         </div>
         <div class="row">
           <span class="row-label">Mailpit</span>
-          <div class="row-val"><button class="btn btn-outline" id="mailpitBtn"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>Open Mailpit</button><span class="muted">Captures outgoing email</span></div>
+          <div class="row-val"><button class="btn btn-outline" id="mailpitBtn"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>Open Mailpit</button><button class="linkbtn" id="mailpitStopBtn">Stop</button><span class="muted">Captures outgoing email</span></div>
         </div>
         <div class="row">
           <span class="row-label">Database admin</span>
@@ -480,6 +480,11 @@
       <button class="modal-x" id="closeCreate"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" d="M6 18L18 6M6 6l12 12"/></svg></button>
     </div>
     <div class="modal-body">
+      <div class="field">
+        <label>Blueprint</label>
+        <select id="f-blueprint"></select>
+        <div class="hint">A saved combination of PHP and WordPress versions. <button class="linkbtn" id="saveBlueprintBtn">Save these as a blueprint</button></div>
+      </div>
       <div class="field">
         <label>Site name</label>
         <input id="f-name" placeholder="my-blog" autocomplete="off"/>
