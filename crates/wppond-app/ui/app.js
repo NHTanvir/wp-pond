@@ -30,11 +30,15 @@ const $ = (id) => document.getElementById(id);
 // ── Toast ──
 const toastEl = $('toast');
 let toastTimer;
-function toast(msg, kind) {
+// `ms` of 0 keeps the message up until something replaces it — a switch can
+// run for a minute, and a message that vanishes after three seconds left the
+// window looking idle until the operation abruptly finished.
+function toast(msg, kind, ms) {
   clearTimeout(toastTimer);
   toastEl.innerHTML = '<span class="tdot"></span>' + esc(msg);
   toastEl.className = 'show' + (kind ? ' ' + kind : '');
-  toastTimer = setTimeout(() => (toastEl.className = ''), 3000);
+  const hold = (ms === undefined) ? 3000 : ms;
+  if (hold > 0) toastTimer = setTimeout(() => (toastEl.className = ''), hold);
 }
 function errMsg(e) {
   if (e && e.kind) return (e.detail || e.kind);
@@ -368,23 +372,32 @@ function dbLabel(s) {
 }
 
 // ── Reachability banner ────────────────────────────────────────────────────
+function hideAccess(banner) {
+  // Cleared as well as hidden: the markup's placeholder title ("This site is
+  // not reachable yet") and the previous site's list must not be what shows if
+  // anything ever displays this element again.
+  banner.hidden = true;
+  $('accessTitle').textContent = '';
+  $('accessList').innerHTML = '';
+}
+
 function renderAccess() {
   const banner = $('accessBanner');
-  if (!sel) { banner.hidden = true; return; }
+  if (!sel) { hideAccess(banner); return; }
   const a = accessById[sel.id];
   // A site that is not started is not an access problem. The list already
   // shows it as stopped and the button beside it says Start — so a red panel
   // reading "will not load yet", blaming the front proxy and offering to ask
   // for a password, described nothing that was actually wrong.
   const running = a ? a.running : sel.status === 'running';
-  if (!running) { banner.hidden = true; return; }
+  if (!running) { hideAccess(banner); return; }
   // A probe supersedes whatever create/start reported: those warnings describe
   // the moment the site was made, and acting on them (or simply starting the
   // site) is what makes them untrue. Falling back to them when the probe says
   // "ok" left a working site showing "will not load yet" indefinitely.
   const messages = a ? (a.ok ? [] : a.messages) : (sel.warnings || []);
   if (a && a.ok) sel.warnings = [];
-  if (!messages.length) { banner.hidden = true; return; }
+  if (!messages.length) { hideAccess(banner); return; }
   // The site's own URL, not an assumed scheme: http sites were being told that
   // their https address would not load.
   $('accessTitle').textContent = (sel.url || sel.domain) + ' will not load yet';
@@ -613,11 +626,11 @@ async function changePhp() {
     PHP_VERSIONS.length + ' versions available — type to filter (e.g. 8.1)'
   );
   if (!v || v === sel.phpVersion) return;
-  toast('Switching to PHP ' + v + '…');
+  toast('Switching to PHP ' + v + '…', null, 0);
   try {
     const updated = await call('change_php_version', { id: sel.id, version: v });
     patchSite(updated);
-    toast('Now running PHP ' + updated.phpVersion, 'ok');
+    toast('Now running PHP ' + updated.phpVersion, 'ok', 6000);
   } catch (_) {}
 }
 $('ovChangePhp').addEventListener('click', changePhp);
@@ -637,11 +650,11 @@ async function changeWp() {
     isWpVersion
   );
   if (!v || v === current) return;
-  toast('Moving to WordPress ' + v + '… this replaces core and migrates the database');
+  toast('Moving to WordPress ' + v + '… this replaces core and migrates the database', null, 0);
   try {
     const updated = await call('change_wp_version', { id: sel.id, version: v });
     patchSite(updated);
-    toast('Now running WordPress ' + updated.wpVersion, 'ok');
+    toast('Now running WordPress ' + updated.wpVersion, 'ok', 6000);
   } catch (_) {}
 }
 $('ovChangeWp').addEventListener('click', changeWp);
@@ -672,11 +685,11 @@ async function changeWebServer() {
   const chosen = usable.find((o) => o.label === picked);
   if (!chosen || chosen.id === sel.webServer) return;
   toast('Switching to ' + chosen.label + '…' +
-    (chosen.id === 'apache' ? ' it is downloaded the first time' : ''));
+    (chosen.id === 'apache' ? ' it is downloaded the first time' : ''), null, 0);
   try {
     const updated = await call('change_web_server', { id: sel.id, server: chosen.id });
     patchSite(updated);
-    toast('Now served by ' + (updated.webServer === 'apache' ? 'Apache' : 'nginx'), 'ok');
+    toast('Now served by ' + (updated.webServer === 'apache' ? 'Apache' : 'nginx'), 'ok', 6000);
   } catch (_) { await refresh(); }
 }
 $('ovChangeWeb').addEventListener('click', changeWebServer);
@@ -754,13 +767,13 @@ async function changeDatabase() {
   if (!picked) return;
   if (picked.engine === sel.dbEngine && picked.version === sel.dbVersion) return;
   const label = (picked.engine === 'mysql' ? 'MySQL ' : 'MariaDB ') + picked.version;
-  toast('Moving the database to ' + label + '… it is downloaded the first time');
+  toast('Moving the database to ' + label + '… it is downloaded the first time', null, 0);
   try {
     const updated = await call('change_database', {
       id: sel.id, engine: picked.engine, version: picked.version,
     });
     patchSite(updated);
-    toast('Now running ' + dbLabel(updated), 'ok');
+    toast('Now running ' + dbLabel(updated), 'ok', 6000);
   } catch (_) { await refresh(); }
 }
 $('ovChangeDb').addEventListener('click', changeDatabase);
@@ -1047,9 +1060,11 @@ function esc(s) {
 if (window.__TAURI__ && window.__TAURI__.event) {
   window.__TAURI__.event.listen('wppond://progress', (e) => {
     const p = e.payload || {};
-    if (p.done) return;                       // the operation's own toast follows
+    const what = (p.action || 'Working') + (p.label ? ' ' + p.label : '');
+    // The last event of an operation is its result: "Now running PHP 7.3.31".
+    if (p.done) { toast(what, 'ok', 5000); return; }
     const pct = (typeof p.percent === 'number') ? ' ' + p.percent + '%' : '…';
-    toast('Downloading ' + p.label + pct);
+    toast(what + pct, null, 0);
   }).catch((err) => console.warn('progress events unavailable:', err));
 }
 

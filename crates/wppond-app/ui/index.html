@@ -163,6 +163,16 @@
     .icon-btn:hover{background:#f2f5f3;color:var(--ink);}
     .icon-btn svg{width:18px;height:18px;}
 
+    /* The `hidden` attribute has to win.
+       Every panel in this window is shown and hidden by setting `el.hidden`,
+       and the browser's own rule for that — [hidden]{display:none} — comes
+       from the user-agent stylesheet, which any author rule outranks. So a
+       class like `.banner{display:flex}` quietly defeated it: the access
+       banner was *never* hidden, and every site, working or not, carried
+       "This site is not reachable yet" with a "Fix site access" button. This
+       rule restores the attribute's meaning for all ten panels that use it. */
+    [hidden]{display:none !important;}
+
     /* Access banner: a site can exist, run, and still not be reachable — the
        hosts entry and ports 80/443 are outside the app's own privileges. */
     .banner{
