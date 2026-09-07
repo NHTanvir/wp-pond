@@ -5,6 +5,25 @@ use std::sync::Arc;
 
 use crate::RuntimeError;
 
+/// The User-Agent every request carries.
+///
+/// Not vanity: Oracle's CDN in front of `downloads.mysql.com` answers 403 to
+/// any agent string it does not recognise — ureq's own default, a browser
+/// string and `WP-Pond/0.1` are all rejected, while the strings of well-known
+/// command-line clients pass. Without this the MySQL version list cannot be
+/// read at all, so the picker has nothing to offer. Measured, not guessed:
+///
+/// ```text
+/// ureq/2.12.1              403      curl/8.5.0               200
+/// Mozilla/5.0 (…Chrome…)   403      Wget/1.20.3              200
+/// WP-Pond/0.1              403      python-requests/2.31.0   200
+/// ```
+///
+/// Every other host used here (nginx.org, archive.mariadb.org, windows.php.net,
+/// dl.static-php.dev, github.com, cdn.mysql.com, the Ubuntu/Debian archives)
+/// serves this string too, so it is set once on the shared agent.
+const USER_AGENT: &str = "curl/8.5.0";
+
 /// A ureq agent that terminates TLS via the OS (SChannel on Windows) — no
 /// rustls/ring/aws-lc build dependencies.
 fn agent() -> Result<ureq::Agent, RuntimeError> {
@@ -12,6 +31,7 @@ fn agent() -> Result<ureq::Agent, RuntimeError> {
         .map_err(|e| RuntimeError::Other(format!("tls connector: {e}")))?;
     Ok(ureq::AgentBuilder::new()
         .tls_connector(Arc::new(connector))
+        .user_agent(USER_AGENT)
         .build())
 }
 
