@@ -372,6 +372,12 @@ function renderAccess() {
   const banner = $('accessBanner');
   if (!sel) { banner.hidden = true; return; }
   const a = accessById[sel.id];
+  // A site that is not started is not an access problem. The list already
+  // shows it as stopped and the button beside it says Start — so a red panel
+  // reading "will not load yet", blaming the front proxy and offering to ask
+  // for a password, described nothing that was actually wrong.
+  const running = a ? a.running : sel.status === 'running';
+  if (!running) { banner.hidden = true; return; }
   // A probe supersedes whatever create/start reported: those warnings describe
   // the moment the site was made, and acting on them (or simply starting the
   // site) is what makes them untrue. Falling back to them when the probe says
@@ -379,14 +385,21 @@ function renderAccess() {
   const messages = a ? (a.ok ? [] : a.messages) : (sel.warnings || []);
   if (a && a.ok) sel.warnings = [];
   if (!messages.length) { banner.hidden = true; return; }
-  $('accessTitle').textContent = 'https://' + sel.domain + ' will not load yet';
+  // The site's own URL, not an assumed scheme: http sites were being told that
+  // their https address would not load.
+  $('accessTitle').textContent = (sel.url || sel.domain) + ' will not load yet';
   $('accessList').innerHTML = messages.map((m) => '<li>' + esc(m) + '</li>').join('');
   banner.classList.remove('ok');
   $('accessFix').hidden = false;
   banner.hidden = false;
 }
 
+// Services bind their ports over a few hundred milliseconds, and each retry is
+// a fresh look rather than a cached verdict.
+const ACCESS_RETRY_MS = [1200, 2500, 5000];
+
 async function probeAccess(id, attempt) {
+  attempt = attempt || 0;
   try {
     accessById[id] = await invoke('site_access', { id });
   } catch (e) {
@@ -394,13 +407,13 @@ async function probeAccess(id, attempt) {
     return;
   }
   if (sel && sel.id === id) renderAccess();
-  // The front proxy is spawned and waited on during create/start, but a probe
-  // that lands in the same instant can still catch it mid-startup — and a
-  // banner saying a working site will not load is worse than a slow one. Retry
-  // once, quietly, before leaving the warning on screen.
+  // A probe can land while a service is still binding, and a banner claiming a
+  // working site is broken is far worse than one that appears a moment late —
+  // so keep looking while it still reports trouble. Only for a site that is
+  // meant to be up: a stopped site would never change its answer.
   const a = accessById[id];
-  if (a && !a.ok && !attempt) {
-    setTimeout(() => probeAccess(id, 1), 2500);
+  if (a && a.running && !a.ok && attempt < ACCESS_RETRY_MS.length) {
+    setTimeout(() => probeAccess(id, attempt + 1), ACCESS_RETRY_MS[attempt]);
   }
 }
 
@@ -444,6 +457,8 @@ $('toggleBtn').addEventListener('click', async () => {
     const updated = await call(wasRunning ? 'stop_site' : 'start_site', { id: sel.id });
     patchSite(updated);
     toast(wasRunning ? 'Site stopped' : 'Site started', 'ok');
+    // The cached verdict describes the state we just left.
+    delete accessById[updated.id];
     probeAccess(updated.id);
   } catch (_) { await refresh(); }
 });

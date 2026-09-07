@@ -22,6 +22,9 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub struct SiteAccess {
     pub domain: String,
+    /// The site is supposed to be up: its services were started. A stopped
+    /// site is not an access problem, and must not be reported as one.
+    pub running: bool,
     /// WP Pond's managed block in the system hosts file names this domain.
     pub hosts_entry: bool,
     /// The OS resolves the domain to a loopback address.
@@ -98,8 +101,10 @@ pub async fn inspect(site: &Site) -> SiteAccess {
     // http site has no 443 server block at all, so probing 443 for it would
     // report a working site as broken.
     let front_port = if site.https { 443 } else { 80 };
+    let running = site.status == wppond_store::SiteStatus::Running;
     let mut a = SiteAccess {
         domain: site.domain.clone(),
+        running,
         hosts_entry: hosts_has(&site.domain),
         resolves: resolves(&site.domain).await,
         router_up: accepting(front_port).await,
@@ -119,6 +124,20 @@ pub async fn inspect(site: &Site) -> SiteAccess {
             site.domain
         ));
     }
+    // A site that was never started explains its own silence, and everything
+    // below would misattribute it. The front proxy is only brought up for
+    // sites that are running, so a stopped site used to produce "the front
+    // proxy is not serving on 80 — “Fix site access” will grant it permission
+    // to bind 80/443 (asks for your password once)" — an authentication prompt
+    // offered for a component that was not broken — together with "the site
+    // itself is not running", for a site the UI was already showing as
+    // stopped. Reporting one cause, the real one, is the whole fix.
+    if !running {
+        a.messages
+            .push(format!("{} is not started — press Start", site.name));
+        return a;
+    }
+
     if !a.router_up {
         // Whether *this* process may bind 80 is not the same question as whether
         // the bundled nginx may — it holds the capability, we never do — so this
@@ -426,5 +445,70 @@ mod tests {
 
         std::env::remove_var("WPPOND_HOSTS_PATH");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn site(status: wppond_store::SiteStatus) -> Site {
+        Site {
+            id: 1,
+            name: "demo".into(),
+            domain: "demo.invalid".into(),
+            path: "/nonexistent".into(),
+            php_version: "8.3.0".into(),
+            web_server: "nginx".into(),
+            db_engine: "mariadb".into(),
+            db_version: "11.4.4".into(),
+            db_name: "demo".into(),
+            // Ports nothing is listening on, so every probe is a real negative.
+            http_port: 1,
+            https_port: 2,
+            https: false,
+            status,
+            xdebug_enabled: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// A site the user has not started must not be reported as an access
+    /// failure: it used to claim the front proxy was not serving on 80 and
+    /// offer to ask for a password, for a site that simply was not running.
+    #[tokio::test]
+    async fn a_stopped_site_reports_only_that_it_is_stopped() {
+        let a = inspect(&site(wppond_store::SiteStatus::Stopped)).await;
+        assert!(!a.running);
+        assert!(!a.ok);
+        assert!(
+            a.messages.iter().any(|m| m.contains("not started")),
+            "{:?}",
+            a.messages
+        );
+        assert!(
+            !a.messages.iter().any(|m| m.contains("front proxy")),
+            "a stopped site must not blame the front proxy: {:?}",
+            a.messages
+        );
+        assert!(
+            !a.messages.iter().any(|m| m.contains("Fix site access")),
+            "a stopped site must not offer an authentication prompt: {:?}",
+            a.messages
+        );
+    }
+
+    /// The same site, marked running, is the case the diagnosis is for: its
+    /// backend port is silent, and that is worth saying. (Whether the front
+    /// proxy holds port 80 is a property of the machine the test runs on, so
+    /// it is deliberately not asserted here.)
+    #[tokio::test]
+    async fn a_running_site_with_a_silent_backend_is_diagnosed() {
+        let a = inspect(&site(wppond_store::SiteStatus::Running)).await;
+        assert!(a.running);
+        assert!(!a.ok);
+        assert!(
+            a.messages
+                .iter()
+                .any(|m| m.contains("the site itself is not running")),
+            "{:?}",
+            a.messages
+        );
     }
 }

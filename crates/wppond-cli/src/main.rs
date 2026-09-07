@@ -278,6 +278,7 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
         Cmd::Access { name } => {
             let a = ops::site_access(state, id_of(state, &name)?).await?;
             println!("domain        : {}", a.domain);
+            println!("started       : {}", yes(a.running));
             println!("hosts entry   : {}", yes(a.hosts_entry));
             println!("resolves      : {}", yes(a.resolves));
             println!("front proxy   : {}", yes(a.router_up));

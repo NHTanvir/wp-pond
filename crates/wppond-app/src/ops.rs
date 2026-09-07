@@ -841,7 +841,20 @@ fn provisioner_for(
 pub async fn site_access(state: &AppState, id: i64) -> CmdResult<SiteAccess> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
-    Ok(access::inspect(&site).await)
+    let access = access::inspect(&site).await;
+
+    // A running site whose front proxy is silent is nearly always a proxy that
+    // was reaped with a previous run or died on its own — and regenerating its
+    // config costs nothing and needs no privilege once nginx holds the port
+    // capability. Doing it here means the user never sees an error inviting
+    // them to authenticate for something the app can put right by itself.
+    if access.running && !access.router_up && !access.needs_port_grant {
+        if access::sync_router(state, false).await.is_empty() {
+            return Ok(access::inspect(&site).await);
+        }
+        return Ok(access);
+    }
+    Ok(access)
 }
 
 /// Put the hosts entry and the front proxy in place, elevating if needed.
