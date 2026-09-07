@@ -8,8 +8,10 @@ pub mod access;
 pub mod dto;
 pub mod elevate;
 pub mod error;
+pub mod lock;
 pub mod ops;
 pub mod state;
 
 pub use error::{CmdError, CmdResult};
+pub use lock::{InstanceLock, LockError};
 pub use state::{AppState, ProgressEvent};

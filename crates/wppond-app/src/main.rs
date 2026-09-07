@@ -394,6 +394,18 @@ fn reconcile_on_start(state: &AppState) {
 fn main() {
     let state = AppState::init().expect("failed to initialize WP Pond");
     let _guard = wppond_core::logging::init(&state.paths.log_dir()).ok();
+
+    // One owner of the sites at a time. A second window would supervise the
+    // same services and take ports 80/443 from the first, which then goes on
+    // believing it still has them.
+    let _lock = match wppond_app::InstanceLock::acquire(&state.paths) {
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     tracing::info!(data = %state.paths.data_dir().display(), "WP Pond starting");
     reconcile_on_start(&state);
     let handle: AppStateHandle = Arc::new(state);

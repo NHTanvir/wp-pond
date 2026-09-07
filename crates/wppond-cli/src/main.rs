@@ -8,7 +8,7 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use wppond_app::dto::CreateSiteOpts;
-use wppond_app::{ops, AppState};
+use wppond_app::{ops, AppState, InstanceLock};
 use wppond_store::{repo, Site};
 
 #[derive(Parser)]
@@ -98,6 +98,18 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    /// Whether this command changes anything — a site, its services, or files.
+    fn mutates(&self) -> bool {
+        match self {
+            // Reading only: safe alongside a running app.
+            Cmd::Info | Cmd::List | Cmd::Access { .. } | Cmd::Versions { .. } => false,
+            Cmd::Prune { yes } => *yes,
+            _ => true,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -121,6 +133,22 @@ async fn main() -> Result<()> {
             let _ = err.flush();
         }
     });
+
+    // Anything that starts, stops or changes a site must be the only thing
+    // doing so: the app and this command both drive the front proxy and
+    // supervise the same services, and whichever acts second takes the ports
+    // from the first. Reading is always allowed.
+    let _lock = if cli.cmd.mutates() {
+        match InstanceLock::acquire(&state.paths) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                state.supervisor.detach_all().await;
+                return Err(anyhow!("{e}"));
+            }
+        }
+    } else {
+        None
+    };
 
     let result = run(&state, cli.cmd).await;
 
