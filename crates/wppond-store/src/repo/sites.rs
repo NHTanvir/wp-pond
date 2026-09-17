@@ -144,6 +144,21 @@ pub fn set_https(db: &Db, id: i64, on: bool) -> Result<()> {
     })
 }
 
+/// Move a site to a different domain.
+///
+/// The site's directory, database and slug keep their original name — only the
+/// hostname it answers to changes, so an existing site is never relocated on
+/// disk to rename it.
+pub fn update_domain(db: &Db, id: i64, domain: &str) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE sites SET domain=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+            params![id, domain],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn update_web_server(db: &Db, id: i64, web_server: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute(
