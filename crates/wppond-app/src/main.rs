@@ -306,39 +306,55 @@ async fn open_shell(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<
 
 /// Open a terminal in `dir`.
 ///
-/// `cmd /k` exists only on Windows; on Linux the button did nothing at all, so
-/// each desktop's terminal is tried in turn until one launches.
+/// Every candidate is given the directory as an argument rather than inheriting
+/// it from `current_dir`. The modern Linux terminals are D-Bus activated: the
+/// command this runs is a client that asks a long-running server to make the
+/// window, so the window inherits the *server's* directory and the client's is
+/// discarded. Ptyxis, GNOME Terminal and GNOME Console all work that way, which
+/// is why the button opened a terminal in the home directory — nowhere near the
+/// site — or appeared to do nothing at all.
+///
+/// `current_dir` is still set, for the few that honour it and as a fallback for
+/// any whose flag is refused.
 fn open_terminal_at(dir: &std::path::Path) -> Result<(), CmdError> {
+    let d = dir.display().to_string();
+
     #[cfg(windows)]
-    let candidates: Vec<(&str, Vec<String>)> = vec![(
-        "cmd",
-        vec![
-            "/k".into(),
-            "cd".into(),
-            "/d".into(),
-            dir.display().to_string(),
-        ],
-    )];
+    let candidates: Vec<(&str, Vec<String>)> = vec![
+        // Windows Terminal ships with Windows 11 and is installable on 10; cmd
+        // is always there, so one of the two always answers.
+        ("wt", vec!["-d".into(), d.clone()]),
+        (
+            "cmd",
+            vec!["/k".into(), "cd".into(), "/d".into(), d.clone()],
+        ),
+    ];
     #[cfg(target_os = "macos")]
-    let candidates: Vec<(&str, Vec<String>)> = vec![(
-        "open",
-        vec!["-a".into(), "Terminal".into(), dir.display().to_string()],
-    )];
+    let candidates: Vec<(&str, Vec<String>)> =
+        vec![("open", vec!["-a".into(), "Terminal".into(), d.clone()])];
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: Vec<(&str, Vec<String>)> = {
-        let d = dir.display().to_string();
-        vec![
-            ("x-terminal-emulator", vec![]),
-            ("gnome-terminal", vec![]),
-            ("ptyxis", vec![format!("--working-directory={d}")]),
-            ("konsole", vec!["--workdir".into(), d.clone()]),
-            ("xfce4-terminal", vec![]),
-            ("kgx", vec![]),
-            ("alacritty", vec![]),
-            ("kitty", vec![]),
-            ("xterm", vec![]),
-        ]
-    };
+    let candidates: Vec<(&str, Vec<String>)> = vec![
+        // Named terminals first, each with the flag it actually understands.
+        // The generic `x-terminal-emulator` alternative is last: it may point at
+        // any of these and there is no directory flag they all accept, so it is
+        // only worth trying once nothing else has answered.
+        (
+            "ptyxis",
+            vec!["--new-window".into(), format!("--working-directory={d}")],
+        ),
+        ("gnome-terminal", vec![format!("--working-directory={d}")]),
+        ("kgx", vec![format!("--working-directory={d}")]),
+        ("konsole", vec!["--workdir".into(), d.clone()]),
+        ("xfce4-terminal", vec![format!("--working-directory={d}")]),
+        ("tilix", vec![format!("--working-directory={d}")]),
+        ("terminator", vec![format!("--working-directory={d}")]),
+        ("foot", vec![format!("--working-directory={d}")]),
+        ("alacritty", vec!["--working-directory".into(), d.clone()]),
+        ("kitty", vec!["--directory".into(), d.clone()]),
+        ("wezterm", vec!["start".into(), "--cwd".into(), d.clone()]),
+        ("xterm", vec![]),
+        ("x-terminal-emulator", vec![]),
+    ];
 
     let mut tried = Vec::new();
     for (program, args) in &candidates {
@@ -349,15 +365,42 @@ fn open_terminal_at(dir: &std::path::Path) -> Result<(), CmdError> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        match cmd.spawn() {
-            Ok(_) => return Ok(()),
-            Err(_) => tried.push(*program),
+        let Ok(mut child) = cmd.spawn() else {
+            tried.push(*program);
+            continue;
+        };
+        // Spawning proves the binary exists, not that it accepted the
+        // arguments. A D-Bus client refuses an unknown flag and exits non-zero
+        // within milliseconds having opened nothing, and returning Ok on that
+        // left the user pressing a button that did nothing and reported
+        // success.
+        if terminal_failed_immediately(&mut child) {
+            tried.push(*program);
+            continue;
         }
+        return Ok(());
     }
     Err(CmdError::Internal(format!(
-        "no terminal emulator found (tried {})",
+        "no terminal emulator could be started (tried {})",
         tried.join(", ")
     )))
+}
+
+/// Whether a just-spawned terminal gave up straight away.
+///
+/// Brief on purpose: a client/server terminal returns almost at once, and one
+/// that owns its own window never returns at all, so anything still alive at
+/// the end of the window has opened something.
+fn terminal_failed_immediately(child: &mut std::process::Child) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return !status.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Bring the store back in line with reality at start-up.
