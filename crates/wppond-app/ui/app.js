@@ -834,9 +834,27 @@ $('ovTrustBtn').addEventListener('click', async () => {
   } catch (_) {}
 });
 
-// ── Change domain (informational for MVP) ──
-$('ovChangeDomain').addEventListener('click', () => {
-  toast('Domain is fixed to <site>.local in this version');
+// ── Change domain ──
+// Moving a site also rewrites the URL inside WordPress's database, so this is a
+// real operation on the site, not a label change: it can take a few seconds and
+// it restarts the site's services.
+$('ovChangeDomain').addEventListener('click', async () => {
+  if (!sel) return;
+  const next = await promptDialog('Change domain', 'New domain', sel.domain, 'Change');
+  if (!next || next.trim() === sel.domain) return;
+  const btn = $('ovChangeDomain');
+  btn.disabled = true;
+  btn.textContent = 'Changing…';
+  try {
+    const updated = await call('change_domain', { id: sel.id, domain: next.trim() });
+    patchSite(updated);
+    toast('Now at ' + updated.domain, 'ok');
+    probeAccess(updated.id);
+  } catch (_) {
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Change';
+  }
 });
 
 // ── Mailpit / Adminer ──
@@ -1003,10 +1021,12 @@ $('cancelCreate').addEventListener('click', closeCreate);
 createModal.addEventListener('click', (e) => { if (e.target === createModal) closeCreate(); });
 
 function slugify(s) { return s.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, ''); }
-$('f-name').addEventListener('input', (e) => {
-  const slug = slugify(e.target.value) || 'my-blog';
-  $('f-domain-preview').textContent = slug + '.local';
-});
+function newSiteDomain() {
+  return (slugify($('f-name').value) || 'my-blog') + $('f-tld').value;
+}
+function refreshDomainPreview() { $('f-domain-preview').textContent = newSiteDomain(); }
+$('f-name').addEventListener('input', refreshDomainPreview);
+$('f-tld').addEventListener('change', refreshDomainPreview);
 
 $('submitCreate').addEventListener('click', async () => {
   const nameVal = $('f-name').value.trim();
@@ -1024,6 +1044,7 @@ $('submitCreate').addEventListener('click', async () => {
   try {
     const opts = {
       name: nameVal,
+      domain: newSiteDomain(),
       phpVersion: $('f-php').value,
       wpVersion: $('f-wp').value,
       title: $('f-title').value.trim() || nameVal,
