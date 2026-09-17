@@ -4,7 +4,21 @@
 
 use std::path::Path;
 
-/// RFC-1123-ish hostname, ASCII only, ≤253 chars, must end in `.local` (MVP).
+/// RFC-1123-ish hostname: ASCII only, ≤253 chars, at least two labels.
+///
+/// The extension is deliberately not restricted. This used to demand `.local`,
+/// which made every other extension a site could be created with — `.test`,
+/// `.internal`, a company's own — fail here instead of in the app, after the
+/// site had already been made, with an error naming a rule nothing else
+/// enforced.
+///
+/// That whitelist was never the security boundary it looked like. The helper is
+/// re-authenticated through `pkexec`/`sudo` on every call, so anyone who can
+/// reach it can already edit the hosts file directly; refusing `.test` denied
+/// them nothing they did not already have. What actually protects this action
+/// is below and unchanged: the syntax is checked in full, so no whitespace,
+/// path separator, comment character or non-ASCII byte can reach the file, and
+/// the address is required to be loopback.
 pub fn validate_hostname(h: &str) -> Result<(), String> {
     if h.is_empty() || h.len() > 253 {
         return Err("hostname length out of range".into());
@@ -12,8 +26,10 @@ pub fn validate_hostname(h: &str) -> Result<(), String> {
     if !h.is_ascii() {
         return Err("non-ascii hostname".into());
     }
-    if !h.ends_with(".local") {
-        return Err("hostname must end in .local".into());
+    // A bare single-label name is not a site domain, and mapping one would
+    // shadow a real host on the network rather than name a local site.
+    if !h.contains('.') {
+        return Err("hostname must have an extension, such as .local or .test".into());
     }
     for label in h.split('.') {
         if label.is_empty() || label.len() > 63 {
@@ -108,11 +124,21 @@ mod tests {
     fn hostnames() {
         assert!(validate_hostname("demo.local").is_ok());
         assert!(validate_hostname("a-b.sub.local").is_ok());
-        assert!(validate_hostname("demo.test").is_err()); // wrong TLD
+        // Any extension a site can be created with must be writable here, or
+        // the site exists and then cannot be reached.
+        assert!(validate_hostname("demo.test").is_ok());
+        assert!(validate_hostname("tttt.ttt").is_ok());
+        assert!(validate_hostname("demo.internal.corp").is_ok());
+        // What the syntax check is actually for: nothing that could break out
+        // of a hosts-file entry or name something other than a host.
         assert!(validate_hostname("demo.local/../x").is_err()); // path chars
         assert!(validate_hostname("foo bar.local").is_err()); // whitespace
+        assert!(validate_hostname("demo.local#comment").is_err()); // comment char
+        assert!(validate_hostname("demo.local\n127.0.0.1 evil").is_err()); // new line
         assert!(validate_hostname("-bad.local").is_err());
         assert!(validate_hostname("café.local").is_err()); // non-ascii
+        assert!(validate_hostname("singlelabel").is_err()); // no extension
+        assert!(validate_hostname("").is_err());
     }
 
     #[test]
