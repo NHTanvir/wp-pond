@@ -123,6 +123,13 @@ function matchVersions(list, query) {
 
 function attachCombo(input, listEl, getOptions, opts) {
   const onPick = (opts && opts.onPick) || (() => {});
+  // The wording belongs to the field, not to the component: a version picker
+  // and a domain-extension picker mean different things by "not in the list".
+  const firstTag = (opts && 'firstTag' in opts) ? opts.firstTag : 'newest';
+  const emptyText = (opts && opts.emptyText) || ((typed) =>
+    isExactVersion(typed)
+      ? 'Not in the index — will be downloaded directly if it exists.'
+      : 'No matching version.');
   let active = -1;
   let shown = [];
 
@@ -135,19 +142,16 @@ function attachCombo(input, listEl, getOptions, opts) {
     shown = matchVersions(getOptions(), input.value);
     if (!shown.length) {
       const typed = input.value.trim();
-      listEl.innerHTML =
-        '<div class="combo-empty">' +
-        (isExactVersion(typed)
-          ? 'Not in the index — will be downloaded directly if it exists.'
-          : 'No matching version.') +
-        '</div>';
+      listEl.innerHTML = '<div class="combo-empty">' + esc(emptyText(typed)) + '</div>';
       listEl.hidden = false;
       return;
     }
     if (active >= shown.length) active = shown.length - 1;
     listEl.innerHTML = shown
       .map((v, i) => {
-        const tag = v === getOptions()[0] ? '<span class="combo-tag">newest</span>' : '';
+        const tag = (firstTag && v === getOptions()[0])
+          ? '<span class="combo-tag">' + esc(firstTag) + '</span>'
+          : '';
         return (
           '<div class="combo-item' + (i === active ? ' is-active' : '') +
           '" data-v="' + esc(v) + '"><span>' + esc(v) + '</span>' + tag + '</div>'
@@ -1013,6 +1017,9 @@ function openCreate() {
     .map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>')
     .join('');
   loadBlueprints();
+  // The form keeps whatever was last typed, so the address hint has to be
+  // brought back into agreement with it rather than showing a stale domain.
+  refreshDomainPreview();
   createModal.classList.add('show');
   setTimeout(() => $('f-name').focus(), 30);
 }
@@ -1025,12 +1032,32 @@ $('cancelCreate').addEventListener('click', closeCreate);
 createModal.addEventListener('click', (e) => { if (e.target === createModal) closeCreate(); });
 
 function slugify(s) { return s.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, ''); }
+
+// Suggestions, not a menu. Any extension may be typed — these are the ones that
+// resolve locally without surprises. `.dev` and `.app` are deliberately absent:
+// browsers force HTTPS on them from the preload list, so a plain-HTTP site on
+// one cannot load. Typing one is still allowed; the engine says what will happen.
+const TLD_SUGGESTIONS = ['.local', '.test', '.localhost', '.site', '.wp'];
+
+// What the user typed, as a domain extension: a leading dot is implied rather
+// than demanded, since "test" and ".test" plainly mean the same thing here.
+function normalizeTld(raw) {
+  const t = (raw || '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+  return t ? '.' + t : '';
+}
 function newSiteDomain() {
-  return (slugify($('f-name').value) || 'my-blog') + $('f-tld').value;
+  return (slugify($('f-name').value) || 'my-blog') + (normalizeTld($('f-tld').value) || '.local');
 }
 function refreshDomainPreview() { $('f-domain-preview').textContent = newSiteDomain(); }
 $('f-name').addEventListener('input', refreshDomainPreview);
-$('f-tld').addEventListener('change', refreshDomainPreview);
+$('f-tld').addEventListener('input', refreshDomainPreview);
+attachCombo($('f-tld'), $('f-tld-list'), () => TLD_SUGGESTIONS, {
+  firstTag: 'default',
+  emptyText: (typed) => normalizeTld(typed)
+    ? 'Use ' + normalizeTld(typed) + ' — any extension works locally.'
+    : 'Type an extension, e.g. .test',
+  onPick: refreshDomainPreview,
+});
 
 $('submitCreate').addEventListener('click', async () => {
   const nameVal = $('f-name').value.trim();
