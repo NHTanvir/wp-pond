@@ -275,6 +275,9 @@
     .combo-item:hover .combo-tag,.combo-item.is-active .combo-tag{color:rgba(255,255,255,.72);}
     .combo-empty{padding:9px 10px;font-size:12.5px;color:var(--ink-3);}
     .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+    /* The extension sits beside the name because together they are one
+       value — the address the user will type into the browser. */
+    .host-row{display:grid;grid-template-columns:1fr 128px;gap:8px;}
 
     /* context menu */
     .menu{position:fixed;z-index:200;background:#fff;border:1px solid var(--line-2);border-radius:11px;box-shadow:var(--shadow-md);min-width:180px;padding:5px;display:none;animation:pop .12s ease;}
@@ -497,7 +500,16 @@
       </div>
       <div class="field">
         <label>Site name</label>
-        <input id="f-name" placeholder="my-blog" autocomplete="off"/>
+        <div class="host-row">
+          <input id="f-name" placeholder="my-blog" autocomplete="off"/>
+          <select id="f-tld">
+            <option value=".local" selected>.local</option>
+            <option value=".test">.test</option>
+            <option value=".localhost">.localhost</option>
+            <option value=".site">.site</option>
+            <option value=".wp">.wp</option>
+          </select>
+        </div>
         <div class="hint" id="f-name-hint">Your site will be at <strong id="f-domain-preview">my-blog.local</strong></div>
       </div>
       <div class="grid2">
