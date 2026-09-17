@@ -16,7 +16,11 @@ use wppond_tls::{Ca, TlsPaths};
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {
-    /// What is being fetched, in words: "PHP 7.3.31".
+    /// What is being done, in words: "Downloading", "Stopping", "Now running".
+    /// A long operation is a sequence of these, so the window can say what is
+    /// happening rather than showing one message and then nothing for a minute.
+    pub action: String,
+    /// What it is being done to: "PHP 7.3.31", or the site's name.
     pub label: String,
     /// 0-100, when the total is known.
     pub percent: Option<u8>,
