@@ -183,6 +183,16 @@ async fn set_site_https(
 }
 
 #[tauri::command]
+async fn change_domain(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+    domain: String,
+) -> Result<SiteDto, CmdError> {
+    let s = state.inner().clone();
+    ops::change_domain(&s, id, &domain).await
+}
+
+#[tauri::command]
 async fn wp_admin_login(
     state: tauri::State<'_, AppStateHandle>,
     id: i64,
@@ -454,6 +464,7 @@ fn main() {
             list_wp_versions,
             change_wp_version,
             set_site_https,
+            change_domain,
             wp_admin_login,
             list_admin_users,
             list_db_engines,
