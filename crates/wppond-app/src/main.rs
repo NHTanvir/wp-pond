@@ -124,15 +124,18 @@ async fn clone_site(
 }
 
 #[tauri::command]
-async fn start_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+async fn open_mailpit(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<String, CmdError> {
     let s = state.inner().clone();
-    ops::start_mailpit(&s).await
+    ops::open_mailpit(&s, id).await
 }
 
 #[tauri::command]
-async fn stop_mailpit(state: tauri::State<'_, AppStateHandle>) -> Result<(), CmdError> {
+async fn stop_mailpit(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
     let s = state.inner().clone();
-    ops::stop_mailpit(&s).await
+    ops::stop_mailpit(&s, id).await
 }
 
 #[tauri::command]
@@ -457,7 +460,7 @@ fn main() {
             export_site,
             import_site,
             clone_site,
-            start_mailpit,
+            open_mailpit,
             stop_mailpit,
             enable_adminer,
             change_php_version,
