@@ -590,45 +590,76 @@ pub async fn clone_site(state: &AppState, id: i64, new_name: &str) -> CmdResult<
     Ok(dto)
 }
 
-/// Start the global Mailpit mail-capture service (SMTP + web UI). Requires the
-/// Mailpit runtime (downloaded on demand).
-pub async fn start_mailpit(state: &AppState) -> CmdResult<()> {
-    let exe = ensure_tool(state, wppond_runtime::Tool::Mailpit, "1.28.0")?;
-    let spec = wppond_supervisor::ServiceSpec {
-        id: wppond_supervisor::ServiceId("global/mailpit".into()),
-        program: exe,
-        args: vec![
-            "--smtp".into(),
-            format!("0.0.0.0:{}", state.config.mailpit_smtp_port),
-            "--listen".into(),
-            format!("0.0.0.0:{}", state.config.mailpit_ui_port),
-        ],
-        cwd: state.paths.data_dir().to_path_buf(),
-        env: vec![],
-        readiness: wppond_supervisor::Readiness::TcpPort {
-            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: state.config.mailpit_ui_port,
-            timeout: std::time::Duration::from_secs(15),
-        },
-        restart: wppond_supervisor::RestartPolicy::Never,
-        stop_timeout: std::time::Duration::from_secs(5),
-        pid_file: Some(state.paths.data_dir().join("run").join("mailpit.pid")),
-    };
+/// The Mailpit release WP Pond bundles.
+pub const MAILPIT_VERSION: &str = "1.28.0";
+
+/// Open this site's own mail catcher, fetching and starting it if needed.
+///
+/// Mailpit used to be a single global service on one fixed port pair, shared by
+/// every site. That meant one inbox holding everybody's mail with no way to
+/// tell whose was whose, and a Stop button that silently stopped mail capture
+/// for every other site at the same time. It is now part of a site, like its
+/// database and its web server: its own ports, its own store, started and
+/// stopped with the site.
+pub async fn open_mailpit(state: &AppState, id: i64) -> CmdResult<String> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    // Downloaded on demand, before the site is inspected: whether Mailpit is
+    // installed decides both whether the service can run and what php.ini says
+    // about where mail goes.
+    ensure_tool(state, wppond_runtime::Tool::Mailpit, MAILPIT_VERSION)?;
+    let url = format!(
+        "http://127.0.0.1:{}",
+        build_site_spec(state, &site).mailpit_ui_port
+    );
+
+    if site.status != SiteStatus::Running {
+        start_site(state, id).await?;
+        return Ok(url);
+    }
+
+    // The site is up. If its Mailpit is not answering, this is the first time
+    // the runtime has existed for it: the service was not in the set the site
+    // started with, and its php.ini still has no route to it. Both are fixed by
+    // rendering the config again and restarting.
+    let spec = build_site_spec(state, &site);
+    if !port_accepting(spec.mailpit_ui_port).await {
+        step(state, "Starting mail capture for", &site.name);
+        let bins = resolve_binaries(state, &site);
+        let rt = SiteRuntime::new(spec);
+        rt.render_all_config(&bins)
+            .map_err(|e| CmdError::Service(e.to_string()))?;
+        rt.stop(&state.supervisor).await?;
+        rt.start(&state.supervisor, &bins).await?;
+        step_done(state, "Now capturing mail for", &site.name);
+    }
+    Ok(url)
+}
+
+/// Stop just this site's mail catcher, leaving the site serving.
+pub async fn stop_mailpit(state: &AppState, id: i64) -> CmdResult<()> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     state
         .supervisor
-        .start(spec)
+        .stop(&wppond_supervisor::ServiceId(format!(
+            "site:{}/mailpit",
+            site.name
+        )))
         .await
         .map_err(|e| CmdError::Service(e.to_string()))?;
     Ok(())
 }
 
-pub async fn stop_mailpit(state: &AppState) -> CmdResult<()> {
-    state
-        .supervisor
-        .stop(&wppond_supervisor::ServiceId("global/mailpit".into()))
-        .await
-        .map_err(|e| CmdError::Service(e.to_string()))?;
-    Ok(())
+/// Whether something is accepting on a loopback port right now.
+async fn port_accepting(port: u16) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(700),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
 }
 
 /// Install Adminer into a site's webroot, already signed in to that site's own
@@ -1229,6 +1260,7 @@ fn resolve_binaries(state: &AppState, site: &Site) -> Binaries {
     bins.php_lib_path = layout.lib_path;
     bins.php_fcgi = layout.fcgi;
     bins.apache = apache_bins(state);
+    bins.mailpit = mailpit_bin(state);
     // MySQL travels with the library its Linux build links against, and finds
     // its own under lib/private.
     if wppond_services::is_mysql(&site.db_engine) {
@@ -1245,6 +1277,19 @@ fn db_dir(state: &AppState, site: &Site) -> std::path::PathBuf {
     } else {
         state.paths.mariadb_dir(&site.db_version)
     }
+}
+
+/// The installed Mailpit, if it has been downloaded.
+///
+/// Absent is not an error: a site starts and serves without mail capture, and
+/// the first "Open Mailpit" fetches the runtime and restarts the site with it.
+fn mailpit_bin(state: &AppState) -> Option<std::path::PathBuf> {
+    let bin = state
+        .paths
+        .mailpit_dir()
+        .join(MAILPIT_VERSION)
+        .join(wppond_services::exe_name("mailpit"));
+    bin.exists().then_some(bin)
 }
 
 /// The installed Apache bundle, if there is one.
@@ -1281,6 +1326,10 @@ fn build_site_spec(state: &AppState, site: &Site) -> SiteSpec {
         http_port: site.http_port,
         mariadb_port: site.http_port.wrapping_add(2000),
         php_port: site.http_port.wrapping_add(1000),
+        // Derived from the one allocated port like every other backend port, so
+        // a site owns a whole column of them and two sites can never collide.
+        mailpit_smtp_port: site.http_port.wrapping_add(3000),
+        mailpit_ui_port: site.http_port.wrapping_add(4000),
         db_engine: site.db_engine.clone(),
         php_ext_dir: php_layout(state, site).ext_dir,
         php_fastcgi: php_layout(state, site).fcgi.is_some(),
