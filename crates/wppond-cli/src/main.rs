@@ -65,6 +65,8 @@ enum Cmd {
     },
     /// Change a site's web server (nginx or apache).
     Server { name: String, server: String },
+    /// Move a site to a different domain (e.g. my-blog.test).
+    Domain { name: String, domain: String },
     /// Turn HTTPS on or off for a site.
     Https {
         name: String,
@@ -138,14 +140,19 @@ async fn main() -> Result<()> {
     state.on_progress(|event| {
         use std::io::Write as _;
         let mut err = std::io::stderr();
+        let what = if event.label.is_empty() {
+            event.action.clone()
+        } else {
+            format!("{} {}", event.action, event.label)
+        };
         if event.done {
-            let _ = writeln!(err, "\r{:<52}", format!("  {} ready", event.label));
+            let _ = writeln!(err, "\r{:<62}", format!("  {what}"));
         } else {
             let shown = match event.percent {
-                Some(p) => format!("  {} {p}%", event.label),
-                None => format!("  {}…", event.label),
+                Some(p) => format!("  {what} {p}%"),
+                None => format!("  {what}…"),
             };
-            let _ = write!(err, "\r{shown:<52}");
+            let _ = write!(err, "\r{shown:<62}");
             let _ = err.flush();
         }
     });
@@ -268,6 +275,11 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
         Cmd::Server { name, server } => {
             let site = ops::change_web_server(state, id_of(state, &name)?, &server).await?;
             println!("{} is now served by {}", site.name, site.web_server);
+            report_warnings(&site.warnings);
+        }
+        Cmd::Domain { name, domain } => {
+            let site = ops::change_domain(state, id_of(state, &name)?, &domain).await?;
+            println!("{} is now at {}", site.name, site.url);
             report_warnings(&site.warnings);
         }
         Cmd::Https { name, state: on } => {
