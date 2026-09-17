@@ -38,6 +38,13 @@ pub struct SiteSpec {
     pub http_port: u16,
     pub mariadb_port: u16,
     pub php_port: u16,
+    /// Where this site's own Mailpit accepts mail, and where its inbox is read.
+    ///
+    /// Per site, not shared: two sites capturing into one inbox means neither
+    /// developer can tell whose mail they are looking at, and stopping the
+    /// catcher for one site would silently stop it for every other.
+    pub mailpit_smtp_port: u16,
+    pub mailpit_ui_port: u16,
     /// Extension directory for a package-based PHP (5.6/7.x on Linux), whose
     /// extensions are loadable `.so` files rather than compiled in.
     pub php_ext_dir: Option<PathBuf>,
@@ -128,7 +135,7 @@ impl SiteRuntime {
         let php_install_dir = bins.php_cgi.parent();
         std::fs::write(
             conf.join("php").join("php.ini"),
-            config::render_php_ini(&self.spec, php_install_dir),
+            config::render_php_ini(&self.spec, php_install_dir, bins.mailpit.as_deref()),
         )?;
         std::fs::write(
             conf.join("php").join("xdebug.ini"),
@@ -466,6 +473,9 @@ pub struct Binaries {
     pub php_fcgi: Option<PathBuf>,
     /// The bundled Apache, when this site is set to use it.
     pub apache: Option<ApacheBins>,
+    /// The bundled Mailpit, when it has been downloaded. Absent means the site
+    /// runs without mail capture rather than failing to start.
+    pub mailpit: Option<PathBuf>,
 }
 
 impl Binaries {
@@ -486,6 +496,7 @@ impl Binaries {
             php_lib_path: None,
             php_fcgi: None,
             apache: None,
+            mailpit: None,
         }
     }
 }
@@ -728,7 +739,43 @@ pub fn build_service_specs(
         },
     };
 
-    vec![mariadb, php, web]
+    // Mailpit is this site's own, on this site's own ports, with its own store
+    // — so one site's inbox is one site's mail, and stopping a site stops only
+    // its catcher. It binds loopback like everything else here: a mail UI
+    // reachable from the network is not something a local dev tool should
+    // open, and on Windows binding a wildcard address raises the firewall
+    // prompt on first run.
+    let mut specs = vec![mariadb, php, web];
+    if let Some(bin) = &bins.mailpit {
+        specs.push(ServiceSpec {
+            id: ServiceId(format!("site:{}/mailpit", spec.slug)),
+            program: bin.clone(),
+            args: vec![
+                "--smtp".into(),
+                format!("127.0.0.1:{}", spec.mailpit_smtp_port),
+                "--listen".into(),
+                format!("127.0.0.1:{}", spec.mailpit_ui_port),
+                // Kept with the site, so its inbox survives a restart and goes
+                // away with the site rather than outliving it in a shared store.
+                "--database".into(),
+                disp(&spec.site_root.join("mailpit.db")),
+                // The check phones home to GitHub on every start; a local dev
+                // tool has no business making that request.
+                "--disable-version-check".into(),
+            ],
+            cwd: spec.site_root.clone(),
+            env: vec![],
+            readiness: Readiness::TcpPort {
+                host: loopback,
+                port: spec.mailpit_ui_port,
+                timeout: Duration::from_secs(15),
+            },
+            restart: on_crash(),
+            stop_timeout: Duration::from_secs(5),
+            pid_file: pid_file("mailpit"),
+        });
+    }
+    specs
 }
 
 /// Run a command whose stdio is already configured, returning its status and
@@ -1037,7 +1084,11 @@ require __DIR__ . '/index.php';
     /// php.ini for the site's PHP process.
     /// PHP 8.x uses static-php-cli builds (extensions compiled in, no DLL loading).
     /// PHP 5.6–7.4 uses official windows.php.net NTS builds (extensions are DLLs in ext/).
-    pub fn render_php_ini(spec: &SiteSpec, php_install_dir: Option<&std::path::Path>) -> String {
+    pub fn render_php_ini(
+        spec: &SiteSpec,
+        php_install_dir: Option<&std::path::Path>,
+        mailpit: Option<&std::path::Path>,
+    ) -> String {
         let major: u32 = spec
             .php_version
             .split('.')
@@ -1124,6 +1175,50 @@ require __DIR__ . '/index.php';
         s.push_str("memory_limit=512M\n");
         s.push_str("max_execution_time=300\n");
         s.push_str("date.timezone=UTC\n");
+        s.push_str(&render_mail_ini(spec, mailpit));
+        s
+    }
+
+    /// Point PHP's `mail()` at this site's own Mailpit.
+    ///
+    /// Without this the catcher catches nothing: PHP falls back to its built-in
+    /// defaults — `/usr/sbin/sendmail` and `localhost:25` — so WordPress either
+    /// hands mail to a host binary WP Pond does not ship (and cannot assume is
+    /// installed) or to a port nothing is listening on. Either way the message
+    /// leaves no trace and the inbox stays empty.
+    ///
+    /// Both settings are written because the platforms disagree about which one
+    /// they read: PHP on Windows has no `sendmail` and talks SMTP itself, using
+    /// `SMTP`/`smtp_port`, while everywhere else those two are ignored and
+    /// `sendmail_path` is what runs. Mailpit ships a `sendmail` replacement for
+    /// exactly this, so no MTA is needed on either.
+    fn render_mail_ini(spec: &SiteSpec, mailpit: Option<&std::path::Path>) -> String {
+        let mut s = String::from("\n; Mail is captured by this site's own Mailpit.\n");
+        s.push_str("SMTP=127.0.0.1\n");
+        s.push_str(&format!("smtp_port={}\n", spec.mailpit_smtp_port));
+        s.push_str(&format!("sendmail_from=wordpress@{}\n", spec.domain));
+        match mailpit {
+            // The whole command is one quoted ini value, with the program
+            // quoted again inside it. PHP's ini parser ends a value at the
+            // closing double quote and drops the separator before whatever
+            // follows, so `"<path>" sendmail` arrives as `<path>sendmail` and
+            // every message fails with exit 127. The inner single quotes are
+            // for the shell PHP hands the line to, since an install path may
+            // contain spaces.
+            Some(bin) => s.push_str(&format!(
+                "sendmail_path=\"'{}' sendmail -S 127.0.0.1:{} -t\"\n",
+                fwd(bin),
+                spec.mailpit_smtp_port
+            )),
+            // Mailpit has not been downloaded yet. Saying nothing here leaves
+            // PHP's `/usr/sbin/sendmail` default in place, which is the host
+            // dependency this exists to avoid, so mail is dropped instead —
+            // visibly, in the site's own log.
+            None => s.push_str(&format!(
+                "sendmail_path=\"\" ; Mailpit not installed for {}\n",
+                spec.slug
+            )),
+        }
         s
     }
 
@@ -1221,6 +1316,8 @@ mod tests {
             http_port: 10000,
             mariadb_port: 13306,
             php_port: 19000,
+            mailpit_smtp_port: 13000,
+            mailpit_ui_port: 14000,
             php_ext_dir: None,
             php_fastcgi: false,
             web_server: "nginx".into(),
@@ -1241,9 +1338,74 @@ mod tests {
     #[test]
     fn php_ini_has_no_extension_lines() {
         // spec() uses php_version "8.5.5" → static build → no extension= lines
-        let c = config::render_php_ini(&spec(), None);
+        let c = config::render_php_ini(&spec(), None, None);
         assert!(c.contains("cgi.fix_pathinfo=1"));
         assert!(!c.contains("extension="));
+    }
+
+    #[test]
+    fn php_mail_is_pointed_at_this_site_s_own_mailpit() {
+        // Both settings, because the platforms read different ones: Windows PHP
+        // speaks SMTP itself and ignores sendmail_path; everywhere else it is
+        // the only one that does anything.
+        let bin = PathBuf::from("/runtimes/mailpit/1.28.0/mailpit");
+        let c = config::render_php_ini(&spec(), None, Some(&bin));
+        assert!(c.contains("SMTP=127.0.0.1"));
+        assert!(c.contains("smtp_port=13000"));
+        assert!(c.contains(
+            "sendmail_path=\"'/runtimes/mailpit/1.28.0/mailpit' sendmail -S 127.0.0.1:13000 -t\""
+        ));
+        // Never PHP's default, which hands mail to a host binary WP Pond does
+        // not ship and cannot assume exists.
+        assert!(!c.contains("/usr/sbin/sendmail"));
+    }
+
+    #[test]
+    fn without_mailpit_mail_is_dropped_rather_than_handed_to_the_host() {
+        let c = config::render_php_ini(&spec(), None, None);
+        assert!(c.contains("sendmail_path=\"\""));
+        assert!(!c.contains("/usr/sbin/sendmail"));
+    }
+
+    #[test]
+    fn mailpit_is_a_per_site_service_on_this_site_s_ports() {
+        let mut bins = bins_for_test();
+        bins.mailpit = Some(PathBuf::from("/runtimes/mailpit/1.28.0/mailpit"));
+        let specs = build_service_specs(&spec(), &bins);
+        let mp = specs
+            .iter()
+            .find(|s| s.id.0 == "site:demo/mailpit")
+            .expect("the site should supervise its own Mailpit");
+        // Loopback, not a wildcard: a mail UI open to the network is not
+        // something a local dev tool should do, and on Windows a wildcard bind
+        // raises the firewall prompt.
+        assert!(mp.args.contains(&"127.0.0.1:13000".to_string()));
+        assert!(mp.args.contains(&"127.0.0.1:14000".to_string()));
+        // Its store travels with the site, so one inbox is one site's mail.
+        assert!(mp.args.iter().any(|a| a.ends_with("mailpit.db")));
+    }
+
+    #[test]
+    fn a_site_without_mailpit_installed_still_starts() {
+        let specs = build_service_specs(&spec(), &bins_for_test());
+        assert!(!specs.iter().any(|s| s.id.0.ends_with("/mailpit")));
+        assert!(specs.iter().any(|s| s.id.0 == "site:demo/nginx"));
+    }
+
+    fn bins_for_test() -> Binaries {
+        Binaries {
+            db_server: PathBuf::from("mariadbd"),
+            db_install: PathBuf::from("mariadb-install-db"),
+            db_client: PathBuf::from("mariadb"),
+            db_dump: PathBuf::from("mariadb-dump"),
+            db_lib_path: None,
+            php_cgi: PathBuf::from("php"),
+            nginx: PathBuf::from("nginx"),
+            php_lib_path: None,
+            php_fcgi: None,
+            apache: None,
+            mailpit: None,
+        }
     }
 
     #[test]
@@ -1260,6 +1422,7 @@ mod tests {
             php_lib_path: None,
             php_fcgi: None,
             apache: None,
+            mailpit: None,
         };
         let specs = build_service_specs(&spec, &bins);
         let php = specs
@@ -1291,6 +1454,7 @@ mod tests {
             php_lib_path: None,
             php_fcgi: Some(PathBuf::from("php-cgi")),
             apache: None,
+            mailpit: None,
         };
         let specs = build_service_specs(&spec, &bins);
         let php = specs
@@ -1373,6 +1537,7 @@ mod tests {
             php_lib_path: None,
             php_fcgi: None,
             apache,
+            mailpit: None,
         };
         let ap = ApacheBins {
             bin: PathBuf::from("/r/apache/usr/sbin/apache2"),
@@ -1488,6 +1653,7 @@ mod tests {
             php_lib_path: None,
             php_fcgi: None,
             apache: None,
+            mailpit: None,
         };
         let specs = build_service_specs(&spec(), &bins);
         let files: Vec<String> = specs
@@ -1514,6 +1680,7 @@ mod tests {
             php_lib_path: None,
             php_fcgi: None,
             apache: None,
+            mailpit: None,
             db_server: PathBuf::from("mariadbd.exe"),
             db_install: PathBuf::from("mariadb-install-db.exe"),
             db_client: PathBuf::from("mariadb.exe"),
