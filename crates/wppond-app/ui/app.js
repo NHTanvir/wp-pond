@@ -57,10 +57,19 @@ async function call(cmd, args) {
 
 // ── Generic dialog system (replaces window.prompt / confirm / alert) ──
 const dlg = $('dialog');
+const dlgModal = dlg.querySelector('.modal');
 let dlgResolve = null;
+
+// One modal serves every dialog, so the picker's height and layout have to come
+// off again — otherwise the next confirmation inherits a 620px-tall box.
+function resetDialogShape() {
+  dlgModal.classList.remove('tall');
+  $('dlg-body').classList.remove('is-picker');
+}
 
 function closeDialog(value) {
   dlg.classList.remove('show');
+  resetDialogShape();
   const r = dlgResolve; dlgResolve = null;
   if (r) r(value);
 }
@@ -126,6 +135,13 @@ function attachCombo(input, listEl, getOptions, opts) {
   // The wording belongs to the field, not to the component: a version picker
   // and a domain-extension picker mean different things by "not in the list".
   const firstTag = (opts && 'firstTag' in opts) ? opts.firstTag : 'newest';
+  // In the picker dialog the list is the dialog's content, not an overlay over
+  // other fields, so it is never dismissed — closing it would leave an empty
+  // panel and nothing to pick from.
+  const alwaysOpen = !!(opts && opts.alwaysOpen);
+  // The value the site is already on, tagged in the list so the picker opens
+  // showing where you are among the others rather than only what you have.
+  const markCurrent = (opts && opts.markCurrent) || null;
   const emptyText = (opts && opts.emptyText) || ((typed) =>
     isExactVersion(typed)
       ? 'Not in the index — will be downloaded directly if it exists.'
@@ -134,6 +150,7 @@ function attachCombo(input, listEl, getOptions, opts) {
   let shown = [];
 
   const close = () => {
+    if (alwaysOpen) return;
     listEl.hidden = true;
     active = -1;
   };
@@ -149,9 +166,10 @@ function attachCombo(input, listEl, getOptions, opts) {
     if (active >= shown.length) active = shown.length - 1;
     listEl.innerHTML = shown
       .map((v, i) => {
-        const tag = (firstTag && v === getOptions()[0])
-          ? '<span class="combo-tag">' + esc(firstTag) + '</span>'
-          : '';
+        const label = (v === markCurrent)
+          ? 'current'
+          : ((firstTag && v === getOptions()[0]) ? firstTag : '');
+        const tag = label ? '<span class="combo-tag">' + esc(label) + '</span>' : '';
         return (
           '<div class="combo-item' + (i === active ? ' is-active' : '') +
           '" data-v="' + esc(v) + '"><span>' + esc(v) + '</span>' + tag + '</div>'
@@ -161,6 +179,15 @@ function attachCombo(input, listEl, getOptions, opts) {
     listEl.hidden = false;
     const cur = listEl.children[active];
     if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  };
+
+  // Bring the current value into view once, when the list first appears: in a
+  // list of hundreds it is otherwise hundreds of rows down and the picker looks
+  // like it forgot what the site is on.
+  const revealCurrent = () => {
+    if (!markCurrent) return;
+    const row = [...listEl.children].find((el) => el.dataset && el.dataset.v === markCurrent);
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
   };
 
   const commit = (v) => {
@@ -200,7 +227,11 @@ function attachCombo(input, listEl, getOptions, opts) {
   });
   input.addEventListener('blur', () => setTimeout(close, 120));
 
-  return { render, close };
+  if (alwaysOpen) {
+    render();
+    revealCurrent();
+  }
+  return { render, close, revealCurrent };
 }
 
 // Pull the real version index from the engine. Non-fatal: on failure the
@@ -234,11 +265,23 @@ function searchSelectDialog(title, label, getOptions, current, okLabel, hint, is
   return new Promise((resolve) => {
     dlgResolve = resolve;
     $('dlg-title').textContent = title;
+    // The list is laid out in the dialog rather than floating over it: there are
+    // hundreds of releases, and as a dropdown the list was clipped by the
+    // dialog it hung inside, leaving a handful of rows visible with no way to
+    // enlarge them. Here the dialog is given a real height and the list takes
+    // what is left of it.
+    dlgModal.classList.add('tall');
+    $('dlg-body').classList.add('is-picker');
+    // The box starts empty on purpose. Pre-filling it with the version the site
+    // is already on filters the list down to that one row, so a picker over
+    // hundreds of releases opened showing exactly one — the one you were
+    // trying to change. The current release is tagged in the list and scrolled
+    // to instead, which says the same thing without hiding the alternatives.
     $('dlg-body').innerHTML =
       '<div class="field"><label>' + esc(label) + '</label>' +
-      '<div class="combo"><input id="dlg-combo" type="text" autocomplete="off" spellcheck="false" ' +
-      'placeholder="Search, e.g. 8.1" value="' + esc(current || '') + '"/>' +
-      '<div class="combo-list" id="dlg-combo-list" hidden></div></div>' +
+      '<div class="combo combo-inline"><input id="dlg-combo" type="text" autocomplete="off" spellcheck="false" ' +
+      'placeholder="' + esc(current ? 'Search — currently ' + current : 'Search, e.g. 8.1') + '"/>' +
+      '<div class="combo-list" id="dlg-combo-list"></div></div>' +
       (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') +
       '</div>';
     const input = $('dlg-combo');
@@ -249,7 +292,20 @@ function searchSelectDialog(title, label, getOptions, current, okLabel, hint, is
       // A partial filter ("8.1") is not a version, so it must not be applied.
       ok.disabled = !complete(input.value);
     };
-    attachCombo(input, $('dlg-combo-list'), getOptions, { onPick: sync });
+    const combo = attachCombo(input, $('dlg-combo-list'), getOptions, {
+      onPick: sync,
+      alwaysOpen: true,
+      markCurrent: current || null,
+    });
+    // Picking a row is the gesture here, so it applies immediately rather than
+    // filling the box and waiting for a second click on a button at the far
+    // corner of a dialog this tall.
+    $('dlg-combo-list').addEventListener('click', (e) => {
+      const item = e.target.closest('.combo-item');
+      if (item && complete(item.dataset.v)) closeDialog(item.dataset.v);
+    });
+    combo.render();
+    combo.revealCurrent();
     sync();
     ok.onclick = () => {
       if (complete(input.value)) closeDialog(input.value.trim());
@@ -303,11 +359,19 @@ function renderList() {
       '<span class="dot ' + dotClass(s.status) + '"></span>' +
       '<div class="si-text"><div class="si-name">' + esc(s.name) + '</div>' +
       '<div class="si-sub">' + esc(s.domain) + '</div></div>';
-    el.addEventListener('click', () => {
+    const select = () => {
       sel = s;
       renderList();
       renderDetail();
       probeAccess(s.id);
+    };
+    el.addEventListener('click', select);
+    // Right-clicking a site acts on that site, so it is selected first —
+    // otherwise "Delete site" would delete whichever one happened to be open.
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (!sel || sel.id !== s.id) select();
+      openCtxMenu(e.clientX, e.clientY, true);
     });
     listEl.appendChild(el);
   });
@@ -465,7 +529,9 @@ document.querySelectorAll('.tab').forEach((btn) => {
 });
 
 // ── Start / stop ──
-$('toggleBtn').addEventListener('click', async () => {
+// Named rather than inline because the right-click menu offers the same action,
+// and two copies of it would drift apart.
+async function toggleSelectedSite() {
   if (!sel) return;
   const wasRunning = sel.status === 'running';
   // optimistic "starting" feedback
@@ -478,7 +544,8 @@ $('toggleBtn').addEventListener('click', async () => {
     delete accessById[updated.id];
     probeAccess(updated.id);
   } catch (_) { await refresh(); }
-});
+}
+$('toggleBtn').addEventListener('click', toggleSelectedSite);
 
 // ── Quick actions ──
 $('openSiteBtn').addEventListener('click', () => { if (sel) call('open_url', { url: sel.url }).catch(() => {}); });
@@ -889,14 +956,48 @@ $('navAbout').addEventListener('click', () =>
 
 // ── Context menu ──
 const ctx = $('ctxMenu');
+
+// `onSite` is true when the menu was raised on a particular site rather than
+// from the toolbar: the per-site actions are only meaningful then, and Import
+// — which creates a site rather than acting on one — only belongs in the other.
+function openCtxMenu(x, y, onSite) {
+  const siteItems = ['ctxStartStop', 'ctxOpen', 'ctxAdmin', 'ctxFolder', 'ctxSepSite'];
+  siteItems.forEach((id) => { $(id).hidden = !(onSite && sel); });
+  $('ctxImport').hidden = !!onSite;
+  if (sel) {
+    $('ctxStartStopLabel').textContent = sel.status === 'running' ? 'Stop site' : 'Start site';
+  }
+  // Show it before measuring: a hidden menu has no size, and the flipping below
+  // needs the real one or a menu opened near the bottom runs off the window.
+  ctx.classList.add('show');
+  const r = ctx.getBoundingClientRect();
+  const left = Math.min(x, Math.max(8, innerWidth - r.width - 8));
+  const top = (y + r.height > innerHeight - 8) ? Math.max(8, y - r.height) : y;
+  ctx.style.left = left + 'px';
+  ctx.style.top = top + 'px';
+}
+
 $('moreBtn').addEventListener('click', (e) => {
   e.stopPropagation();
   const r = e.currentTarget.getBoundingClientRect();
-  ctx.style.top = (r.bottom + 6) + 'px';
-  ctx.style.left = Math.max(8, r.right - 188) + 'px';
-  ctx.classList.add('show');
+  openCtxMenu(Math.max(8, r.right - 188), r.bottom + 6, false);
 });
 document.addEventListener('click', () => ctx.classList.remove('show'));
+// Right-clicking anywhere else dismisses it, the way a menu is expected to.
+document.addEventListener('contextmenu', (e) => {
+  if (!e.target.closest('.site-item')) ctx.classList.remove('show');
+});
+
+$('ctxStartStop').addEventListener('click', toggleSelectedSite);
+$('ctxOpen').addEventListener('click', () => {
+  if (sel) call('open_url', { url: sel.url }).catch(() => {});
+});
+$('ctxAdmin').addEventListener('click', () => {
+  if (sel) call('open_url', { url: sel.adminUrl }).catch(() => {});
+});
+$('ctxFolder').addEventListener('click', () => {
+  if (sel) call('open_folder', { id: sel.id }).catch(() => {});
+});
 
 $('ctxClone').addEventListener('click', async () => {
   if (!sel) return;
