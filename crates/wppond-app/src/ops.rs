@@ -37,11 +37,39 @@ fn ensure_tool(
             .ensure(tool, version, wppond_runtime::Platform::current(), report)
     });
     state.report(crate::state::ProgressEvent {
+        action: "Downloaded".into(),
         label,
         percent: None,
         done: true,
     });
     Ok(result?)
+}
+
+/// Report one stage of a long operation.
+///
+/// Switching a version is a sequence of slow steps — fetching a runtime,
+/// stopping services, migrating data, starting again — and only the first of
+/// them used to be visible. Everything after it looked like nothing happening,
+/// and then the operation was suddenly over. Stages carry no percentage: an
+/// invented one is worse than none.
+fn step(state: &AppState, action: &str, label: impl Into<String>) {
+    state.report(crate::state::ProgressEvent {
+        action: action.to_string(),
+        label: label.into(),
+        percent: None,
+        done: false,
+    });
+}
+
+/// The closing event of a long operation: what the site is now running. The
+/// window stops showing progress and says this instead.
+fn step_done(state: &AppState, action: &str, label: impl Into<String>) {
+    state.report(crate::state::ProgressEvent {
+        action: action.to_string(),
+        label: label.into(),
+        percent: None,
+        done: true,
+    });
 }
 
 fn tool_name(tool: wppond_runtime::Tool) -> &'static str {
@@ -81,6 +109,7 @@ fn throttled_progress<'a>(
         }
         last_sent = std::time::Instant::now();
         state.report(crate::state::ProgressEvent {
+            action: "Downloading".into(),
             label: label.to_string(),
             percent,
             done: false,
@@ -598,7 +627,10 @@ pub async fn enable_adminer(state: &AppState, site_id: i64) -> CmdResult<String>
         std::fs::create_dir_all(p).map_err(|e| CmdError::Internal(e.to_string()))?;
     }
     std::fs::copy(&adminer, &dest).map_err(|e| CmdError::Internal(e.to_string()))?;
-    Ok(format!("https://{}/adminer.php", site.domain))
+    // The scheme has to be the site's own. An http site has no 443 server block
+    // in the front proxy at all, so an `https://` link here does not load a
+    // broken page — nothing is listening, and the browser cannot connect.
+    Ok(format!("{}/adminer.php", site_url(&site)))
 }
 
 /// Create a site record and issue its leaf certificate. Downloading runtimes,
@@ -609,10 +641,15 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     if name.is_empty() {
         return Err(CmdError::Validation("invalid site name".into()));
     }
-    let domain = opts
+    let domain = match opts
         .domain
-        .clone()
-        .unwrap_or_else(|| format!("{name}.local"));
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        Some(d) => sanitize_domain(d)?,
+        None => format!("{name}.local"),
+    };
     if repo::sites::get_site_by_domain(&state.db, &domain)?.is_some() {
         return Err(CmdError::Conflict(format!(
             "domain {domain} already exists"
@@ -709,11 +746,26 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     repo::sites::update_site_status(&state.db, site.id, SiteStatus::Running)?;
     let updated = repo::sites::get_site(&state.db, site.id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {} was removed", site.id)))?;
-    let warnings = access::ensure(state, &updated).await;
+    let mut warnings = access::ensure(state, &updated).await;
+    if let Some(tld) = hsts_preloaded_tld(&updated.domain) {
+        warnings.push(hsts_warning(tld, &updated));
+    }
     let mut dto = SiteDto::from(&updated);
     dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
     dto.warnings = warnings;
     Ok(dto)
+}
+
+/// What to tell a user whose domain the browser will force to HTTPS.
+fn hsts_warning(tld: &str, site: &Site) -> String {
+    if site.https {
+        format!("browsers force HTTPS on .{tld} domains — this site has HTTPS on, so it will load")
+    } else {
+        format!(
+            "browsers force HTTPS on .{tld} domains, and this site is served over HTTP, so it \
+             will not load — turn HTTPS on for it, or use a .local or .test domain"
+        )
+    }
 }
 
 /// WP-CLI's own download cache, which honours `WP_CLI_CACHE_DIR`.
@@ -740,31 +792,47 @@ fn wp_cli_core_cache() -> std::path::PathBuf {
 fn precache_wordpress(state: &AppState, wp_version: &str) -> CmdResult<std::path::PathBuf> {
     let cache = wp_cli_core_cache();
     std::fs::create_dir_all(&cache).map_err(|e| CmdError::Internal(e.to_string()))?;
-    for ext in ["zip", "tar.gz"] {
+
+    // One archive, not both. WP-CLI's core cache is keyed by this exact file
+    // name and wants the tarball, and the Rust unpacker reads either format —
+    // so the zip was fetched, ~25 MB, and then never read by anything. What
+    // the user saw was the same release downloading twice, one progress bar
+    // after another, for no reason. The zip is tried only if the tarball
+    // cannot be had at all.
+    let mut failures = Vec::new();
+    for ext in ["tar.gz", "zip"] {
         let f = cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
-        if !f.exists() {
-            let url = format!("https://wordpress.org/wordpress-{wp_version}.{ext}");
-            let label = format!("WordPress {wp_version}");
-            let fetched = blocking(|| {
-                let report = throttled_progress(state, &label);
-                wppond_runtime::download::download_to(&url, &f, report)
-            });
-            state.report(crate::state::ProgressEvent {
-                label,
-                percent: None,
-                done: true,
-            });
-            fetched.map_err(|e| {
-                // A version that does not exist upstream is a user-facing
-                // mistake, not an internal failure.
+        if f.exists() {
+            return Ok(cache);
+        }
+        let url = format!("https://wordpress.org/wordpress-{wp_version}.{ext}");
+        let label = format!("WordPress {wp_version}");
+        let fetched = blocking(|| {
+            let report = throttled_progress(state, &label);
+            wppond_runtime::download::download_to(&url, &f, report)
+        });
+        match fetched {
+            Ok(()) => {
+                state.report(crate::state::ProgressEvent {
+                    action: "Downloaded".into(),
+                    label,
+                    percent: None,
+                    done: true,
+                });
+                return Ok(cache);
+            }
+            Err(e) => {
                 let _ = std::fs::remove_file(&f);
-                CmdError::Validation(format!(
-                    "WordPress {wp_version} could not be downloaded: {e}"
-                ))
-            })?;
+                failures.push(format!("{ext}: {e}"));
+            }
         }
     }
-    Ok(cache)
+    // A version that does not exist upstream is a user-facing mistake, not an
+    // internal failure.
+    Err(CmdError::Validation(format!(
+        "WordPress {wp_version} could not be downloaded ({})",
+        failures.join("; ")
+    )))
 }
 
 /// Turn a user-supplied WordPress version into an explicit release.
@@ -867,6 +935,7 @@ pub async fn fix_site_access(state: &AppState, id: i64) -> CmdResult<SiteAccess>
 pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    step(state, "Starting", &site.name);
     repo::sites::update_site_status(&state.db, id, SiteStatus::Starting)?;
     // A site names the runtimes it needs; they are not necessarily present.
     // The cache can be cleared, a site can arrive by import from a machine with
@@ -894,6 +963,7 @@ pub async fn start_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
 pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    step(state, "Stopping", &site.name);
     let rt = SiteRuntime::new(build_site_spec(state, &site));
     rt.stop(&state.supervisor).await?;
     repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
@@ -1130,16 +1200,19 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
     let new_ver = wppond_runtime::resolve_php_version(version, wppond_runtime::Platform::current());
+    step(state, "Switching to PHP", &new_ver);
 
     // Ensure the binary is available before touching the running site.
     ensure_tool(state, wppond_runtime::Tool::Php, &new_ver)?;
 
     let was_running = site.status == wppond_store::SiteStatus::Running;
     if was_running {
+        step(state, "Stopping", &site.name);
         let rt = SiteRuntime::new(build_site_spec(state, &site));
         rt.stop(&state.supervisor).await?;
     }
 
+    step(state, "Applying PHP", &new_ver);
     repo::sites::update_php_version(&state.db, id, &new_ver)?;
 
     if was_running {
@@ -1156,6 +1229,7 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
 
     let final_site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    step_done(state, "Now running", format!("PHP {new_ver}"));
     Ok(dto_for(state, &final_site))
 }
 
@@ -1189,6 +1263,8 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
         return Err(CmdError::Validation("no WordPress version given".into()));
     }
 
+    step(state, "Moving to WordPress", &wp_version);
+
     // Fetch the release before touching a working install: a version that does
     // not exist upstream should fail with nothing changed.
     let core_cache = precache_wordpress(state, &wp_version)?;
@@ -1199,6 +1275,11 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
         start_site(state, id).await?;
     }
 
+    step(
+        state,
+        "Replacing WordPress core and migrating the database —",
+        "this takes a while",
+    );
     let prov = provisioner_for(state, &site, wp_phar, &wp_version, &core_cache);
     let result = prov
         .change_core_version(&provision_spec(state, &site, &wp_version))
@@ -1212,6 +1293,7 @@ pub async fn change_wp_version(state: &AppState, id: i64, version: &str) -> CmdR
 
     let updated = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    step_done(state, "Now running", format!("WordPress {wp_version}"));
     Ok(dto_for(state, &updated))
 }
 
@@ -1235,6 +1317,15 @@ pub async fn set_site_https(state: &AppState, id: i64, on: bool) -> CmdResult<Si
         return Ok(dto_for(state, &site));
     }
 
+    step(
+        state,
+        if on {
+            "Turning HTTPS on for"
+        } else {
+            "Turning HTTPS off for"
+        },
+        &site.name,
+    );
     if on {
         // The certificate is issued at creation, but a site imported or created
         // before this existed may not have one.
@@ -1255,6 +1346,7 @@ pub async fn set_site_https(state: &AppState, id: i64, on: bool) -> CmdResult<Si
     // provisioned, and getting it wrong means every page redirects to the scheme
     // the site no longer serves. The constants win when present, so they are
     // rewritten first; otherwise the options in the database are updated.
+    step(state, "Updating the URL WordPress records for", &site.name);
     if rewrite_wp_url_constants(state, &updated)? {
         // wp-config.php named the URL and now names the new one.
     } else if let Err(e) = update_wp_url_options(state, &updated).await {
@@ -1283,9 +1375,114 @@ pub async fn set_site_https(state: &AppState, id: i64, on: bool) -> CmdResult<Si
     }
     let final_site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    step_done(state, "Now serving", site_url(&final_site));
     let mut dto = dto_for(state, &final_site);
     dto.warnings = warnings;
     Ok(dto)
+}
+
+/// Move a site to a different domain.
+///
+/// The hostname is not just a label: it is in the hosts file, in the leaf
+/// certificate, in both nginx configs, and — the part that outlives a restart —
+/// written throughout WordPress's own database. Changing the row alone leaves a
+/// site that resolves at the new name and then redirects the browser to the old
+/// one, so every one of those moves together or the change is refused.
+///
+/// The site keeps its slug, directory and database name. Only the name it
+/// answers to changes.
+pub async fn change_domain(state: &AppState, id: i64, new_domain: &str) -> CmdResult<SiteDto> {
+    let site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    let domain = sanitize_domain(new_domain)?;
+    if domain == site.domain {
+        return Ok(dto_for(state, &site));
+    }
+    if repo::sites::get_site_by_domain(&state.db, &domain)?.is_some() {
+        return Err(CmdError::Conflict(format!(
+            "domain {domain} already exists"
+        )));
+    }
+
+    step(state, "Moving", format!("{} to {domain}", site.domain));
+    let old_url = site_url(&site);
+    let old_domain = site.domain.clone();
+
+    // The new name needs its own leaf before the proxy is asked to serve it:
+    // an https site whose certificate is still for the old name fails to start
+    // nginx, not merely to validate in the browser.
+    state.ca.issue_leaf(&state.tls_paths, &domain)?;
+
+    // WordPress records its URL in its own database, so rewriting it needs the
+    // site up — a stopped site is brought up for the duration and put back.
+    let was_running = site.status == SiteStatus::Running;
+    if !was_running {
+        start_site(state, id).await?;
+    }
+
+    repo::sites::update_domain(&state.db, id, &domain)?;
+    let updated = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+
+    let mut warnings = Vec::new();
+    step(state, "Updating the URL WordPress records for", &site.name);
+    if rewrite_wp_url_constants(state, &updated)? {
+        // wp-config.php named the URL and now names the new one. The database
+        // still holds the old host inside content, so it is rewritten too.
+    }
+    if let Err(e) = search_replace_wp_url(state, &updated, &old_url).await {
+        warnings.push(format!(
+            "WordPress still has {old_domain} recorded in places, so some links \
+             and images may point at the old name: {e}"
+        ));
+    }
+
+    // Both nginx configs name the server; regenerate and restart so the new
+    // name is the one being served.
+    if updated.status == SiteStatus::Running {
+        let bins = resolve_binaries(state, &updated);
+        let rt = SiteRuntime::new(build_site_spec(state, &updated));
+        rt.render_all_config(&bins)
+            .map_err(|e| CmdError::Service(e.to_string()))?;
+        rt.stop(&state.supervisor).await?;
+        if let Err(e) = rt.start(&state.supervisor, &bins).await {
+            let _ = repo::sites::update_site_status(&state.db, id, SiteStatus::Error);
+            return Err(e.into());
+        }
+        repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+        // Re-points the site's managed hosts entry (the helper keys it by site
+        // id, so the old hostname goes with it) and re-syncs the front proxy.
+        warnings.extend(access::ensure(state, &updated).await);
+    }
+
+    // The old leaf is for a name this site no longer answers to. Failing to
+    // remove it costs nothing, so it does not fail the move.
+    if let Some(dir) = state.tls_paths.leaf_cert(&old_domain).parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    if !was_running {
+        let _ = stop_site(state, id).await;
+    }
+    let final_site = repo::sites::get_site(&state.db, id)?
+        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    if let Some(tld) = hsts_preloaded_tld(&final_site.domain) {
+        warnings.push(hsts_warning(tld, &final_site));
+    }
+    step_done(state, "Now serving", site_url(&final_site));
+    let mut dto = dto_for(state, &final_site);
+    dto.warnings = warnings;
+    Ok(dto)
+}
+
+/// Rewrite every occurrence of the site's old URL through WP-CLI.
+async fn search_replace_wp_url(state: &AppState, site: &Site, from_url: &str) -> CmdResult<()> {
+    let wp_phar = ensure_tool(state, wppond_runtime::Tool::WpCli, "2.12.0")?;
+    let wp_version = read_wp_version(&state.paths.site_app(&site.name));
+    let prov = provisioner_for(state, site, wp_phar, &wp_version, &wp_cli_core_cache());
+    prov.search_replace_url(&provision_spec(state, site, &wp_version), from_url)
+        .await?;
+    Ok(())
 }
 
 /// Rewrite `WP_HOME`/`WP_SITEURL` in wp-config.php, if they are there.
@@ -1481,6 +1678,16 @@ pub async fn change_database(
         return Ok(dto_for(state, &site));
     }
 
+    let engine_label = format!(
+        "{} {version}",
+        if engine == "mysql" {
+            "MySQL"
+        } else {
+            "MariaDB"
+        }
+    );
+    step(state, "Moving to", &engine_label);
+
     // Acquire the new server before touching the running one.
     let tool = if engine == "mysql" {
         wppond_runtime::Tool::MySql
@@ -1501,6 +1708,11 @@ pub async fn change_database(
         .site_dir(&site.name)
         .join("db-export")
         .join(format!("{}-{}.sql", site.db_engine, site.db_version));
+    step(
+        state,
+        "Exporting the database from",
+        format!("{} {}", site.db_engine, site.db_version),
+    );
     old_rt.dump_database(&old_bins, &dump).await?;
     old_rt.stop(&state.supervisor).await?;
 
@@ -1524,8 +1736,12 @@ pub async fn change_database(
     let new_rt = SiteRuntime::new(build_site_spec(state, &updated));
 
     // Start (which initialises the fresh data directory) and load the dump.
+    step(state, "Preparing a fresh data directory for", &engine_label);
     let migrated = match new_rt.start(&state.supervisor, &new_bins).await {
-        Ok(()) => new_rt.restore_database(&new_bins, &dump).await,
+        Ok(()) => {
+            step(state, "Importing the database into", &engine_label);
+            new_rt.restore_database(&new_bins, &dump).await
+        }
         Err(e) => Err(e),
     };
 
@@ -1566,6 +1782,7 @@ pub async fn change_database(
     }
     let final_site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    step_done(state, "Now running", &engine_label);
     let mut dto = dto_for(state, &final_site);
     dto.warnings = warnings;
     Ok(dto)
@@ -1637,6 +1854,13 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
         return Ok(dto_for(state, &site));
     }
 
+    let server_label = if choice == "apache" {
+        "Apache"
+    } else {
+        "nginx"
+    };
+    step(state, "Switching to", server_label);
+
     // Acquire the server before stopping anything. Apache is a package bundle
     // of its own, ~20 MB, fetched the first time it is chosen.
     if choice == "apache" {
@@ -1645,9 +1869,11 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
     }
 
     let was_running = site.status == SiteStatus::Running;
+    step(state, "Stopping", &site.name);
     SiteRuntime::new(build_site_spec(state, &site))
         .stop(&state.supervisor)
         .await?;
+    step(state, "Writing configuration for", server_label);
     repo::sites::update_web_server(&state.db, id, choice)?;
 
     let updated = repo::sites::get_site(&state.db, id)?
@@ -1687,6 +1913,7 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
 
     let final_site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+    step_done(state, "Now served by", server_label);
     let mut dto = dto_for(state, &final_site);
     dto.warnings = warnings;
     Ok(dto)
@@ -1696,6 +1923,66 @@ pub async fn change_web_server(state: &AppState, id: i64, server: &str) -> CmdRe
 /// own store. Returns whatever could not be done, for the UI to show.
 pub async fn trust_ssl(state: &AppState) -> CmdResult<Vec<String>> {
     access::trust_ca(state).await
+}
+
+/// Validate a hostname typed by the user, or say why it cannot be one.
+///
+/// Rejecting rather than silently correcting: a domain is what the user will
+/// type into the browser, so quietly turning `my site.local` into
+/// `my-site.local` hands them a name they did not ask for and will not
+/// remember. The one liberty taken is case — hostnames are case-insensitive and
+/// every other part of the app stores them lowercase.
+fn sanitize_domain(s: &str) -> CmdResult<String> {
+    let domain = s.trim().trim_end_matches('.').to_lowercase();
+    if domain.is_empty() {
+        return Err(CmdError::Validation("enter a domain".into()));
+    }
+    // 253 is the length of a name in the wire format; a longer one cannot be
+    // looked up whatever the hosts file says.
+    if domain.len() > 253 {
+        return Err(CmdError::Validation("that domain is too long".into()));
+    }
+    if !domain.contains('.') {
+        return Err(CmdError::Validation(format!(
+            "{domain} has no extension — try {domain}.local"
+        )));
+    }
+    for label in domain.split('.') {
+        if label.is_empty() {
+            return Err(CmdError::Validation(
+                "a domain cannot have an empty part between dots".into(),
+            ));
+        }
+        if label.len() > 63 {
+            return Err(CmdError::Validation(format!(
+                "“{label}” is too long for one part of a domain"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(CmdError::Validation(format!(
+                "“{label}” cannot start or end with a hyphen"
+            )));
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(CmdError::Validation(format!(
+                "“{label}” may only contain letters, digits and hyphens"
+            )));
+        }
+    }
+    Ok(domain)
+}
+
+/// Extensions browsers force HTTPS on, whatever the site is served over.
+///
+/// Chrome and Firefox ship `.dev` and `.app` in the HSTS preload list, so a
+/// plain-HTTP site on one of them is rewritten to `https://` before a request
+/// is ever made — the browser reports a connection failure and nothing in the
+/// app is at fault. The user is told rather than stopped: with HTTPS on, these
+/// names are fine.
+fn hsts_preloaded_tld(domain: &str) -> Option<&'static str> {
+    ["dev", "app", "foo", "page", "new"]
+        .into_iter()
+        .find(|tld| domain.rsplit('.').next() == Some(tld))
 }
 
 fn sanitize_slug(s: &str) -> String {
