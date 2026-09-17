@@ -65,6 +65,8 @@ enum Cmd {
     },
     /// Change a site's web server (nginx or apache).
     Server { name: String, server: String },
+    /// Install Adminer into a site's webroot and print its URL.
+    Adminer { name: String },
     /// Move a site to a different domain (e.g. my-blog.test).
     Domain { name: String, domain: String },
     /// Turn HTTPS on or off for a site.
@@ -276,6 +278,10 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
             let site = ops::change_web_server(state, id_of(state, &name)?, &server).await?;
             println!("{} is now served by {}", site.name, site.web_server);
             report_warnings(&site.warnings);
+        }
+        Cmd::Adminer { name } => {
+            let url = ops::enable_adminer(state, id_of(state, &name)?).await?;
+            println!("{url}");
         }
         Cmd::Domain { name, domain } => {
             let site = ops::change_domain(state, id_of(state, &name)?, &domain).await?;
