@@ -624,6 +624,47 @@ impl Provisioner {
         Ok(())
     }
 
+    /// Rewrite every occurrence of `from_url` to `spec.url` across the database.
+    ///
+    /// Moving a site to another domain is not the same job as changing its
+    /// scheme: `home` and `siteurl` are only where WordPress records where it
+    /// lives. The old host is also written into post content, widget and theme
+    /// options and menu items, and anything left behind sends the browser back
+    /// to a name that no longer resolves. `--precise` makes WP-CLI unserialize
+    /// each value in PHP rather than patching the string, so serialized options
+    /// survive a replacement that changes their length;
+    /// `--all-tables-with-prefix` reaches the tables plugins added. `guid` is
+    /// skipped deliberately: WordPress treats it as a permanent identifier for
+    /// a post, not a URL to follow, and feed readers key on it.
+    pub async fn search_replace_url(
+        &self,
+        spec: &SiteSpec,
+        from_url: &str,
+    ) -> Result<(), ProvisionError> {
+        if from_url == spec.url {
+            return Ok(());
+        }
+        let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
+        let args = wp.args(&[
+            "search-replace",
+            from_url,
+            &spec.url,
+            "--all-tables-with-prefix",
+            "--precise",
+            "--skip-columns=guid",
+        ]);
+        self.run_wp(&args, &spec.site_path)
+            .await
+            .map_err(|(code, stderr)| ProvisionError::WpCli {
+                step: ProvisionStep::Config,
+                code,
+                stderr,
+            })?;
+        // search-replace does not touch `home`/`siteurl` when they were stored
+        // without the scheme the search string carried, so they are set outright.
+        self.set_site_url(spec).await
+    }
+
     /// The administrators' usernames, in the order WordPress lists them.
     ///
     /// Asked of the site rather than recorded at creation: users are added,
