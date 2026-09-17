@@ -2006,6 +2006,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn domain_keeps_what_the_user_typed() {
+        // Only case and a trailing root dot are normalized; the name itself is
+        // the one the user will type into the browser.
+        assert_eq!(sanitize_domain("My-Blog.TEST").unwrap(), "my-blog.test");
+        assert_eq!(sanitize_domain("  site.local.  ").unwrap(), "site.local");
+        assert_eq!(
+            sanitize_domain("a.b.c.localhost").unwrap(),
+            "a.b.c.localhost"
+        );
+    }
+
+    #[test]
+    fn domain_rejects_what_cannot_be_a_hostname() {
+        // Each of these would otherwise reach nginx or the hosts file and fail
+        // there, where the user cannot see why.
+        for bad in [
+            "",
+            "nodots",
+            "double..dot.local",
+            ".leading.local",
+            "-lead.local",
+            "trail-.local",
+            "under_score.local",
+            "has space.local",
+            "sla/sh.local",
+        ] {
+            assert!(
+                sanitize_domain(bad).is_err(),
+                "{bad:?} should not be accepted as a domain"
+            );
+        }
+    }
+
+    #[test]
+    fn hsts_preloaded_extensions_are_recognised() {
+        // Matched on the last label only: a site literally named "dev.local" is
+        // not on the preload list, and warning about it would be noise.
+        assert_eq!(hsts_preloaded_tld("my-blog.dev"), Some("dev"));
+        assert_eq!(hsts_preloaded_tld("my-blog.app"), Some("app"));
+        assert_eq!(hsts_preloaded_tld("dev.local"), None);
+        assert_eq!(hsts_preloaded_tld("my-blog.test"), None);
+    }
+
+    #[test]
     fn only_paths_inside_the_data_tree_are_removable() {
         let sites = std::path::Path::new("/data/wppond/sites");
         // What a site row produces.
