@@ -859,12 +859,16 @@ $('ovChangeDomain').addEventListener('click', async () => {
 
 // ── Mailpit / Adminer ──
 async function openMailpit() {
-  try { await call('start_mailpit', {}); await call('open_url', { url: 'http://localhost:8025' }); toast('Mailpit opened', 'ok'); }
+  if (!sel) return;
+  // Each site has its own catcher on its own port, so the URL comes back from
+  // the engine rather than being a constant here.
+  try { const url = await call('open_mailpit', { id: sel.id }); await call('open_url', { url }); toast('Mailpit opened', 'ok'); }
   catch (_) {}
 }
 $('mailpitBtn').addEventListener('click', openMailpit);
 $('mailpitStopBtn').addEventListener('click', async () => {
-  try { await call('stop_mailpit', {}); toast('Mailpit stopped', 'ok'); } catch (_) {}
+  if (!sel) return;
+  try { await call('stop_mailpit', { id: sel.id }); toast('Mailpit stopped', 'ok'); } catch (_) {}
 });
 $('navMail').addEventListener('click', openMailpit);
 
