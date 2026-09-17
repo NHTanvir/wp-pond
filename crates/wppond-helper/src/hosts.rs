@@ -177,8 +177,20 @@ fn rebuild(outside: &[String], entries: &[Entry]) -> String {
 mod tests {
     use super::*;
 
+    /// `WPPOND_HOSTS_PATH` is process-global, so two tests pointing it at their
+    /// own file at the same time write into each other's. Cargo runs tests in
+    /// parallel by default, so they take turns here instead.
+    static HOSTS_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hold the lock for the duration of a test, surviving a poisoned mutex —
+    /// a failure in one test should report itself, not cascade into the other.
+    fn hosts_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        HOSTS_ENV.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn add_remove_roundtrip_is_idempotent() {
+        let _guard = hosts_env_lock();
         let dir = std::env::temp_dir().join(format!("wppond-hosts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let hosts = dir.join("hosts");
@@ -208,6 +220,44 @@ mod tests {
         assert!(!content.contains("a.local"));
         assert!(!content.contains(HOSTS_BLOCK_BEGIN));
         assert!(content.contains("127.0.0.1 localhost"));
+
+        std::env::remove_var("WPPOND_HOSTS_PATH");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A site may be created on any extension, so any extension has to reach
+    /// the hosts file. This used to stop at validation with "hostname must end
+    /// in .local" — after the site had already been made — leaving a site that
+    /// existed and could not be resolved.
+    #[test]
+    fn a_site_on_any_extension_reaches_the_hosts_file() {
+        let _guard = hosts_env_lock();
+        let dir = std::env::temp_dir().join(format!("wppond-hosts-any-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        std::env::set_var("WPPOND_HOSTS_PATH", &hosts);
+
+        for (id, host) in [
+            ("35", "tttt.ttt"),
+            ("36", "shop.test"),
+            ("37", "api.internal.corp"),
+        ] {
+            assert!(
+                crate::validate::validate_hostname(host).is_ok(),
+                "{host} should be a writable hostname"
+            );
+            assert!(matches!(
+                add(id, &[host.to_string()], "127.0.0.1"),
+                HelperResponse::Ok { changed: true, .. }
+            ));
+        }
+
+        let content = std::fs::read_to_string(&hosts).unwrap();
+        assert!(content.contains("tttt.ttt # site:35"));
+        assert!(content.contains("shop.test # site:36"));
+        assert!(content.contains("api.internal.corp # site:37"));
+        assert!(content.contains("127.0.0.1 localhost")); // untouched
 
         std::env::remove_var("WPPOND_HOSTS_PATH");
         let _ = std::fs::remove_dir_all(&dir);
