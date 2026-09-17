@@ -502,13 +502,10 @@
         <label>Site name</label>
         <div class="host-row">
           <input id="f-name" placeholder="my-blog" autocomplete="off"/>
-          <select id="f-tld">
-            <option value=".local" selected>.local</option>
-            <option value=".test">.test</option>
-            <option value=".localhost">.localhost</option>
-            <option value=".site">.site</option>
-            <option value=".wp">.wp</option>
-          </select>
+          <div class="combo" id="f-tld-combo">
+            <input id="f-tld" type="text" value=".local" autocomplete="off" spellcheck="false"/>
+            <div class="combo-list" id="f-tld-list" hidden></div>
+          </div>
         </div>
         <div class="hint" id="f-name-hint">Your site will be at <strong id="f-domain-preview">my-blog.local</strong></div>
       </div>
