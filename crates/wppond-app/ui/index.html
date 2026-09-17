@@ -119,7 +119,12 @@
     .panel-foot{padding:10px 16px;border-top:1px solid var(--panel-border);font-size:11.5px;color:var(--ink-3);display:flex;align-items:center;gap:6px;}
 
     /* ============ Detail ============ */
-    .detail{flex:1;background:var(--surface);display:flex;flex-direction:column;overflow:hidden;border-top-left-radius:14px;margin:6px 6px 6px 0;box-shadow:var(--shadow-sm);}
+    /* Flush to the window, like the sidebar beside it. The 6px margin drew a
+       dark frame down the right edge and along the bottom that the sidebar did
+       not have, so the two columns visibly ended at different heights; the
+       rounded corner and the shadow were the rest of that frame. The sidebar's
+       own right border is the only divider the two columns need. */
+    .detail{flex:1;background:var(--surface);display:flex;flex-direction:column;overflow:hidden;border-radius:0;margin:0;box-shadow:none;}
     .empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:var(--ink-3);}
     .empty-icon{width:64px;height:64px;border-radius:18px;background:#f0f4f2;display:flex;align-items:center;justify-content:center;}
     .empty-icon svg{width:30px;height:30px;color:#b6c4bb;}
@@ -198,7 +203,11 @@
     .tab.active{color:var(--ink);border-bottom-color:var(--brand);}
 
     .tab-body{flex:1;overflow-y:auto;}
-    .pane{display:none;padding:8px 0;}
+    /* The rows are label/value pairs about 450px wide at their widest. Left to
+       fill the panel they drew a separator 1600px long across a column of empty
+       space — a table rule with no table under it. Capping the column keeps a
+       separator the length of the thing it separates, at any window size. */
+    .pane{display:none;padding:8px 0;max-width:680px;}
     .pane.active{display:block;}
 
     .row{display:flex;align-items:center;padding:14px 28px;border-bottom:1px solid var(--line);gap:16px;}
@@ -240,6 +249,9 @@
     @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98);}to{opacity:1;transform:none;}}
     .modal{background:#fff;border-radius:16px;box-shadow:var(--shadow-lg);width:480px;max-width:100%;max-height:90vh;display:flex;flex-direction:column;animation:pop .18s cubic-bezier(.2,.8,.3,1);overflow:hidden;}
     .modal.wide{width:560px;}
+    /* A picker dialog should stand at a usable height rather than collapse to
+       the height of its search box. */
+    .modal.tall{height:min(90vh,620px);}
     .modal-head{display:flex;align-items:center;justify-content:space-between;padding:20px 24px 14px;}
     .modal-head h2{font-size:17px;font-weight:700;letter-spacing:-.01em;}
     .modal-x{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);transition:background .15s;}
@@ -274,6 +286,21 @@
     .combo-item .combo-tag{font-size:11px;color:var(--ink-3);}
     .combo-item:hover .combo-tag,.combo-item.is-active .combo-tag{color:rgba(255,255,255,.72);}
     .combo-empty{padding:9px 10px;font-size:12.5px;color:var(--ink-3);}
+    /* A version picker is the whole point of its dialog, so its list is a panel
+       in the dialog rather than a dropdown floating over one. Absolute
+       positioning put a 340-row list inside .modal-body (overflow-y:auto) inside
+       .modal (overflow:hidden), which clipped it to whatever was left of a
+       dialog only tall enough for a label and an input — a few rows of a long
+       list, with no way to make it bigger. Laid out in flow it simply takes the
+       height the dialog gives it, and the dialog grows to 90vh. */
+    .combo-inline .combo-list{
+      position:static;margin-top:7px;box-shadow:none;
+      height:min(46vh,340px);max-height:none;
+    }
+    .modal-body.is-picker{display:flex;flex-direction:column;min-height:0;}
+    .modal-body.is-picker .field{display:flex;flex-direction:column;min-height:0;flex:1;}
+    .modal-body.is-picker .combo-inline{display:flex;flex-direction:column;min-height:0;flex:1;}
+    .modal-body.is-picker .combo-inline .combo-list{flex:1;height:auto;min-height:200px;}
     .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
     /* The extension sits beside the name because together they are one
        value — the address the user will type into the browser. */
@@ -554,6 +581,11 @@
 
 <!-- Context menu -->
 <div class="menu" id="ctxMenu">
+  <div class="menu-item" id="ctxStartStop"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M5 3l14 9-14 9V3z"/></svg><span id="ctxStartStopLabel">Start site</span></div>
+  <div class="menu-item" id="ctxOpen"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14L21 3" stroke-linecap="round"/></svg>Open site</div>
+  <div class="menu-item" id="ctxAdmin"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 2.5 15.3 0 18M12 3c-2.5 2.7-2.5 15.3 0 18"/></svg>WP Admin</div>
+  <div class="menu-item" id="ctxFolder"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>Reveal folder</div>
+  <div class="menu-sep" id="ctxSepSite"></div>
   <div class="menu-item" id="ctxClone"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Clone site</div>
   <div class="menu-item" id="ctxImport"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 8l5-5 5 5M12 3v12" stroke-linecap="round"/></svg>Import site</div>
   <div class="menu-item" id="ctxExport"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3" stroke-linecap="round"/></svg>Export site</div>
