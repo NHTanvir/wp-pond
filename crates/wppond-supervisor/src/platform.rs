@@ -77,10 +77,9 @@ mod imp {
 
     /// Whether a pid from an earlier run is still alive.
     pub fn pid_alive(pid: u32) -> bool {
-        use windows::Win32::Foundation::FALSE;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         unsafe {
-            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 Ok(h) => {
                     let _ = CloseHandle(h);
                     true
@@ -94,10 +93,9 @@ mod imp {
     /// earlier run, whose Job Object died with it). Windows has no graceful
     /// signal, so `graceful` is ignored and the process is terminated.
     pub fn signal_foreign(pid: u32, _graceful: bool) -> bool {
-        use windows::Win32::Foundation::FALSE;
         use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         unsafe {
-            match OpenProcess(PROCESS_TERMINATE, FALSE, pid) {
+            match OpenProcess(PROCESS_TERMINATE, false, pid) {
                 Ok(h) => {
                     let ok = TerminateProcess(h, 1).is_ok();
                     let _ = CloseHandle(h);
