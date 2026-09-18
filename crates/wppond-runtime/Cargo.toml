@@ -27,3 +27,11 @@ native-tls = "0.2"
 # unpacking MySQL's tarball; this needs no liblzma C build either, which the rest
 # of this crate is deliberately free of.
 xz4rust = "0.2.3"
+
+# native-tls resolves to SChannel on Windows, but to OpenSSL on Linux — and a
+# host libssl is exactly the kind of package this project refuses to depend on.
+# Vendoring builds and statically links OpenSSL into the binary, so the Linux
+# build carries its own closure and keeps working on the oldest supported
+# release. Windows is untouched by this and pulls in no OpenSSL at all.
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
