@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Installer packages built by scripts/build-deb.sh
+/dist/*.deb
+
 # Planning & research artifacts — kept local, not committed
 /plan.md
 /a.txt
