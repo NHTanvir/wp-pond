@@ -49,6 +49,15 @@ jobs:
           cp "target/${{ matrix.target }}/release/wppond-helper.exe" \
              "crates/wppond-app/binaries/wppond-helper-${{ matrix.target }}.exe"
 
+      # tauri-build copies the sidecar to <target>/release/wppond-helper.exe
+      # and calls remove_file on whatever is already there, which panics if a
+      # stale directory occupies the name (seen on a cache-restored runner).
+      - name: Clear any stale sidecar destination
+        shell: bash
+        run: |
+          D="target/${{ matrix.target }}/release/wppond-helper.exe"
+          if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
+
       # NSIS only: WiX/MSI has no usable 32-bit story, and an installer is what
       # a non-developer actually wants. installMode is currentUser and the
       # WebView2 bootstrapper is already set in tauri.conf.json.
@@ -56,6 +65,9 @@ jobs:
         working-directory: crates/wppond-app
         run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
 
+      # Tauri's NSIS installs to %LOCALAPPDATA%\<productName> in currentUser
+      # mode, not the ...\Programs\ layout the old hand-written CLI installer
+      # used, so discover the location instead of assuming either one.
       - name: Install the bundle silently
         shell: pwsh
         run: |
@@ -63,12 +75,18 @@ jobs:
                    Select-Object -First 1
           Write-Host "installing $($setup.FullName)"
           Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\WP Pond'
-          if (-not (Test-Path $dir)) { throw "install dir missing: $dir" }
+          Start-Sleep -Seconds 5
+          $app = Get-ChildItem -Path $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)} `
+                   -Recurse -Filter 'wppond-app.exe' -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if (-not $app) { throw "wppond-app.exe not found after a silent install" }
+          $dir = $app.DirectoryName
+          Write-Host "installed to $dir"
           Get-ChildItem -Recurse $dir | Select-Object Length, FullName | Format-Table -Auto
-          foreach ($n in @('wppond-app.exe', 'wppond-helper.exe')) {
-            if (-not (Test-Path (Join-Path $dir $n))) { throw "$n not installed" }
+          if (-not (Test-Path (Join-Path $dir 'wppond-helper.exe'))) {
+            throw "wppond-helper.exe is missing from the install — the GUI could not elevate"
           }
+          "APP_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "app and helper both installed"
 
       # Launch the installed GUI and require it to still be alive afterwards.
@@ -77,7 +95,7 @@ jobs:
       - name: Launch the GUI and screenshot it
         shell: pwsh
         run: |
-          $exe = Join-Path $env:LOCALAPPDATA 'Programs\WP Pond\wppond-app.exe'
+          $exe = Join-Path $env:APP_DIR 'wppond-app.exe'
           $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 25
           if ($p.HasExited) {
@@ -135,6 +153,14 @@ jobs:
           mkdir -p crates/wppond-app/binaries
           cp target/release/wppond-helper \
              crates/wppond-app/binaries/wppond-helper-x86_64-unknown-linux-gnu
+
+      # tauri-build copies the sidecar to target/release/wppond-helper and
+      # calls remove_file on whatever sits there, which panics on a stale
+      # directory of that name — exactly how the previous run failed here.
+      - name: Clear any stale sidecar destination
+        run: |
+          D=target/release/wppond-helper
+          if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
 
       - name: Build GUI bundles
         working-directory: crates/wppond-app
