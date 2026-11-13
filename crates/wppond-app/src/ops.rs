@@ -200,7 +200,11 @@ async fn sync_router(state: &AppState) -> Vec<String> {
 /// the row: deleting the record first is what left hundreds of megabytes per
 /// site stranded in `sites/`, invisible to the app because nothing referenced
 /// them any more.
-pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
+///
+/// Returns whatever regenerating the front proxy could not do. The deletion
+/// itself has succeeded by then, but the remaining sites may have just lost
+/// their route, and that is the caller's to show rather than ours to log away.
+pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<Vec<String>> {
     if let Some(site) = repo::sites::get_site(&state.db, id)? {
         // Stop first, or the database's own files are still open when they go.
         let rt = SiteRuntime::new(build_site_spec(state, &site));
@@ -210,8 +214,7 @@ pub async fn delete_site(state: &AppState, id: i64) -> CmdResult<()> {
     }
     repo::sites::delete_site(&state.db, id)?;
     // Regenerate the router config from the remaining sites and remove the route.
-    sync_router(state).await;
-    Ok(())
+    Ok(sync_router(state).await)
 }
 
 /// Remove one site's directory and leaf certificate.
@@ -1105,11 +1108,16 @@ pub async fn stop_site(state: &AppState, id: i64) -> CmdResult<SiteDto> {
     let rt = SiteRuntime::new(build_site_spec(state, &site));
     rt.stop(&state.supervisor).await?;
     repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
-    sync_router(state).await;
+    // Regenerating the front proxy can fail in a way that takes *other* sites
+    // offline — the bundled nginx losing its port capability, for one — and the
+    // message names the remedy. Dropping it reported this stop as fully
+    // successful while every other running site became unreachable.
+    let warnings = sync_router(state).await;
     let updated = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
     let mut dto = SiteDto::from(&updated);
     dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
+    dto.warnings = warnings;
     Ok(dto)
 }
 

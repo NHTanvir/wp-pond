@@ -322,9 +322,13 @@
     #toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
     #toast.err{background:#7f1d1d;}
     #toast.ok{background:#14532d;}
+    /* Amber, not red: the action itself succeeded and something else needs
+       attention — a delete that worked while the front proxy did not come back. */
+    #toast.warn{background:#78350f;}
     #toast .tdot{width:7px;height:7px;border-radius:50%;background:var(--brand);flex-shrink:0;}
     #toast.err .tdot{background:#fca5a5;}
     #toast.ok .tdot{background:#86efac;}
+    #toast.warn .tdot{background:#fcd34d;}
 
     .spin{width:14px;height:14px;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:rot .7s linear infinite;display:inline-block;}
     @keyframes rot{to{transform:rotate(360deg);}}
