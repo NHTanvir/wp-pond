@@ -18,6 +18,8 @@ pub enum TlsError {
     Gen(String),
     #[error("trust install failed: {0}")]
     Trust(String),
+    #[error("could not restrict access to the private key {path}: {reason}")]
+    KeyPermissions { path: String, reason: String },
 }
 
 impl From<rcgen::Error> for TlsError {
@@ -87,6 +89,10 @@ impl Ca {
         let (cert_pem, key) = if paths.ca_cert().exists() && paths.ca_key().exists() {
             let cert_pem = fs::read_to_string(paths.ca_cert())?;
             let key = KeyPair::from_pem(&fs::read_to_string(paths.ca_key())?)?;
+            // A key written by an older build is 0644 on disk and stays that
+            // way for the life of the installation, so loading is the moment to
+            // narrow it.
+            restrict_private_key(&paths.ca_key())?;
             (cert_pem, key)
         } else {
             let key = KeyPair::generate()?;
@@ -96,10 +102,11 @@ impl Ca {
                 fs::create_dir_all(parent)?;
             }
             fs::write(paths.ca_cert(), &cert_pem)?;
-            fs::write(paths.ca_key(), key.serialize_pem())?;
-            // The CA private key is the root of trust for every local cert — lock it
-            // down to the current user only (best-effort; never ship/copy this file).
-            restrict_to_current_user(&paths.ca_key());
+            // The root of trust for every local certificate. It is created with
+            // 0600 rather than narrowed afterwards: `fs::write` made it 0644
+            // under the usual umask, and any other local account could read it
+            // in the window before `set_permissions` ran.
+            write_private_key(&paths.ca_key(), &key.serialize_pem())?;
             (cert_pem, key)
         };
 
@@ -142,32 +149,101 @@ impl Ca {
             fs::create_dir_all(parent)?;
         }
         fs::write(paths.leaf_cert(domain), &out.cert_pem)?;
-        fs::write(paths.leaf_key(domain), &out.key_pem)?;
+        // A leaf key was never restricted at all. Whoever can read one can
+        // impersonate `https://<domain>` to every browser that trusts the CA
+        // this app installed machine-wide.
+        write_private_key(&paths.leaf_key(domain), &out.key_pem)?;
         Ok(out)
     }
 }
 
-/// Best-effort restriction of a private-key file to the current user.
-/// On Windows: `icacls /inheritance:r /grant:r <user>:F`. On Unix: chmod 600.
-fn restrict_to_current_user(path: &std::path::Path) {
+/// Write a private key so that it is never, at any moment, readable by another
+/// account on the machine.
+///
+/// The order matters on both platforms: on Unix the mode is part of the
+/// `open(2)` that creates the file, and on Windows the ACL is applied to an
+/// empty file before the key bytes go into it. A failure to restrict is
+/// returned rather than dropped — a world-readable private key is not a
+/// "best-effort" outcome worth continuing from.
+fn write_private_key(path: &std::path::Path, pem: &str) -> Result<(), TlsError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Reissue is normal (the CA is regenerated, a site's cert is refreshed), and
+    // `create_new` is what keeps the mode from being decided by an existing
+    // file's permissions, so any previous key is removed first.
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::create(path)?;
+        restrict_private_key(path)?;
+        fs::write(path, pem)?;
+    }
+    Ok(())
+}
+
+/// Narrow an existing private-key file to this user alone.
+fn restrict_private_key(path: &std::path::Path) -> Result<(), TlsError> {
+    let fail = |reason: String| TlsError::KeyPermissions {
+        path: path.display().to_string(),
+        reason,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| fail(e.to_string()))
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(user) = std::env::var("USERNAME") {
-            let _ = std::process::Command::new("icacls")
-                .arg(path)
-                .arg("/inheritance:r")
-                .arg("/grant:r")
-                .arg(format!("{user}:F"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+        // `%USERNAME%` is unset in a service or other non-interactive context,
+        // where the restriction used to be skipped silently. The well-known
+        // OWNER RIGHTS SID names the file's owner without needing a name at
+        // all, so there is always a grantee.
+        let grantee = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!("{d}\\{u}"),
+            (_, Ok(u)) if !u.is_empty() => u,
+            _ => "*S-1-3-4".to_string(),
+        };
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("{grantee}:F"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| fail(format!("icacls could not be run: {e}")))?;
+        if !out.status.success() {
+            return Err(fail(format!(
+                "icacls failed: {}{}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
         }
+        Ok(())
     }
-    #[cfg(unix)]
+    #[cfg(not(any(unix, windows)))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Err(fail(
+            "no way to restrict file access on this platform".into(),
+        ))
     }
 }
 
@@ -226,6 +302,37 @@ mod tests {
         assert!(has_san);
         // The leaf is not itself a CA.
         assert!(!leaf_cert.is_ca());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_private_key_is_unreadable_to_other_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wppond-tls-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = TlsPaths::new(dir.clone());
+
+        let ca = Ca::ensure_ca(&paths).unwrap();
+        ca.issue_leaf(&paths, "demo.local").unwrap();
+        // Reissue: the mode has to survive being written a second time.
+        ca.issue_leaf(&paths, "demo.local").unwrap();
+
+        for key in [paths.ca_key(), paths.leaf_key("demo.local")] {
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} is mode {mode:o}", key.display());
+        }
+
+        // A key left 0644 by an older build is narrowed when it is loaded.
+        std::fs::set_permissions(paths.ca_key(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        Ca::ensure_ca(&paths).unwrap();
+        let mode = std::fs::metadata(paths.ca_key())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
