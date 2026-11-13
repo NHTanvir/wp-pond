@@ -41,12 +41,19 @@ jobs:
       # privileged port — all of that goes through the helper, which
       # helper_exe() looks for beside the app binary. Tauri installs a sidecar
       # exactly there and strips the triple suffix.
+      #
+      # It builds into its own target dir. tauri-build guesses the target dir
+      # by walking three parents up from OUT_DIR, which newer cargo lays out as
+      # build/<pkg>/<hash>/out — so the guess lands on target/release/build,
+      # where a build directory named wppond-helper would collide with the
+      # sidecar's destination and panic the build script.
       - name: Build privileged helper (sidecar)
         shell: bash
         run: |
-          cargo build -p wppond-helper --release --target ${{ matrix.target }}
+          cargo build -p wppond-helper --release --target ${{ matrix.target }} \
+            --target-dir target-helper
           mkdir -p crates/wppond-app/binaries
-          cp "target/${{ matrix.target }}/release/wppond-helper.exe" \
+          cp "target-helper/${{ matrix.target }}/release/wppond-helper.exe" \
              "crates/wppond-app/binaries/wppond-helper-${{ matrix.target }}.exe"
 
       # tauri-build copies the sidecar to <target>/release/wppond-helper.exe
@@ -55,8 +62,10 @@ jobs:
       - name: Clear any stale sidecar destination
         shell: bash
         run: |
-          D="target/${{ matrix.target }}/release/wppond-helper.exe"
-          if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
+          for D in "target/${{ matrix.target }}/release/wppond-helper.exe" \
+                   "target/${{ matrix.target }}/release/build/wppond-helper.exe"; do
+            if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
+          done
 
       # NSIS only: WiX/MSI has no usable 32-bit story, and an installer is what
       # a non-developer actually wants. installMode is currentUser and the
@@ -117,7 +126,8 @@ jobs:
           mkdir -p out
           cp target/${{ matrix.target }}/release/bundle/nsis/*.exe out/
           cp "target/${{ matrix.target }}/release/wppond-app.exe" out/
-          cp "target/${{ matrix.target }}/release/wppond-helper.exe" out/
+          cp "crates/wppond-app/binaries/wppond-helper-${{ matrix.target }}.exe" \
+             out/wppond-helper.exe
           ls -la out
 
       - uses: actions/upload-artifact@v4
@@ -147,11 +157,16 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      # Own target dir, for the reason spelled out in the Windows job: newer
+      # cargo's build/<pkg>/<hash>/out layout makes tauri-build resolve the
+      # target dir to target/release/build, and a wppond-helper build
+      # directory there is what panicked the previous two runs. On Linux the
+      # sidecar has no .exe suffix, so the names collide exactly.
       - name: Build privileged helper (sidecar)
         run: |
-          cargo build -p wppond-helper --release
+          cargo build -p wppond-helper --release --target-dir target-helper
           mkdir -p crates/wppond-app/binaries
-          cp target/release/wppond-helper \
+          cp target-helper/release/wppond-helper \
              crates/wppond-app/binaries/wppond-helper-x86_64-unknown-linux-gnu
 
       # tauri-build copies the sidecar to target/release/wppond-helper and
@@ -159,8 +174,9 @@ jobs:
       # directory of that name — exactly how the previous run failed here.
       - name: Clear any stale sidecar destination
         run: |
-          D=target/release/wppond-helper
-          if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
+          for D in target/release/wppond-helper target/release/build/wppond-helper; do
+            if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
+          done
 
       - name: Build GUI bundles
         working-directory: crates/wppond-app
