@@ -4,7 +4,7 @@ A native, **host-based (non-Docker)** local WordPress development tool, written 
 
 WP Pond supervises bundled **PHP, MariaDB or MySQL, and nginx or Apache** binaries directly on the host (no Docker, no VM), routes `*.local` domains through a reverse proxy on ports 80/443, terminates TLS with a locally-trusted CA, and provisions WordPress with WP-CLI — all from a single desktop app. The goals are fast cold-start, a small footprint, single-binary distribution, and zero daemons.
 
-> **Status: feature-complete on Windows, verified live end-to-end.** All thirteen crates are implemented — no stubbed bodies remain — and the Tauri 2 desktop GUI ships with the app. Site create/start/stop, clone, export/import, blueprints, one-click WP admin login, Xdebug toggle, Adminer, and Mailpit mail capture all work against real bundled binaries.
+> **Status: feature-complete; the site lifecycle is verified live on Linux, and on Windows the GUI is verified only as far as launching.** All thirteen crates are implemented — no stubbed bodies remain — and the Tauri 2 desktop GUI ships with the app. Site create/start/stop, clone, export/import, blueprints, one-click WP admin login, Xdebug toggle, Adminer, and Mailpit mail capture are implemented against real bundled binaries, and were exercised end to end on Linux.
 >
 > Working today: any PHP from **5.6 through 8.5**, any WordPress release, either database engine (**MariaDB** or **MySQL**) at any version, and either web server (**nginx** or **Apache**) — each chosen per site, changeable on an existing site, and downloaded on demand. nginx reverse proxy on 80/443 with a locally-trusted CA; hosts-file edits, CA trust and the privileged-port grant brokered through the elevated helper.
 
@@ -19,6 +19,11 @@ is forward compatible and not backward compatible — see `CLAUDE.md`.
 `win32` builds of MariaDB after 10.1.48 and of MySQL after 5.7.44 (both still
 above WordPress's minimum), so the version pickers offer what that architecture
 actually has.
+
+The *GUI* has a narrower Linux floor than the CLI: Tauri 2 renders through
+`webkit2gtk-4.1`, which no release before 22.04 ships, and the bundle built on
+22.04 needs glibc 2.34. The command-line build keeps the 16.04 floor proven
+below; the desktop `.deb` starts at 22.04.
 
 ### What has been proven, and what has not
 
@@ -40,22 +45,33 @@ newer, whose tarballs need glibc 2.28. Measured per series: 10.5 needs 2.16,
 10.11 through 11.4 need 2.17, 11.8 needs 2.28. Creating a site falls back to the
 newest database the machine can actually load.
 
-**Windows has never been run** — neither 32- nor 64-bit. The per-architecture
-version ceilings and the `x86` PHP archives are written and unit-tested, and
-that is all. Apache has no Windows bundle, since no archival URL for an httpd
+**Windows runs as far as the window, and no further.** `.github/workflows/build-gui.yml`
+builds the GUI on a Windows runner for `x86_64-pc-windows-msvc` and
+`i686-pc-windows-msvc`, installs the NSIS bundle silently, asserts that
+`wppond-app.exe` and `wppond-helper.exe` both landed in
+`%LOCALAPPDATA%\WP Pond`, launches the app, requires it to still be alive 25
+seconds later, and uploads a screenshot of the running window. Both
+architectures pass. What that does *not* cover is everything after startup:
+no site has been created, started or served on Windows, so the per-architecture
+version ceilings and the `x86` PHP archives remain unit-tested only.
+
+Apache has no Windows bundle, since no archival URL for an httpd
 build exists to pin; the picker offers only nginx there and says so. PHP 7.1 is
 unavailable on Linux because no frozen archive carries it — every other release
 from 5.2 to 8.5 installs. macOS has no runtime artifacts at all.
 
-**Windows** is the primary platform, verified end-to-end.
+**Windows** is the primary target, but Linux is the platform with the most
+evidence behind it.
 
-**Linux (x86_64)** now builds and runs natively. Every crate except the GUI
-compiles, the test suite passes, and `wppond create` was verified live on
-Ubuntu 26.04: it downloads the bundled PHP/MariaDB/nginx/WP-CLI, bootstraps the
-database, provisions WordPress, and serves it through nginx → PHP → MariaDB.
-Not yet exercised on Linux: the desktop GUI (needs the system libraries below),
-and the two privileged paths — `/etc/hosts` edits and CA trust — which the
-helper implements but which need root to try.
+**Linux (x86_64)** now builds and runs natively, GUI included. The whole
+workspace compiles, the test suite passes, and `wppond create` was verified
+live on Ubuntu 26.04: it downloads the bundled PHP/MariaDB/nginx/WP-CLI,
+bootstraps the database, provisions WordPress, and serves it through
+nginx → PHP → MariaDB. The desktop `.deb` built on 22.04 installs
+`usr/bin/wppond-app` alongside the helper and opens its 1100x720 window on a
+real display. Still unexercised on Linux: the two privileged paths —
+`/etc/hosts` edits and CA trust — which the helper implements but which need
+root to try, and the site lifecycle driven from the GUI rather than the CLI.
 
 **macOS** has CA-trust arms in the helper but no runtime artifacts yet.
 
