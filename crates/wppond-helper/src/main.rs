@@ -131,11 +131,14 @@ fn dispatch(action: Action) -> HelperResponse {
                 hosts::remove(&site_id)
             }
         }
+        // Both of these pass on the *validated* path, not the caller's
+        // argument: resolving the name a second time inside the privileged
+        // operation reopens a window a symlink can be repointed in.
         Action::InstallCa {
             cert_path,
             friendly_name,
         } => match validate::validate_cert_file(&cert_path) {
-            Ok(()) => ca_install(&cert_path, &friendly_name),
+            Ok(checked) => ca_install(&checked, &friendly_name),
             Err(m) => invalid("install-ca", m),
         },
         Action::UninstallCa { thumbprint } => match validate::validate_thumbprint(&thumbprint) {
@@ -143,7 +146,7 @@ fn dispatch(action: Action) -> HelperResponse {
             Err(m) => invalid("uninstall-ca", m),
         },
         Action::AllowPortBind { exe } => match validate::validate_server_exe(&exe) {
-            Ok(()) => allow_port_bind(&exe),
+            Ok(checked) => allow_port_bind(&checked),
             Err(m) => invalid("allow-port-bind", m),
         },
     }
