@@ -47,6 +47,9 @@
       "nsis": {
         "installMode": "currentUser"
       }
-    }
+    },
+    "externalBin": [
+      "binaries/wppond-helper"
+    ]
   }
 }
