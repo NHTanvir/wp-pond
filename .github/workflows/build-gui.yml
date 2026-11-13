@@ -1,0 +1,100 @@
+name: Build GUI bundles
+
+# The desktop GUI cannot be cross-compiled from Linux: tauri-build needs a
+# Windows resource compiler and rusqlite/ring/zstd-sys need a C toolchain for
+# the target. So the Windows bundles are built on a Windows runner, and the
+# Linux ones on the oldest runner that carries webkit2gtk-4.1 (22.04) rather
+# than on whatever the developer's machine happens to be — see CLAUDE.md.
+on:
+  push:
+    branches: [ci/gui-builds]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: i686-pc-windows-msvc
+            arch: x86
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      # NSIS only: WiX/MSI has no usable 32-bit story, and the installer is
+      # what a non-developer actually wants. installMode is currentUser and the
+      # WebView2 bootstrapper is already configured in tauri.conf.json.
+      - name: Build GUI bundle
+        working-directory: crates/wppond-app
+        run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
+
+      - name: Collect bundle
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/${{ matrix.target }}/release/bundle/nsis/*.exe out/ || true
+          cp target/${{ matrix.target }}/release/wppond-app.exe out/ || true
+          cp target/${{ matrix.target }}/release/wppond-helper.exe out/ || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wp-pond-gui-windows-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # 22.04 is the floor for a Tauri 2 GUI: webkit2gtk-4.1 does not exist on
+      # 16.04-20.04 at all, so the GUI's supported range is genuinely narrower
+      # than the CLI's. Building here, not on a newer host, keeps the glibc
+      # requirement at 2.35 instead of the developer machine's.
+      - name: Install GUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build GUI bundles
+        working-directory: crates/wppond-app
+        run: cargo tauri build --bundles deb,appimage
+
+      - name: Report what the binary requires
+        run: |
+          B=target/release/wppond-app
+          objdump -T "$B" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u -V | tail -3
+          ldd "$B" | grep -iE 'webkit|gtk-3|soup'
+
+      - name: Collect bundles
+        run: |
+          mkdir -p out
+          cp target/release/bundle/deb/*.deb out/ || true
+          cp target/release/bundle/appimage/*.AppImage out/ || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wp-pond-gui-linux-x86_64
+          path: out/*
+          if-no-files-found: error
