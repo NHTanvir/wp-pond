@@ -93,6 +93,22 @@ pub trait Service: Send + Sync {
 }
 
 /// The three-service runtime for a single site.
+/// Every service a site can be running, as the id suffix and pid-file stem
+/// `build_service_specs` gives it.
+///
+/// One list, used by both sides. `stop` used to carry a second table of its own
+/// with Mailpit missing from it, so stopping a site left its mail catcher
+/// running and still reported success: on Windows the open `mailpit.db` then
+/// made `delete_site` fail, and on any platform the orphan kept the UI port
+/// that `allocate_ports` hands to the next new site.
+const SITE_SERVICES: &[(&str, &str)] = &[
+    ("nginx", "nginx"),
+    ("apache", "apache"),
+    ("php-cgi", "php"),
+    ("mariadb", "mariadb"),
+    ("mailpit", "mailpit"),
+];
+
 pub struct SiteRuntime {
     pub spec: SiteSpec,
 }
@@ -413,12 +429,7 @@ impl SiteRuntime {
     /// "Stop site" can reach services from the previous session instead of
     /// silently leaving them holding the site's ports.
     pub async fn stop(&self, sup: &wppond_supervisor::Supervisor) -> Result<(), ServiceError> {
-        for (id_kind, pid_kind) in [
-            ("nginx", "nginx"),
-            ("apache", "apache"),
-            ("php-cgi", "php"),
-            ("mariadb", "mariadb"),
-        ] {
+        for &(id_kind, pid_kind) in SITE_SERVICES {
             let id = wppond_supervisor::ServiceId(format!("site:{}/{}", self.spec.slug, id_kind));
             let _ = sup.stop(&id).await;
             wppond_supervisor::reap_stale(
@@ -1390,6 +1401,35 @@ mod tests {
         let specs = build_service_specs(&spec(), &bins_for_test());
         assert!(!specs.iter().any(|s| s.id.0.ends_with("/mailpit")));
         assert!(specs.iter().any(|s| s.id.0 == "site:demo/nginx"));
+    }
+
+    #[test]
+    fn every_service_a_site_starts_is_also_stopped() {
+        let mut bins = bins_for_test();
+        bins.mailpit = Some(PathBuf::from("/runtimes/mailpit/1.28.0/mailpit"));
+        let spec = spec();
+        let specs = build_service_specs(&spec, &bins);
+        // Mailpit is the one that was missing; assert it is really in this set,
+        // or the test would pass by checking nothing.
+        assert!(specs.iter().any(|s| s.id.0.ends_with("/mailpit")));
+
+        let prefix = format!("site:{}/", spec.slug);
+        for started in &specs {
+            let id_kind = started.id.0.strip_prefix(&prefix).expect("site-scoped id");
+            let pid_kind = started
+                .pid_file
+                .as_ref()
+                .expect("every site service has a pid file")
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert!(
+                SITE_SERVICES.contains(&(id_kind, pid_kind.as_str())),
+                "`{}` (pid file {pid_kind}.pid) is started but never swept by stop()",
+                started.id.0
+            );
+        }
     }
 
     fn bins_for_test() -> Binaries {
