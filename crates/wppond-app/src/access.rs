@@ -9,7 +9,7 @@
 //! that state inspectable, repairable, and reportable to the user.
 
 use serde::Serialize;
-use wppond_proto::HOSTS_BLOCK_BEGIN;
+use wppond_proto::{HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END};
 use wppond_router::Router;
 use wppond_store::Site;
 
@@ -65,13 +65,51 @@ fn hosts_has(domain: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(hosts_path()) else {
         return false;
     };
+    // Bounded by *both* markers. Stopping only at BEGIN made every line below
+    // the block count as managed, so a user's own `192.168.1.50 demo.test`
+    // further down the file read as ours: the loopback mapping was never
+    // written, the domain kept resolving to their staging VM, and "Fix site
+    // access" could not repair it however many times it was pressed.
+    // Bound to a local: returning the iterator expression directly would drop
+    // `text` while the borrow is still live.
+    let found = managed_block(&text).any(|l| maps_domain(l, domain));
+    found
+}
+
+/// The lines between the managed markers, and nothing outside them.
+fn managed_block<'a>(text: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     text.lines()
         .skip_while(|l| l.trim() != HOSTS_BLOCK_BEGIN)
-        .any(|l| {
-            l.split('#')
-                .next()
-                .is_some_and(|entry| entry.split_whitespace().any(|w| w == domain))
-        })
+        .take_while(|l| l.trim() != HOSTS_BLOCK_END)
+}
+
+/// A mapping for `domain` that WP Pond did not write, if the hosts file has one.
+///
+/// This is its own diagnosis because it is its own problem: the resolver
+/// answers from the first matching line, so an entry above the managed block
+/// wins over ours, and nothing WP Pond is allowed to do can change that. Only
+/// the user can remove it.
+fn hosts_conflict_outside_block(domain: &str) -> Option<String> {
+    let text = std::fs::read_to_string(hosts_path()).ok()?;
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == HOSTS_BLOCK_BEGIN {
+            inside = true;
+        } else if trimmed == HOSTS_BLOCK_END {
+            inside = false;
+        } else if !inside && maps_domain(line, domain) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Whether one hosts-file line maps `domain`, ignoring any trailing comment.
+fn maps_domain(line: &str, domain: &str) -> bool {
+    line.split('#')
+        .next()
+        .is_some_and(|entry| entry.split_whitespace().any(|w| w == domain))
 }
 
 /// Whether the OS resolves `domain` to loopback. This is the check that matches
@@ -121,6 +159,15 @@ pub async fn inspect(site: &Site) -> SiteAccess {
     } else if !a.resolves {
         a.messages.push(format!(
             "{} is in the hosts file but the system resolver has not picked it up yet",
+            site.domain
+        ));
+    }
+    // Named whether or not the managed entry is in place: with a conflicting
+    // line of their own the user sees whatever that line points at, and the
+    // diagnosis above would otherwise blame the resolver for it.
+    if let Some(line) = hosts_conflict_outside_block(&site.domain) {
+        a.messages.push(format!(
+            "the hosts file maps {} outside WP Pond's block (“{line}”) — that line is not              ours to change, and while it is above WP Pond's entries it is the one the              resolver answers from",
             site.domain
         ));
     }
@@ -432,16 +479,31 @@ mod tests {
                  127.0.0.1 outside.local # someone else\n\
                  {HOSTS_BLOCK_BEGIN}\n\
                  127.0.0.1 inside.local # site:3\n\
-                 # END wppond managed block\n"
+                 {HOSTS_BLOCK_END}\n\
+                 192.168.1.50 below.local\n"
             ),
         )
         .unwrap();
         std::env::set_var("WPPOND_HOSTS_PATH", &hosts);
 
         assert!(hosts_has("inside.local"));
-        // A line another tool wrote is not ours to claim as managed.
+        // A line another tool wrote is not ours to claim as managed, wherever
+        // in the file it sits: above the block, or below the END marker.
         assert!(!hosts_has("outside.local"));
+        assert!(!hosts_has("below.local"));
         assert!(!hosts_has("absent.local"));
+
+        // Both of those are reported as the user's own conflicting entries;
+        // ours is not.
+        assert_eq!(
+            hosts_conflict_outside_block("outside.local").as_deref(),
+            Some("127.0.0.1 outside.local # someone else")
+        );
+        assert_eq!(
+            hosts_conflict_outside_block("below.local").as_deref(),
+            Some("192.168.1.50 below.local")
+        );
+        assert_eq!(hosts_conflict_outside_block("inside.local"), None);
 
         std::env::remove_var("WPPOND_HOSTS_PATH");
         let _ = std::fs::remove_dir_all(&dir);
