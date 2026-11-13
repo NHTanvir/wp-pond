@@ -2,7 +2,7 @@
 //! these checks is rejected with `InvalidArgument` before a privileged syscall
 //! runs — there is no shell, and no untrusted string reaches a command line.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// RFC-1123-ish hostname: ASCII only, ≤253 chars, at least two labels.
 ///
@@ -64,14 +64,18 @@ pub fn validate_thumbprint(t: &str) -> Result<String, String> {
 }
 
 /// The cert path must canonicalize (resolving any symlink/junction) to a regular
-/// file under WP Pond's own app-data tree. This stops a caller from pointing the
-/// elevated `certutil -addstore ROOT` at an arbitrary file via a crafted link.
-pub fn validate_cert_file(p: &Path) -> Result<(), String> {
+/// file inside WP Pond's own data directory.
+///
+/// The canonical path is returned, and it is the one the privileged operation
+/// must use. Resolving the caller's argument a second time would re-open a name
+/// that a symlink can be repointed at between the check and the copy, which is
+/// all it takes to make an arbitrary file a machine-wide trust anchor.
+pub fn validate_cert_file(p: &Path) -> Result<PathBuf, String> {
     let canonical = under_wppond_data(p, "cert path")?;
     if !canonical.is_file() {
         return Err("cert path is not a regular file".into());
     }
-    Ok(())
+    Ok(canonical)
 }
 
 /// The web-server binary that may be granted privileged-port binding.
@@ -79,12 +83,12 @@ pub fn validate_cert_file(p: &Path) -> Result<(), String> {
 /// It must be one of the bundled servers, sitting inside WP Pond's own
 /// `runtimes/` cache. Without the second half of that check, a crafted symlink
 /// could aim the elevated `setcap` at any binary on the system.
-pub fn validate_server_exe(p: &Path) -> Result<(), String> {
+pub fn validate_server_exe(p: &Path) -> Result<PathBuf, String> {
     let canonical = under_wppond_data(p, "server path")?;
     if !canonical.is_file() {
         return Err("server path is not a regular file".into());
     }
-    if !has_component(&canonical, "runtimes") {
+    if !canonical.starts_with(wppond_data_dir()?.join("runtimes")) {
         return Err("server path is not under the WP Pond runtimes cache".into());
     }
     let stem = canonical
@@ -94,26 +98,101 @@ pub fn validate_server_exe(p: &Path) -> Result<(), String> {
     if !matches!(stem.as_str(), "nginx" | "httpd" | "apache2") {
         return Err(format!("{stem} is not a bundled web server"));
     }
-    Ok(())
-}
-
-/// Canonicalize `p` and require it to live under WP Pond's data tree.
-///
-/// `ProjectDirs::from("io","codexpert","wppond")` roots everything under a
-/// literal `wppond` directory on every platform (Windows adds a `codexpert`
-/// parent; XDG does not), so that component — not the Windows-only pair — is
-/// what the check can rely on.
-fn under_wppond_data(p: &Path, what: &str) -> Result<std::path::PathBuf, String> {
-    let canonical = std::fs::canonicalize(p).map_err(|e| format!("{what}: {e}"))?;
-    if !has_component(&canonical, "wppond") {
-        return Err(format!("{what} is not under the WP Pond data directory"));
-    }
     Ok(canonical)
 }
 
-fn has_component(p: &Path, want: &str) -> bool {
-    p.components()
-        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(want))
+/// WP Pond's data directory, as the *invoking* user's account resolves it.
+///
+/// The helper runs elevated, so it cannot ask its own environment: under
+/// `pkexec` or `sudo` `$HOME` is root's, and `ProjectDirs` would answer
+/// `/root/.local/share/wppond` — a directory the app never writes to. The
+/// invoking account is recovered from what the launcher leaves behind
+/// (`PKEXEC_UID`, `SUDO_UID`) and its home is read from the password database.
+fn wppond_data_dir() -> Result<PathBuf, String> {
+    // An explicit root wins, which is also how tests point this at a fixture.
+    if let Some(dir) = std::env::var_os("WPPOND_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let invoking_home = ["PKEXEC_UID", "SUDO_UID"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .filter_map(|v| v.trim().parse::<u32>().ok())
+            .find_map(home_of_uid);
+        match invoking_home {
+            // Launched by a user through pkexec/sudo: that account's XDG data
+            // directory, not this process's.
+            Some(home) => Ok(home.join(".local/share/wppond")),
+            // Already root, or launched some other way: the environment is the
+            // only thing left to go on.
+            None => {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+                    return Ok(PathBuf::from(xdg).join("wppond"));
+                }
+                let home = std::env::var_os("HOME")
+                    .ok_or_else(|| "no HOME to resolve the data directory from".to_string())?;
+                Ok(PathBuf::from(home).join(".local/share/wppond"))
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `ProjectDirs` roots data at %APPDATA%\codexpert\wppond. With
+        // over-the-shoulder consent the helper runs as a different account, so
+        // the user's own APPDATA is passed in rather than read from here.
+        let appdata = std::env::var_os("APPDATA")
+            .ok_or_else(|| "no APPDATA to resolve the data directory from".to_string())?;
+        Ok(PathBuf::from(appdata).join("codexpert").join("wppond"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "no HOME to resolve the data directory from".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library/Application Support")
+            .join("io.codexpert.wppond"))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn home_of_uid(uid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // getpwuid reads the password database, so this works for a user whose home
+    // is not under /home and for a system account alike.
+    unsafe {
+        let pw = libc::getpwuid(uid as libc::uid_t);
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let bytes = std::ffi::CStr::from_ptr((*pw).pw_dir).to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+}
+
+/// Canonicalize `p` and require it to be *contained* in WP Pond's data tree.
+///
+/// The old check only asked whether some component was literally named
+/// `wppond`, which `mkdir -p /tmp/wppond` satisfies without any privilege — and
+/// `/tmp/wppond/evil.crt` was then installed as a machine-wide trust anchor. A
+/// component name is not a containment test; a prefix of the canonicalized root
+/// is.
+fn under_wppond_data(p: &Path, what: &str) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(p).map_err(|e| format!("{what}: {e}"))?;
+    let root = wppond_data_dir()?;
+    // The root is canonicalized too: without it, a data directory reached
+    // through a symlinked home would never match its own contents.
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    if !canonical.starts_with(&root) {
+        return Err(format!(
+            "{what} is not inside the WP Pond data directory ({})",
+            root.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -149,21 +228,39 @@ mod tests {
         assert!(validate_loopback_ip("not-an-ip").is_err());
     }
 
+    /// `WPPOND_DATA_DIR` is process-global, so the tests that set it take turns.
+    fn data_dir_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("wppond-validate-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn a_bundled_server_binary_is_accepted_but_a_system_one_is_not() {
-        let dir = std::env::temp_dir()
-            .join(format!("wppond-validate-{}", std::process::id()))
-            .join("wppond")
-            .join("runtimes")
-            .join("nginx")
-            .join("1.30.4");
+        let _g = data_dir_lock();
+        let base = fixture("exe");
+        let data = base.join("data");
+        let dir = data.join("runtimes").join("nginx").join("1.30.4");
         std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("WPPOND_DATA_DIR", &data);
+
         let exe = dir.join("nginx");
         std::fs::write(&exe, b"binary").unwrap();
-        assert!(validate_server_exe(&exe).is_ok());
+        // The canonical path comes back, and that is what gets the capability.
+        assert_eq!(
+            validate_server_exe(&exe).unwrap(),
+            std::fs::canonicalize(&exe).unwrap()
+        );
 
         // Right name, wrong tree: nothing outside WP Pond's cache is grantable.
-        let outside = std::env::temp_dir().join(format!("nginx-{}", std::process::id()));
+        let outside = base.join("nginx");
         std::fs::write(&outside, b"binary").unwrap();
         assert!(validate_server_exe(&outside).is_err());
 
@@ -172,10 +269,55 @@ mod tests {
         std::fs::write(&other, b"binary").unwrap();
         assert!(validate_server_exe(&other).is_err());
 
-        let _ = std::fs::remove_file(&outside);
-        let _ = std::fs::remove_dir_all(
-            std::env::temp_dir().join(format!("wppond-validate-{}", std::process::id())),
+        // Inside the data directory but not in the runtimes cache.
+        let loose = data.join("nginx");
+        std::fs::write(&loose, b"binary").unwrap();
+        assert!(validate_server_exe(&loose).is_err());
+
+        std::env::remove_var("WPPOND_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_directory_merely_named_wppond_is_not_the_data_directory() {
+        let _g = data_dir_lock();
+        let base = fixture("cert");
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::env::set_var("WPPOND_DATA_DIR", &data);
+
+        // What any unprivileged account can create: `mkdir -p /tmp/wppond`.
+        // It used to satisfy every check and became a machine-wide trust anchor.
+        let planted = base.join("wppond");
+        std::fs::create_dir_all(&planted).unwrap();
+        let evil = planted.join("evil.crt");
+        std::fs::write(&evil, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        assert!(
+            validate_cert_file(&evil).is_err(),
+            "a path outside the data directory must be refused however it is named"
         );
+
+        // The CA this app actually writes.
+        let ca_dir = data.join("ca");
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        let ca = ca_dir.join("rootCA.crt");
+        std::fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        assert_eq!(
+            validate_cert_file(&ca).unwrap(),
+            std::fs::canonicalize(&ca).unwrap()
+        );
+
+        // A symlink inside the tree pointing out of it resolves to its target,
+        // and the target is what is checked.
+        #[cfg(unix)]
+        {
+            let link = ca_dir.join("link.crt");
+            std::os::unix::fs::symlink(&evil, &link).unwrap();
+            assert!(validate_cert_file(&link).is_err());
+        }
+
+        std::env::remove_var("WPPOND_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
