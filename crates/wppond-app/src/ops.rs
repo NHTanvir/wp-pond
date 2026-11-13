@@ -604,6 +604,18 @@ pub const MAILPIT_VERSION: &str = "1.28.0";
 pub async fn open_mailpit(state: &AppState, id: i64) -> CmdResult<String> {
     let site = repo::sites::get_site(&state.db, id)?
         .ok_or_else(|| CmdError::NotFound(format!("site {id}")))?;
+    // Mailpit has published no 32-bit Windows build since 1.2.1, and that
+    // release predates the flags this app passes it (`--db-file`, no
+    // `--database`, no version-check switch), so there is nothing to offer a
+    // win32 host. Say that here: every other part of the site works, and the
+    // alternative is a manifest lookup failure the user cannot act on.
+    if wppond_runtime::Platform::current() == wppond_runtime::Platform::WindowsX86 {
+        return Err(CmdError::Validation(
+            "mail capture is not available on 32-bit Windows: Mailpit publishes no 32-bit \
+             build. The site itself runs normally; mail WordPress sends is not captured."
+                .into(),
+        ));
+    }
     // Downloaded on demand, before the site is inspected: whether Mailpit is
     // installed decides both whether the service can run and what php.ini says
     // about where mail goes.
