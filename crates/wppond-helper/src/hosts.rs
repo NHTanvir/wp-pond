@@ -49,7 +49,28 @@ pub fn remove(site_id: &str) -> HelperResponse {
 
 fn edit(mutate: impl FnOnce(&mut Vec<Entry>), action: &str) -> HelperResponse {
     let path = hosts_path();
-    let original = std::fs::read_to_string(&path).unwrap_or_default();
+    let original = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        // No hosts file at all is the one case where "empty" is the truth, and
+        // writing one is the right answer.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // Anything else must stop here. `unwrap_or_default()` turned a file
+        // that exists but cannot be decoded — one byte of a legacy code page in
+        // a comment, a Latin-1 line carried in from an imported ad-block list —
+        // into an empty string, and the rename below then replaced the entire
+        // system hosts file with the managed block alone. `127.0.0.1 localhost`
+        // and every other mapping on the machine went with it, written away by
+        // a root process that reported success.
+        Err(e) => {
+            return err(
+                action,
+                format!(
+                    "{} exists but could not be read ({e}); nothing was changed",
+                    path.display()
+                ),
+            )
+        }
+    };
     let (outside, mut entries) = split(&original);
     mutate(&mut entries);
     let rebuilt = rebuild(&outside, &entries);
@@ -229,6 +250,30 @@ mod tests {
     /// the hosts file. This used to stop at validation with "hostname must end
     /// in .local" — after the site had already been made — leaving a site that
     /// existed and could not be resolved.
+    #[test]
+    fn an_unreadable_hosts_file_is_left_alone() {
+        let _g = hosts_env_lock();
+        let dir = std::env::temp_dir().join(format!("wppond-hosts-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        // A comment byte that is not valid UTF-8, ahead of real mappings.
+        let contents: &[u8] = b"# caf\xe9 comment\n127.0.0.1 localhost\n10.0.0.5 nas\n";
+        std::fs::write(&hosts, contents).unwrap();
+        std::env::set_var("WPPOND_HOSTS_PATH", &hosts);
+
+        let resp = add("site-1", &["demo.local".to_string()], "127.0.0.1");
+        std::env::remove_var("WPPOND_HOSTS_PATH");
+
+        assert!(
+            matches!(resp, HelperResponse::Error { .. }),
+            "an undecodable hosts file must be refused, not treated as empty: {resp:?}"
+        );
+        // The machine's own mappings are still there, byte for byte.
+        assert_eq!(std::fs::read(&hosts).unwrap(), contents);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_site_on_any_extension_reaches_the_hosts_file() {
         let _guard = hosts_env_lock();
