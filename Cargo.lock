@@ -5523,6 +5523,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "windows 0.62.2",
  "wppond-core",
  "wppond-proto",
  "wppond-provision",
@@ -5573,6 +5574,7 @@ dependencies = [
  "embed-manifest",
  "libc",
  "serde_json",
+ "windows 0.62.2",
  "wppond-proto",
 ]
 
