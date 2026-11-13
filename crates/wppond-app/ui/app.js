@@ -1044,11 +1044,16 @@ $('ctxDelete').addEventListener('click', async () => {
   const ok = await confirmDialog('Delete site', 'Permanently delete “' + sel.name + '” and all of its files? This cannot be undone.', 'Delete', true);
   if (!ok) return;
   try {
-    await call('delete_site', { id: sel.id });
+    const warnings = await call('delete_site', { id: sel.id });
     sites = sites.filter((s) => s.id !== sel.id);
     sel = sites[0] || null;
     renderList(); renderDetail();
-    toast('Site deleted', 'ok');
+    // The site is gone either way. These describe the sites that remain: if
+    // regenerating the front proxy failed, their routes went with it, and the
+    // message is the one that names the fix. Held longer than an ordinary
+    // toast, since it is the only place it is said.
+    if (Array.isArray(warnings) && warnings.length) toast(warnings[0], 'warn', 8000);
+    else toast('Site deleted', 'ok');
   } catch (_) {}
 });
 
