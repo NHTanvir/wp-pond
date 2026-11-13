@@ -157,12 +157,44 @@ fn invalid(action: &str, message: String) -> HelperResponse {
     }
 }
 
-/// TODO(plan §7): on Windows, replace with a real token check via
-/// `GetTokenInformation(TokenElevation)` (windows-rs). The embedded
-/// `requireAdministrator` manifest already forces elevation at launch.
+/// On Windows, ask the process token rather than trusting the launch.
+///
+/// The `requireAdministrator` manifest is embedded in release builds only, and
+/// a manifest is in any case a request to the launcher, not a guarantee: a
+/// debug build, or a build launched with anything other than the `runas` verb,
+/// runs at medium integrity. Without this check such a helper half-works — it
+/// reports success for a hosts rewrite that silently failed with EACCES.
 #[cfg(windows)]
 fn assert_elevated() -> Result<(), HelperErrorCode> {
-    Ok(())
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let elevated = unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return Err(HelperErrorCode::NotElevated);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let queried = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        queried && elevation.TokenIsElevated != 0
+    };
+    if elevated {
+        Ok(())
+    } else {
+        Err(HelperErrorCode::NotElevated)
+    }
 }
 
 /// On Unix there is no launch-time manifest to force elevation, so the check is
