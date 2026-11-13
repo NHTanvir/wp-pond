@@ -251,8 +251,10 @@ async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
             println!("{} is {}", site.name, site.status);
         }
         Cmd::Delete { name } => {
-            ops::delete_site(state, id_of(state, &name)?).await?;
+            let warnings = ops::delete_site(state, id_of(state, &name)?).await?;
             println!("deleted {name}");
+            // The site is gone either way; these are about the sites that remain.
+            report_warnings(&warnings);
         }
         Cmd::Php { name, version } => {
             let site = ops::change_php_version(state, id_of(state, &name)?, &version).await?;
