@@ -38,5 +38,18 @@ open = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# ShellExecuteExW ("runas") is the only launch that raises the UAC prompt, and
+# it lives in shell32 with a registry type in its parameter struct — hence
+# Win32_System_Registry, which the binding requires to compile at all.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [build-dependencies]
 tauri-build = { workspace = true }

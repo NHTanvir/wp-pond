@@ -1,8 +1,11 @@
 //! Reaching the privileged helper: finding the binary, and getting it run with
 //! the privileges its actions need.
 //!
-//! On Windows the helper carries a `requireAdministrator` manifest, so simply
-//! launching it raises the UAC prompt. Nothing on Unix does that for us — a
+//! On Windows a plain spawn does not elevate: `CreateProcess` refuses an image
+//! carrying a `requireAdministrator` manifest with ERROR_ELEVATION_REQUIRED and
+//! shows no prompt at all, so the launch goes through `ShellExecuteExW` with the
+//! `runas` verb, which is the one call that asks for consent. Nothing on Unix
+//! raises a prompt for us either — a
 //! plain spawn runs as the user and every write to `/etc/hosts` fails with
 //! EACCES — so the launch goes through `pkexec` (which prompts through the
 //! desktop's polkit agent) or passwordless `sudo`, and when neither exists the
@@ -40,9 +43,13 @@ fn fail(message: impl Into<String>, manual: Option<String>) -> ElevateError {
 /// How privileged actions are raised on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elevator {
-    /// The process is already root (or Windows, where the helper's manifest
-    /// raises the UAC prompt on launch).
+    /// The process is already root, or already holds an elevated Windows token:
+    /// the helper can simply be spawned.
     Direct,
+    /// Windows, not yet elevated: `ShellExecuteExW` with the `runas` verb. It
+    /// is the only launch that raises the UAC consent prompt, and it cannot
+    /// redirect stdout, so the reply comes back through a response file.
+    RunAs,
     /// polkit's `pkexec`, which prompts through the desktop's auth agent.
     PkExec,
     /// `sudo`, usable only when it needs no password (no TTY exists here).
@@ -59,7 +66,11 @@ pub fn elevator() -> Elevator {
 
 #[cfg(windows)]
 fn detect_elevator() -> Elevator {
-    Elevator::Direct
+    if win::is_elevated() {
+        Elevator::Direct
+    } else {
+        Elevator::RunAs
+    }
 }
 
 #[cfg(unix)]
@@ -164,6 +175,10 @@ pub async fn run(args: &[String]) -> Result<HelperResponse, ElevateError> {
 
     let (program, argv): (PathBuf, Vec<String>) = match elevator() {
         Elevator::Direct => (exe.clone(), args.to_vec()),
+        #[cfg(windows)]
+        Elevator::RunAs => return win::run_elevated(&exe, args, &manual).await,
+        #[cfg(not(windows))]
+        Elevator::RunAs => unreachable!("RunAs is only ever detected on Windows"),
         Elevator::PkExec => {
             let mut v = vec![exe.display().to_string()];
             v.extend(args.iter().cloned());
@@ -229,6 +244,204 @@ pub async fn run(args: &[String]) -> Result<HelperResponse, ElevateError> {
     }
 }
 
+/// Quote one argument so `CommandLineToArgvW` parses it back unchanged.
+///
+/// `ShellExecuteExW` takes the arguments as one string, not a vector, so the
+/// quoting the process spawner normally does has to happen here — a site
+/// directory with a space in it would otherwise arrive as two arguments.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut pending_backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => {
+                pending_backslashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                // A quote needs 2n+1 backslashes before it: the n already
+                // emitted are doubled, and one more escapes the quote itself.
+                for _ in 0..=pending_backslashes {
+                    out.push('\\');
+                }
+                out.push('"');
+                pending_backslashes = 0;
+            }
+            _ => {
+                pending_backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    // Trailing backslashes would escape the closing quote, so double them.
+    for _ in 0..pending_backslashes {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// The Windows elevation path.
+#[cfg(windows)]
+mod win {
+    use std::path::Path;
+
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+    };
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use wppond_proto::HelperResponse;
+
+    use super::{fail, quote_win_arg, ElevateError};
+
+    /// How long to wait for the elevated helper. The actions are a hosts-file
+    /// rewrite or a trust-store call, all of them quick; the long pole is the
+    /// user answering the prompt, which Windows itself gives up on.
+    const WAIT_MS: u32 = 180_000;
+
+    /// Whether this process already holds an elevated token.
+    ///
+    /// Without this an already-elevated app would prompt again for every
+    /// action, and `Elevator::Direct` would be chosen on a medium-integrity
+    /// process where a plain spawn cannot work.
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut returned = 0u32;
+            let queried = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            queried && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// Launch the helper elevated, wait for it, and read its reply.
+    pub async fn run_elevated(
+        exe: &Path,
+        args: &[String],
+        manual: &str,
+    ) -> Result<HelperResponse, ElevateError> {
+        let failed = |m: String| fail(m, Some(manual.to_string()));
+        // A directory created fresh for this one call: the elevated helper
+        // writes its reply where no other process on the machine can have
+        // pre-created or swapped the path, which a fixed name in %TEMP% could
+        // not promise.
+        let dir = std::env::temp_dir().join(format!(
+            "wppond-helper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir(&dir)
+            .map_err(|e| failed(format!("could not prepare a response file: {e}")))?;
+        let out = dir.join("response.json");
+
+        let mut argv = args.to_vec();
+        // The helper already takes `--out` for exactly this: the runas verb
+        // cannot redirect stdout, so the JSON cannot come back on a pipe.
+        argv.push("--out".into());
+        argv.push(out.display().to_string());
+        let params = argv
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let program = exe.to_path_buf();
+        let launched =
+            tokio::task::spawn_blocking(move || shell_execute_runas(&program, &params)).await;
+
+        let result = match launched {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if e.code() == ERROR_CANCELLED.to_hresult() => {
+                Err(failed("the administrator prompt was dismissed".into()))
+            }
+            Ok(Err(e)) => Err(failed(format!(
+                "could not launch the helper with administrator rights: {e}"
+            ))),
+            Err(e) => Err(failed(format!("the elevation task did not finish: {e}"))),
+        };
+
+        let reply = std::fs::read_to_string(&out).ok();
+        // Both the file and its directory go, however this turned out: a
+        // response left behind would accumulate under %TEMP% for every action.
+        let _ = std::fs::remove_dir_all(&dir);
+        result?;
+
+        let parsed = reply.as_deref().and_then(|t| {
+            t.lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .and_then(|l| serde_json::from_str::<HelperResponse>(l).ok())
+        });
+        parsed.ok_or_else(|| {
+            failed("the helper ran with administrator rights but wrote no usable response".into())
+        })
+    }
+
+    /// Blocking: launch `exe` with the `runas` verb and wait for it to exit.
+    fn shell_execute_runas(exe: &Path, params: &str) -> Result<(), windows::core::Error> {
+        let file = HSTRING::from(exe.as_os_str());
+        let verb = HSTRING::from("runas");
+        let params = HSTRING::from(params);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            // NOCLOSEPROCESS is what makes `hProcess` usable: without a handle
+            // to wait on, the response file would be read before the helper has
+            // written it. NOASYNC keeps the shell from returning early.
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            // The helper is a console program; hiding its window keeps a black
+            // box from flashing up behind the consent prompt.
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut info)?;
+            // The handle is copied out before anything is done with it:
+            // `SHELLEXECUTEINFOW` is `packed(1)` on 32-bit Windows, where a
+            // reference to one of its fields does not compile at all.
+            let process = info.hProcess;
+            if !process.is_invalid() {
+                let waited = WaitForSingleObject(process, WAIT_MS);
+                let _ = CloseHandle(process);
+                if waited != WAIT_OBJECT_0 {
+                    return Err(windows::core::Error::from(
+                        windows::Win32::Foundation::ERROR_TIMEOUT,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Run an action and reduce it to `Ok(changed)` / `Err(reason)`.
 pub async fn run_ok(args: &[String]) -> Result<bool, ElevateError> {
     match run(args).await? {
@@ -259,6 +472,25 @@ mod tests {
         if !cfg!(windows) {
             assert!(cmd.starts_with("sudo "));
         }
+    }
+
+    #[test]
+    fn arguments_survive_shell_execute_quoting() {
+        // ShellExecuteExW takes one string, so a path with a space has to come
+        // out of CommandLineToArgvW as one argument again.
+        assert_eq!(quote_win_arg("add-hosts-entry"), "add-hosts-entry");
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\WP Pond\ca.crt"),
+            "\"C:\\Program Files\\WP Pond\\ca.crt\""
+        );
+        // A trailing backslash must not escape the closing quote.
+        assert_eq!(
+            quote_win_arg(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
+        // A quote inside needs 2n+1 backslashes before it.
+        assert_eq!(quote_win_arg(r#"a "b" c"#), r#""a \"b\" c""#);
+        assert_eq!(quote_win_arg(""), "\"\"");
     }
 
     #[test]
