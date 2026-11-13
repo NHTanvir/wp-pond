@@ -629,21 +629,27 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
         "x64"
     };
 
-    let url = if major >= 8 {
-        // static-php-cli publishes 64-bit Windows builds only.
-        if platform == Platform::WindowsX86 {
-            return None;
-        }
+    let url = if major >= 8 && platform == Platform::WindowsX64 {
+        // A single relocatable binary with every extension compiled in, which
+        // is the better artifact where it exists — but static-php-cli publishes
+        // it for 64-bit Windows only. That is a limit of that CDN, not of PHP:
+        // php.net ships `Win32-*-x86` archives for the whole 8.x line, and
+        // 32-bit falls through to them below.
         format!(
             "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
         )
     } else {
-        // Official PHP Windows NTS x64 archive; VC string varies by major.minor.
+        // Official PHP Windows NTS archive. The toolchain token is part of the
+        // file name and changes per branch, so it is tabulated rather than
+        // derived: php.net built everything from 7.4 to 8.3 with VS16 and moved
+        // to VS17 at 8.4, which is also the right default for a newer branch.
         let vc = match (major, minor) {
-            (7, 4) => "vs16",
-            (7, 2) | (7, 3) => "VC15",
-            (7, _) => "VC14", // 7.0, 7.1
-            _ => "VC11",      // 5.x
+            (5, _) => "VC11",
+            (7, 0 | 1) => "VC14",
+            (7, 2 | 3) => "VC15",
+            (7, _) => "vs16", // 7.4
+            (8, 0..=3) => "vs16",
+            _ => "vs17", // 8.4 and later
         };
         format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-{arch}.zip")
     };
@@ -1090,6 +1096,48 @@ mod tests {
         // 32-bit Windows has its own package name, and only for old releases.
         let x86 = dynamic_spec(Tool::MySql, "5.7.44", Platform::WindowsX86).expect("x86 spec");
         assert!(x86.url.ends_with("mysql-5.7.44-win32.zip"), "{}", x86.url);
+    }
+
+    #[test]
+    fn php_8_resolves_on_32_bit_windows() {
+        // Whatever the picker lists must resolve to a download, and the picker
+        // scrapes php.net's archive index, which carries x86 for all of 8.x.
+        let x86 = dynamic_spec(Tool::Php, "8.3.30", Platform::WindowsX86).expect("x86 spec");
+        assert_eq!(
+            x86.url,
+            "https://windows.php.net/downloads/releases/archives/php-8.3.30-nts-Win32-vs16-x86.zip"
+        );
+        // 8.4 is where php.net moved to the VS17 toolchain.
+        let newer = dynamic_spec(Tool::Php, "8.5.5", Platform::WindowsX86).expect("x86 spec");
+        assert!(
+            newer.url.ends_with("php-8.5.5-nts-Win32-vs17-x86.zip"),
+            "{}",
+            newer.url
+        );
+        let older = dynamic_spec(Tool::Php, "8.0.30", Platform::WindowsX86).expect("x86 spec");
+        assert!(
+            older.url.ends_with("php-8.0.30-nts-Win32-vs16-x86.zip"),
+            "{}",
+            older.url
+        );
+
+        // 64-bit keeps the static build, which is the better artifact there.
+        let x64 = dynamic_spec(Tool::Php, "8.3.30", Platform::WindowsX64).expect("x64 spec");
+        assert!(x64.url.contains("static-php"), "{}", x64.url);
+
+        // The 7.x and 5.x tokens are unchanged.
+        let seven = dynamic_spec(Tool::Php, "7.4.33", Platform::WindowsX86).expect("x86 spec");
+        assert!(
+            seven.url.ends_with("php-7.4.33-nts-Win32-vs16-x86.zip"),
+            "{}",
+            seven.url
+        );
+        let five = dynamic_spec(Tool::Php, "5.6.40", Platform::WindowsX86).expect("x86 spec");
+        assert!(
+            five.url.ends_with("php-5.6.40-nts-Win32-VC11-x86.zip"),
+            "{}",
+            five.url
+        );
     }
 
     #[test]
