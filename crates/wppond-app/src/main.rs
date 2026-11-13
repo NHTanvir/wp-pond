@@ -58,7 +58,10 @@ async fn stop_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<S
 }
 
 #[tauri::command]
-async fn delete_site(state: tauri::State<'_, AppStateHandle>, id: i64) -> Result<(), CmdError> {
+async fn delete_site(
+    state: tauri::State<'_, AppStateHandle>,
+    id: i64,
+) -> Result<Vec<String>, CmdError> {
     let s = state.inner().clone();
     ops::delete_site(&s, id).await
 }
