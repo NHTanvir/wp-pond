@@ -44,6 +44,18 @@ const MARIADB_NEWEST_WIN32: (u32, u32, u32) = (10, 1, 48);
 /// Newest MySQL with a 32-bit Windows package, for the same reason.
 const MYSQL_NEWEST_WIN32: (u32, u32, u32) = (5, 7, 44);
 
+/// Oldest MariaDB WordPress will run on.
+///
+/// This is the floor that applies on 32-bit Windows: the win32 packages stop at
+/// 10.1.48, below the 64-bit artifact floor, so that bound cannot be reused
+/// there — but the archive reaches back to the 5.x series, which downloads and
+/// starts and is then refused by the WordPress installer.
+const MARIADB_OLDEST_WP: (u32, u32, u32) = (10, 0, 0);
+
+/// Oldest MySQL WordPress will run on. 5.5.5 is where the utf8mb4 collation
+/// WordPress requires appears, so 5.5.0-5.5.4 are not enough.
+const MYSQL_OLDEST_WP: (u32, u32, u32) = (5, 5, 5);
+
 /// The MariaDB series from which upstream's Linux tarballs need a newer glibc.
 ///
 /// Measured, not assumed, by reading the `mariadbd` in each series' tarball:
@@ -145,7 +157,13 @@ pub fn mariadb_versions(
     })
     .map(|mut v| {
         if platform == Platform::WindowsX86 {
-            v.retain(|s| parse_semver(s) <= MARIADB_NEWEST_WIN32);
+            // Both bounds here, not just the ceiling: a version below
+            // WordPress's minimum installs and starts and then leaves the user
+            // with a site the installer refuses, which the picker never said.
+            v.retain(|s| {
+                let ver = parse_semver(s);
+                ver >= MARIADB_OLDEST_WP && ver <= MARIADB_NEWEST_WIN32
+            });
         } else {
             // The archive goes back to series with no usable binary artifact.
             v.retain(|s| {
@@ -174,7 +192,10 @@ pub fn mysql_versions(
     })
     .map(|mut v| {
         if platform == Platform::WindowsX86 {
-            v.retain(|s| parse_semver(s) <= MYSQL_NEWEST_WIN32);
+            v.retain(|s| {
+                let ver = parse_semver(s);
+                ver >= MYSQL_OLDEST_WP && ver <= MYSQL_NEWEST_WIN32
+            });
         } else {
             v.retain(|s| {
                 let (maj, min, _) = parse_semver(s);
@@ -429,6 +450,43 @@ pub fn php_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win32_database_lists_are_bounded_at_both_ends() {
+        // The win32 range WordPress accepts, and what sits just outside it.
+        for (v, keep) in [
+            ("5.5.68", false),
+            ("10.0.38", true),
+            ("10.1.48", true),
+            ("10.2.44", false),
+        ] {
+            let ver = parse_semver(v);
+            assert_eq!(
+                ver >= MARIADB_OLDEST_WP && ver <= MARIADB_NEWEST_WIN32,
+                keep,
+                "mariadb {v}"
+            );
+        }
+        for (v, keep) in [
+            ("5.0.96", false),
+            ("5.1.73", false),
+            ("5.5.4", false),
+            ("5.5.5", true),
+            ("5.7.44", true),
+            ("8.0.43", false),
+        ] {
+            let ver = parse_semver(v);
+            assert_eq!(
+                ver >= MYSQL_OLDEST_WP && ver <= MYSQL_NEWEST_WIN32,
+                keep,
+                "mysql {v}"
+            );
+        }
+        // Both win32 ranges have to be non-empty, or 32-bit has no database at
+        // all: the ceiling must stay above WordPress's floor.
+        assert!(MARIADB_NEWEST_WIN32 > MARIADB_OLDEST_WP);
+        assert!(MYSQL_NEWEST_WIN32 > MYSQL_OLDEST_WP);
+    }
 
     #[test]
     fn scrapes_linux_release_filenames() {
