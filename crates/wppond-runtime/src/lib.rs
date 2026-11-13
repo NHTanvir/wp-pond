@@ -192,6 +192,25 @@ impl Manifest {
                 exe_rel: exe_rel.to_string(),
                 license_files: Vec::new(),
             };
+        // 32-bit Windows carries only the rows whose artifact is genuinely
+        // width-neutral: nginx publishes a single 32-bit build that runs on
+        // both widths, and the WP-CLI phar and the Adminer script are PHP, not
+        // machine code. The database servers are not width-neutral and their
+        // win32 packages stop at an older release, so they stay with the
+        // `dynamic_*_spec` paths that know those ceilings.
+        let w86 =
+            |tool, version: &str, url: &str, kind, strip: Option<&str>, exe_rel: &str| ToolSpec {
+                tool,
+                version: version.to_string(),
+                platform: Platform::WindowsX86,
+                url: url.to_string(),
+                sha256: String::new(),
+                size: None,
+                kind,
+                strip_prefix: strip.map(str::to_string),
+                exe_rel: exe_rel.to_string(),
+                license_files: Vec::new(),
+            };
         Manifest {
             specs: vec![
                 // PHP 8.5 (latest stable)
@@ -310,6 +329,31 @@ impl Manifest {
                 ),
                 // Adminer — single-file DB admin PHP script.
                 spec(
+                    Tool::Adminer,
+                    "5.4.2",
+                    "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php",
+                    ArchiveKind::RawPhp,
+                    None,
+                    "adminer.php",
+                ),
+                // ---- Windows x86 (32-bit) ----
+                w86(
+                    Tool::Nginx,
+                    "1.30.2",
+                    "https://nginx.org/download/nginx-1.30.2.zip",
+                    ArchiveKind::Zip,
+                    Some("nginx-1.30.2/"),
+                    "nginx.exe",
+                ),
+                w86(
+                    Tool::WpCli,
+                    "2.12.0",
+                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    ArchiveKind::RawPhar,
+                    None,
+                    "wp-cli.phar",
+                ),
+                w86(
                     Tool::Adminer,
                     "5.4.2",
                     "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php",
@@ -966,6 +1010,33 @@ mod tests {
             .find(Tool::Nginx, "1.30.2", Platform::WindowsX64)
             .is_some());
         assert!(m.find(Tool::Php, "9.9.9", Platform::WindowsX64).is_none());
+    }
+
+    #[test]
+    fn win32_resolves_every_width_neutral_runtime() {
+        let m = Manifest::embedded();
+        // Without these a 32-bit host can install nothing at all: site
+        // creation acquires nginx and WP-CLI before it touches the database.
+        for (tool, ver) in [
+            (Tool::Nginx, "1.30.2"),
+            (Tool::WpCli, "2.12.0"),
+            (Tool::Adminer, "5.4.2"),
+        ] {
+            let x86 = m
+                .find(tool, ver, Platform::WindowsX86)
+                .unwrap_or_else(|| panic!("no WindowsX86 row for {tool:?} {ver}"));
+            let x64 = m.find(tool, ver, Platform::WindowsX64).unwrap();
+            // The same upstream artifact, so the two rows must not drift apart.
+            assert_eq!(x86.url, x64.url);
+            assert_eq!(x86.exe_rel, x64.exe_rel);
+            assert_eq!(x86.strip_prefix, x64.strip_prefix);
+        }
+        // The database rows are width-dependent and must not be answered from
+        // the x64 manifest: those come from `dynamic_*_spec`, which knows the
+        // win32 package names and where upstream stopped publishing them.
+        assert!(m
+            .find(Tool::MariaDb, "11.8.8", Platform::WindowsX86)
+            .is_none());
     }
 
     #[test]
