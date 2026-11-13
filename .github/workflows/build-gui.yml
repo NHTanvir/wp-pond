@@ -16,6 +16,12 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    # Signing stays inert until these exist, so a fork or an unconfigured repo
+    # still produces working unsigned bundles.
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,10 +73,31 @@ jobs:
             if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
           done
 
+      # Signing does not clear SmartScreen by itself: since 2024 OV and EV
+      # build reputation the same way, over download volume. What it changes
+      # is the dialog — a named publisher and a one-click "Run anyway" instead
+      # of "Unknown publisher" — and reputation only accrues if every release
+      # is signed with the same certificate and timestamped.
+      - name: Install the signing CLI
+        if: env.AZURE_CLIENT_ID != ''
+        run: cargo install trusted-signing-cli --version "^0.5" --locked
+
       # NSIS only: WiX/MSI has no usable 32-bit story, and an installer is what
       # a non-developer actually wants. installMode is currentUser and the
       # WebView2 bootstrapper is already set in tauri.conf.json.
-      - name: Build GUI bundle
+      #
+      # signCommand runs during bundling, so the app binary, the helper
+      # sidecar and the installer are all signed — not just the outer .exe.
+      - name: Build GUI bundle (signed)
+        if: env.AZURE_CLIENT_ID != ''
+        working-directory: crates/wppond-app
+        shell: bash
+        run: |
+          cargo tauri build --target ${{ matrix.target }} --bundles nsis \
+            --config "{\"bundle\":{\"windows\":{\"signCommand\":\"trusted-signing-cli -e ${{ vars.AZURE_ENDPOINT }} -a ${{ vars.AZURE_CODE_SIGNING_NAME }} -c ${{ vars.AZURE_CERT_PROFILE_NAME }} %1\"}}}"
+
+      - name: Build GUI bundle (unsigned)
+        if: env.AZURE_CLIENT_ID == ''
         working-directory: crates/wppond-app
         run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
 
@@ -119,6 +146,18 @@ jobs:
           $bmp.Save("out/launch-${{ matrix.arch }}.png")
           Write-Host "GUI still running after 25s (pid $($p.Id))"
           Stop-Process -Id $p.Id -Force
+
+      - name: Report the signature state
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:APP_DIR 'wppond-app.exe'
+          $sig = Get-AuthenticodeSignature $exe
+          Write-Host "signature status: $($sig.Status)"
+          if ($sig.SignerCertificate) {
+            Write-Host "signed by: $($sig.SignerCertificate.Subject)"
+          } else {
+            Write-Host "UNSIGNED — SmartScreen will warn. Set AZURE_CLIENT_ID/.." 
+          }
 
       - name: Collect bundle
         shell: bash
