@@ -192,7 +192,7 @@ impl ManagedProcess {
             if let Some(dir) = pid_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(pid_file, pid.to_string());
+            let _ = std::fs::write(pid_file, pid_record(pid, &spec.program));
         }
         let _ = tx.send(ProcEvent::Spawned {
             id: spec.id.0.clone(),
@@ -367,6 +367,46 @@ fn spawn_reader<R>(
     });
 }
 
+/// What goes into a pid file: the pid, a token saying *which* process that pid
+/// was, and the program it is.
+///
+/// A bare pid is not an identity. These files live in the data directory, not in
+/// a tmpfs a reboot clears, so one survives a power cut — and after the reboot
+/// the pid it names is as likely to be the user's editor as the php this app
+/// started. Both extra lines are optional on read, so a file written by an
+/// older version still parses; it simply cannot be acted on.
+fn pid_record(pid: u32, program: &Path) -> String {
+    let token = platform::pid_start_token(pid)
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    format!("{pid}\n{token}\n{}\n", program.display())
+}
+
+/// Whether `pid` is still the process a pid file recorded.
+///
+/// Without this, `pid_alive(pid)` was the only test before `signal_foreign`
+/// SIGTERMed and then SIGKILLed it — the process *group* first, so an unrelated
+/// group leader that happened to inherit the pid took its whole group down with
+/// it, and the user lost unsaved work in something WP Pond has nothing to do
+/// with.
+fn is_recorded_process(pid: u32, token: Option<u64>, program: Option<&str>) -> bool {
+    if let Some(token) = token {
+        // A start time cannot survive the pid being reused, which makes this
+        // the check that actually answers the question.
+        return platform::pid_start_token(pid) == Some(token);
+    }
+    // No token: a file from an older version, or a platform that cannot report
+    // one. The executable behind the pid is weaker — another copy of the same
+    // program would pass — but it still rules out the case that matters.
+    match (program, platform::pid_exe(pid)) {
+        (Some(expected), Some(actual)) => actual == Path::new(expected),
+        // Nothing to compare. Refusing costs an unreaped service, which the
+        // next start reports as a busy port; signalling costs someone else's
+        // process.
+        _ => false,
+    }
+}
+
 /// Terminate a service recorded in `pid_file` by an earlier run of the app.
 ///
 /// The pid file is the only link across process boundaries: this run's
@@ -376,11 +416,32 @@ pub async fn reap_stale(pid_file: &Path) {
     let Ok(text) = std::fs::read_to_string(pid_file) else {
         return;
     };
-    let Ok(pid) = text.trim().parse::<u32>() else {
+    let mut lines = text.lines();
+    let Some(Ok(pid)) = lines.next().map(|l| l.trim().parse::<u32>()) else {
         let _ = std::fs::remove_file(pid_file);
         return;
     };
+    let token = lines.next().and_then(|l| l.trim().parse::<u64>().ok());
+    let program = lines
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|p| !p.is_empty());
+
     if !platform::pid_alive(pid) {
+        let _ = std::fs::remove_file(pid_file);
+        return;
+    }
+    if !is_recorded_process(pid, token, program.as_deref()) {
+        // The file outlived its process and the pid now belongs to something
+        // else. Dropping the file is the whole response: the service it named
+        // is gone, and if something really is holding the port the start that
+        // follows will say so — an error the user can act on, unlike having
+        // their editor killed.
+        tracing::warn!(
+            pid,
+            file = %pid_file.display(),
+            "pid file names a process that is no longer ours; leaving that pid alone"
+        );
         let _ = std::fs::remove_file(pid_file);
         return;
     }
@@ -522,6 +583,63 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pid_is_only_signalled_when_it_is_still_the_recorded_process() {
+        let me = std::process::id();
+        let token = platform::pid_start_token(me);
+
+        // This very process, identified by its own start time.
+        if token.is_some() {
+            assert!(is_recorded_process(me, token, None));
+            // The same pid with somebody else's start time: a recycled pid.
+            assert!(!is_recorded_process(me, Some(u64::MAX), None));
+        }
+
+        // A pid file from an older version carries no token, and then nothing
+        // may be signalled on the pid alone.
+        assert!(!is_recorded_process(me, None, None));
+        // ...unless the program behind the pid is the one recorded.
+        if let Some(exe) = platform::pid_exe(me) {
+            assert!(is_recorded_process(
+                me,
+                None,
+                Some(&exe.display().to_string())
+            ));
+            assert!(!is_recorded_process(
+                me,
+                None,
+                Some("/usr/bin/definitely-not-me")
+            ));
+        }
+    }
+
+    /// The reboot case, end to end: a pid file that outlived its process and
+    /// whose pid now belongs to this very test. Nothing may be signalled — if
+    /// it is, this test binary is the process that dies.
+    #[tokio::test]
+    async fn a_pid_file_from_before_a_reboot_does_not_get_its_pid_killed() {
+        let dir = std::env::temp_dir().join(format!("wppond-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("php.pid");
+
+        // A legacy one-line file (no identity at all) naming a live pid.
+        std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
+        reap_stale(&pid_file).await;
+        assert!(!pid_file.exists(), "the stale file is cleared away");
+
+        // And a file with the wrong token for a live pid.
+        std::fs::write(
+            &pid_file,
+            format!("{}\n1\n/nowhere/php\n", std::process::id()),
+        )
+        .unwrap();
+        reap_stale(&pid_file).await;
+        assert!(!pid_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A service that forks a grandchild and records its pid. If the group kill
     /// works, stopping the service must reap the grandchild too — that is the

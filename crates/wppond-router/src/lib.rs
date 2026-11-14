@@ -536,6 +536,18 @@ impl NginxRouter {
         // A polite quit reaches the master through the pid file. If the master
         // is already gone its workers are not — they were reparented and still
         // hold the ports — so the whole group is signalled by pid.
+        //
+        // But only once the pid is known to still be nginx. This file survives
+        // a reboot, after which its pid is as likely to belong to one of the
+        // user's own processes, and what follows kills a whole process group.
+        if !self.pid_is_our_nginx(pid) {
+            tracing::warn!(
+                pid,
+                "the front proxy's pid file outlived its process; leaving that pid alone"
+            );
+            let _ = std::fs::remove_file(self.pid_file());
+            return;
+        }
         tracing::warn!(
             pid,
             "front proxy did not release 80/443; signalling its process group"
@@ -548,6 +560,54 @@ impl NginxRouter {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let _ = std::fs::remove_file(self.pid_file());
+    }
+
+    /// Whether `pid` still belongs to the bundled nginx this router drives.
+    ///
+    /// nginx writes its own pid file, so there is no identity to record in it
+    /// the way the supervisor does for the services it spawns; the executable
+    /// behind the pid is what is left to ask. It is deliberately not taken from
+    /// `wppond-supervisor` — the router does not depend on it, which is why
+    /// `signal_process_group` lives here too.
+    fn pid_is_our_nginx(&self, pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(actual) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+                return false;
+            };
+            let want =
+                std::fs::canonicalize(&self.nginx_exe).unwrap_or_else(|_| self.nginx_exe.clone());
+            // The comparison falls back to the file name because the recorded
+            // exe may have been replaced by an upgrade since it started, in
+            // which case the link reads as "<path> (deleted)".
+            actual == want || actual.file_name().is_some() && actual.file_name() == want.file_name()
+        }
+        #[cfg(windows)]
+        {
+            // Windows has no /proc; `tasklist` reports the image name, which is
+            // weaker than a path but still tells nginx from an editor.
+            let Some(name) = self
+                .nginx_exe
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+            else {
+                return false;
+            };
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output();
+            match out {
+                Ok(o) => String::from_utf8_lossy(&o.stdout)
+                    .to_lowercase()
+                    .contains(&name),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = pid;
+            false
+        }
     }
 
     /// Leave the front proxy running after this process exits (headless use).
