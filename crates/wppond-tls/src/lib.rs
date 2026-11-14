@@ -110,6 +110,13 @@ impl Ca {
             (cert_pem, key)
         };
 
+        // Every site's key, not just the CA's. `issue_leaf` creates new keys
+        // unreadable, but an installation that predates that has a 0644 key for
+        // every site it has ever issued one for, and nothing rewrites them
+        // until that site's certificate happens to be reissued. Loading the CA
+        // is the one moment that happens on every start.
+        narrow_existing_leaf_keys(paths)?;
+
         // Reconstruct the issuer from the (loaded or freshly generated) CA so
         // issuance works identically on both paths.
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)?;
@@ -193,6 +200,60 @@ fn write_private_key(path: &std::path::Path, pem: &str) -> Result<(), TlsError> 
         fs::File::create(path)?;
         restrict_private_key(path)?;
         fs::write(path, pem)?;
+    }
+    Ok(())
+}
+
+/// Narrow every per-site key already on disk that another account can read.
+///
+/// Only the keys that need it are touched, so the usual case costs one `stat`
+/// per site. A key that cannot be narrowed is an error rather than a warning,
+/// for the same reason the write path treats one that way: a private key other
+/// accounts can read is not an outcome to carry on from, and the message names
+/// the file so it can be fixed or deleted.
+fn narrow_existing_leaf_keys(paths: &TlsPaths) -> Result<(), TlsError> {
+    let Some(sites) = paths
+        .leaf_key("x")
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+    else {
+        return Ok(());
+    };
+    let Ok(entries) = fs::read_dir(&sites) else {
+        // No site has been issued a certificate yet.
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let key = entry.path().join("key.pem");
+        if !key.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = fs::metadata(&key) else {
+                continue;
+            };
+            // Group or other has some access: 0640, 0644, 0664 — all of them
+            // readable by another local account.
+            if meta.permissions().mode() & 0o077 == 0 {
+                continue;
+            }
+            tracing::warn!(
+                key = %key.display(),
+                "a private key from an earlier version was readable by other accounts; narrowing it"
+            );
+            restrict_private_key(&key)?;
+        }
+        // On Windows there is no cheap way to ask whether the ACL is already
+        // narrow, and re-applying it on every start would mean one `icacls`
+        // process per site. New keys get their ACL before they hold any bytes,
+        // which is where that platform's exposure was.
+        #[cfg(not(unix))]
+        {
+            let _ = &key;
+        }
     }
     Ok(())
 }
@@ -324,15 +385,16 @@ mod tests {
             assert_eq!(mode, 0o600, "{} is mode {mode:o}", key.display());
         }
 
-        // A key left 0644 by an older build is narrowed when it is loaded.
-        std::fs::set_permissions(paths.ca_key(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Keys left 0644 by an older build are narrowed when the CA is loaded —
+        // the CA's own, and every site's, which nothing else ever rewrites.
+        for key in [paths.ca_key(), paths.leaf_key("demo.local")] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         Ca::ensure_ca(&paths).unwrap();
-        let mode = std::fs::metadata(paths.ca_key())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        for key in [paths.ca_key(), paths.leaf_key("demo.local")] {
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} is mode {mode:o}", key.display());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
