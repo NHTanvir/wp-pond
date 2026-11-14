@@ -488,9 +488,45 @@ pub async fn import_site(
     wppond_runtime::extract::extract_zip(&zip_path, &site_root, None)
         .map_err(|e| CmdError::Internal(e.to_string()))?;
 
-    let manifest: Option<SiteManifest> = std::fs::read_to_string(site_root.join(MANIFEST_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
+    // The manifest decides which PHP and which database engine this site is
+    // pointed at, so failing to read it is not a detail: MariaDB aimed at a
+    // MySQL data directory fails later with an opaque service error, and a
+    // database named after the exported site is one WordPress cannot connect
+    // to. Both `.ok()` calls used to discard the reason and the import then
+    // claimed to know something it did not.
+    let mut warnings = Vec::new();
+    let defaults = format!(
+        "PHP {}, MariaDB {}, and the database named after this site",
+        state.config.default_php, state.config.default_mariadb
+    );
+    let manifest: Option<SiteManifest> =
+        match std::fs::read_to_string(site_root.join(MANIFEST_FILE)) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    warnings.push(format!(
+                    "{MANIFEST_FILE} in the archive could not be understood ({e}), so this site \
+                     was described with the defaults ({defaults}) — check them before starting it"
+                ));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warnings.push(format!(
+                "the archive does not say which PHP and database wrote it (no {MANIFEST_FILE}: \
+                 it predates manifests, or the directory was zipped by hand), so the defaults \
+                 were used ({defaults}) — check them before starting it"
+            ));
+                None
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "{MANIFEST_FILE} could not be read ({e}), so this site was described with the \
+                 defaults ({defaults}) — check them before starting it"
+                ));
+                None
+            }
+        };
     let _ = std::fs::remove_file(site_root.join(MANIFEST_FILE));
 
     let new = NewSite {
@@ -526,7 +562,6 @@ pub async fn import_site(
     state.ca.issue_leaf(&state.tls_paths, &domain)?;
 
     // wp-config still names the port the exported site's database listened on.
-    let mut warnings = Vec::new();
     if let Err(e) = rewrite_wp_db_host(state, &site) {
         warnings.push(format!(
             "wp-config.php still names the old database port: {e}"
