@@ -828,8 +828,30 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     };
     let site = repo::sites::create_site(&state.db, &new)?;
 
+    // Every step past this point can fail on something outside the app's
+    // control — a network drop during the runtime acquisition, a database that
+    // will not start — and each one used to return through `?` with the row
+    // already inserted, its ports allocated and a partial directory on disk.
+    // The UI then listed the wreck as an ordinary stopped site, and the same
+    // name could not be used again without finding and deleting it by hand.
+    match build_new_site(state, opts, &site, &name, &domain).await {
+        Ok(dto) => Ok(dto),
+        Err(original) => Err(discard_half_built_site(state, &site, original).await),
+    }
+}
+
+/// Everything a new site needs beyond its row: certificate, runtimes, services,
+/// WordPress, and its route. Separated from `create_site` so a failure anywhere
+/// in it has one place to be undone.
+async fn build_new_site(
+    state: &AppState,
+    opts: &CreateSiteOpts,
+    site: &Site,
+    name: &str,
+    domain: &str,
+) -> CmdResult<SiteDto> {
     // 1. Issue the per-site leaf certificate signed by the local CA.
-    state.ca.issue_leaf(&state.tls_paths, &domain)?;
+    state.ca.issue_leaf(&state.tls_paths, domain)?;
 
     // 2. Acquire the bundled runtimes (download-on-demand, cached by version).
     let platform = wppond_runtime::Platform::current();
@@ -850,22 +872,22 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     let wp_core_cache = precache_wordpress(state, &wp_version)?;
 
     // 3. Render config and start MariaDB -> php-cgi -> nginx.
-    let bins = resolve_binaries(state, &site);
-    let svc = build_site_spec(state, &site);
+    let bins = resolve_binaries(state, site);
+    let svc = build_site_spec(state, site);
     SiteRuntime::new(svc.clone())
         .start(&state.supervisor, &bins)
         .await?;
 
     // 4. Provision WordPress via the bundled WP-CLI.
-    let prov = provisioner_for(state, &site, wp_phar, &wp_version, &wp_core_cache);
+    let prov = provisioner_for(state, site, wp_phar, &wp_version, &wp_core_cache);
     prov.create_site(&wppond_provision::SiteSpec {
-        slug: name.clone(),
+        slug: name.to_string(),
         // The scheme WordPress records here is the one it builds every URL and
         // redirect from, so it has to be the site's own — a site served over
         // http that thinks it is https redirects wp-admin to a port nothing
         // listens on.
-        url: site_url(&site),
-        site_path: state.paths.site_app(&name),
+        url: site_url(site),
+        site_path: state.paths.site_app(name),
         wp_version,
         locale: None,
         db_name: site.db_name.clone(),
@@ -895,6 +917,40 @@ pub async fn create_site(state: &AppState, opts: &CreateSiteOpts) -> CmdResult<S
     dto.wp_version = read_wp_version(&state.paths.site_app(&updated.name));
     dto.warnings = warnings;
     Ok(dto)
+}
+
+/// Undo a create that failed partway through, and return the error that caused
+/// it — enriched when the cleanup itself could not finish, because then there
+/// is something left behind that only the user can deal with.
+///
+/// No hosts entry is removed here: it is written in the last step, after
+/// everything that can fail, and asking for administrator rights while clearing
+/// up a failure would be an ambush.
+async fn discard_half_built_site(state: &AppState, site: &Site, original: CmdError) -> CmdError {
+    step(state, "Cleaning up", &site.name);
+    // Whatever managed to start is holding the site's files open, which on
+    // Windows is by itself enough to make the directory removal below fail.
+    let rt = SiteRuntime::new(build_site_spec(state, site));
+    let _ = rt.stop(&state.supervisor).await;
+
+    let mut leftovers = Vec::new();
+    if let Err(e) = remove_site_files(state, &site.name, &site.domain) {
+        leftovers.push(format!("{} could not be removed ({e})", site.path));
+    }
+    // The row goes last: freeing it is what makes the name, the domain and the
+    // ports usable again on a retry.
+    if let Err(e) = repo::sites::delete_site(&state.db, site.id) {
+        leftovers.push(format!("its record could not be removed ({e})"));
+    }
+    if leftovers.is_empty() {
+        return original;
+    }
+    CmdError::Internal(format!(
+        "{original}. Clearing up afterwards did not finish: {}. “{}” has to be \
+         removed before that name can be used again",
+        leftovers.join("; "),
+        site.name
+    ))
 }
 
 /// What to tell a user whose domain the browser will force to HTTPS.
