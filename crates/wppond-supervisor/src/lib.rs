@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, Mutex};
 
 use platform::JobGroup;
 
-pub use platform::pid_alive;
+pub use platform::{pid_alive, pid_exe, pid_start_token};
 
 /// How many recent output lines to keep per service, so a startup failure can be
 /// reported with the reason the process itself printed.
