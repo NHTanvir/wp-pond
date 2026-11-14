@@ -102,7 +102,10 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     s.push_str("events { worker_connections 1024; }\n");
     s.push_str("http {\n");
     s.push_str("  default_type application/octet-stream;\n");
-    s.push_str("  sendfile on;\n\n");
+    s.push_str("  sendfile on;\n");
+    // The pages below are WP Pond's, not nginx's; its version has no business
+    // being on them.
+    s.push_str("  server_tokens off;\n\n");
     // One site whose certificate is missing must not keep the front proxy from
     // starting — but nginx answers an unmatched name from the *first* 443 block
     // it finds, so without a default of our own a request for that site's
@@ -142,6 +145,7 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
             s.push_str("      proxy_set_header X-Forwarded-Proto http;\n");
             s.push_str("      proxy_http_version 1.1;\n");
             s.push_str("    }\n");
+            push_not_running(&mut s, &r.server_name);
             s.push_str("  }\n");
             continue;
         }
@@ -168,6 +172,7 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
         s.push_str("      proxy_set_header X-Forwarded-Proto https;\n");
         s.push_str("      proxy_http_version 1.1;\n");
         s.push_str("    }\n");
+        push_not_running(&mut s, &r.server_name);
         s.push_str("  }\n");
     }
     s.push_str("}\n");
@@ -189,6 +194,47 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
 /// outcome the certificate check exists to prevent.
 fn serves_https(r: &SiteRoute) -> bool {
     r.https && r.leaf_cert_path.exists() && r.leaf_key_path.exists()
+}
+
+/// The named location a site falls back to when its own services are not up,
+/// and the one error that routes to it.
+///
+/// `error_page 502` alone, and deliberately **not** `proxy_intercept_errors`:
+/// nginx generates its own 502 when it cannot connect to the upstream, which is
+/// the one case that really means "nothing is listening". With interception on,
+/// every upstream *response* would be replaced too — a 503 WordPress sends
+/// while it writes `.maintenance` during a core update, a 504 during a long
+/// import, a 502 from a worker that crashed on one request — and the user would
+/// be told a running site was not running and asked to press Start, with no way
+/// to see the real state.
+fn push_not_running(s: &mut String, server_name: &str) {
+    s.push_str("    error_page 502 = @wppond_not_running;\n");
+    s.push_str("    location @wppond_not_running {\n");
+    s.push_str("      default_type text/html;\n");
+    s.push_str(&format!(
+        "      return 503 \"{}\";\n",
+        not_running_page(server_name)
+    ));
+    s.push_str("    }\n");
+}
+
+/// The page a site's own address serves while its services are not answering.
+///
+/// One line, inline in the config: the front proxy has no document root of its
+/// own, and a file on disk would be one more thing to keep in step with the
+/// config. Quotes and newlines are the only things nginx cares about here, and
+/// a site's own name is the only value interpolated — it is a hostname, which
+/// cannot contain either. Without it the browser gets nginx's stock
+/// "502 Bad Gateway", which names the proxy and explains nothing.
+fn not_running_page(server_name: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8>\
+<title>{server_name} is not running</title><style>{PAGE_CSS}</style></head>\
+<body><h1>{server_name} is not running</h1>\
+<p>WP Pond is routing this address, but the site&#39;s own services are not \
+answering right now. Open WP Pond and press <strong>Start</strong> for this \
+site, then reload.</p></body></html>"
+    )
 }
 
 /// The page served on 443 for a name no site block claims.
@@ -778,12 +824,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The inline page is interpolated into a quoted nginx directive.
+    /// A 503 WordPress sends while it writes `.maintenance` during a core
+    /// update is the site talking, not the site being down, and must reach the
+    /// browser unchanged.
     #[test]
-    fn the_no_certificate_page_is_one_line_and_unquoted() {
-        let page = no_certificate_page();
-        assert!(!page.contains('\n'));
-        assert!(!page.contains('"'));
+    fn only_a_connect_failure_is_reported_as_not_running() {
+        let dir = tmp("intercept");
+        let c = render_router_conf(&[with_certs(route(), &dir)]).unwrap();
+        // With this on, every response the backend chose would be replaced.
+        assert!(!c.contains("proxy_intercept_errors"));
+        // nginx's own 502 — the one case that means nothing is listening.
+        assert!(c.contains("error_page 502 = @wppond_not_running;"));
+        assert!(!c.contains("error_page 502 503 504"));
+        // Both the plain-http and the TLS block need it.
+        let plain = render_router_conf(&[SiteRoute {
+            https: false,
+            ..route()
+        }])
+        .unwrap();
+        assert!(plain.contains("error_page 502 = @wppond_not_running;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The inline pages are interpolated into a quoted nginx directive.
+    #[test]
+    fn inline_pages_are_one_line_and_unquoted() {
+        for page in [not_running_page("demo.local"), no_certificate_page()] {
+            assert!(!page.contains('\n'));
+            assert!(!page.contains('"'));
+            assert!(
+                !page.contains("  "),
+                "stray runs of spaces reach the browser"
+            );
+        }
     }
 
     /// One site's missing leaf must cost that site its 443 block and nothing
