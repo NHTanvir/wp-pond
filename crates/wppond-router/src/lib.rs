@@ -103,6 +103,26 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     s.push_str("http {\n");
     s.push_str("  default_type application/octet-stream;\n");
     s.push_str("  sendfile on;\n\n");
+    // One site whose certificate is missing must not keep the front proxy from
+    // starting — but nginx answers an unmatched name from the *first* 443 block
+    // it finds, so without a default of our own a request for that site's
+    // address is served by whichever HTTPS site happens to come first: another
+    // site's certificate, and another site's WordPress, under the address the
+    // user typed. Claim the default explicitly and refuse. The certificate here
+    // is only what lets the block load; presenting the wrong name is the point,
+    // because nothing valid can be presented for a name with no certificate.
+    if let Some(first) = routes.iter().find(|r| serves_https(r)) {
+        let cert = fwd(&first.leaf_cert_path);
+        let key = fwd(&first.leaf_key_path);
+        s.push_str("  server {\n");
+        s.push_str("    listen 127.0.0.1:443 ssl default_server;\n");
+        s.push_str("    server_name _;\n");
+        s.push_str(&format!("    ssl_certificate     \"{cert}\";\n"));
+        s.push_str(&format!("    ssl_certificate_key \"{key}\";\n"));
+        s.push_str("    default_type text/html;\n");
+        s.push_str(&format!("    return 503 \"{}\";\n", no_certificate_page()));
+        s.push_str("  }\n");
+    }
     for r in routes {
         let https = serves_https(r);
 
@@ -170,6 +190,26 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
 fn serves_https(r: &SiteRoute) -> bool {
     r.https && r.leaf_cert_path.exists() && r.leaf_key_path.exists()
 }
+
+/// The page served on 443 for a name no site block claims.
+///
+/// Reached when a site's HTTPS switch is on but its leaf certificate is gone:
+/// the site is being served over http, and this says so rather than letting
+/// another site answer to its address.
+fn no_certificate_page() -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8>\
+<title>No certificate for this address</title><style>{PAGE_CSS}</style></head>\
+<body><h1>This address has no certificate</h1>\
+<p>WP Pond is serving this site over plain HTTP because its certificate is \
+missing. Open WP Pond, turn HTTPS off and on again for the site to re-issue \
+it, then reload.</p></body></html>"
+    )
+}
+
+/// Shared by the inline pages. Kept to one line: it is interpolated into a
+/// quoted nginx `return`, where a newline would end the directive.
+const PAGE_CSS: &str = "body{font:15px/1.6 system-ui,sans-serif;margin:15vh auto;max-width:34em;padding:0 1.5em;color:#1c2b23}h1{font-size:19px;margin:0 0 .4em}p{color:#4a5b52}";
 
 /// What stands between us and a privileged port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +718,33 @@ mod tests {
             )),
             "D:/wppond/data/ca/sites/demo.local/cert.pem"
         );
+    }
+
+    /// The degraded site's own address must not be answered by a healthy one.
+    #[test]
+    fn a_missing_leaf_never_lets_another_site_answer_on_443() {
+        let dir = tmp("default-server");
+        let mut healthy = route();
+        healthy.site_id = 2;
+        healthy.server_name = "healthy.local".into();
+        healthy.upstream_http_port = 10001;
+        let c = render_router_conf(&[route(), with_certs(healthy, &dir)]).unwrap();
+        // The healthy site keeps TLS...
+        assert!(c.contains("server_name healthy.local;"));
+        assert!(c.contains("listen 127.0.0.1:443 ssl;"));
+        // ...and the unmatched name hits an explicit default that refuses,
+        // rather than falling through to the first server block.
+        assert!(c.contains("listen 127.0.0.1:443 ssl default_server;"));
+        assert!(c.contains("has no certificate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The inline page is interpolated into a quoted nginx directive.
+    #[test]
+    fn the_no_certificate_page_is_one_line_and_unquoted() {
+        let page = no_certificate_page();
+        assert!(!page.contains('\n'));
+        assert!(!page.contains('"'));
     }
 
     /// One site's missing leaf must cost that site its 443 block and nothing
