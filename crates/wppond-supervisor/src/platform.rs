@@ -105,6 +105,57 @@ mod imp {
             }
         }
     }
+
+    /// When the process behind `pid` was created, as a token that changes when
+    /// the pid is reused. Windows hands out pids aggressively, so this is the
+    /// only thing that tells "our service" from "whatever got that pid after a
+    /// reboot".
+    pub fn pid_start_token(pid: u32) -> Option<u64> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+        }
+    }
+
+    /// The image behind `pid`, when Windows will say.
+    pub fn pid_exe(pid: u32) -> Option<std::path::PathBuf> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 32768];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buf[..len as usize],
+            )))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -177,11 +228,46 @@ mod imp {
         };
         let pid = pid as i32;
         // SAFETY: signalling a pid we recorded ourselves; a dead one is ESRCH.
+        // The caller has already established that this pid is still the process
+        // it recorded — `killpg` first means an unrelated group leader would
+        // take its whole group down with it.
         unsafe {
             let group = libc::killpg(pid, sig) == 0;
             let single = libc::kill(pid, sig) == 0;
             group || single
         }
+    }
+
+    /// When the process behind `pid` started, as a token that changes when the
+    /// pid is reused.
+    ///
+    /// Field 22 of `/proc/<pid>/stat` — the start time in clock ticks since
+    /// boot. It is read from after the last `)` because the second field is the
+    /// executable name in parentheses and may itself contain spaces and
+    /// parentheses.
+    #[cfg(target_os = "linux")]
+    pub fn pid_start_token(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = &stat[stat.rfind(')')? + 1..];
+        // Fields resume at 3 (state), so field 22 is the 20th from here.
+        after_comm.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Nothing portable to read on the other Unixes, so a pid there cannot be
+    /// verified and nothing will be signalled on its say-so.
+    #[cfg(not(target_os = "linux"))]
+    pub fn pid_start_token(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pid_exe(pid: u32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn pid_exe(_pid: u32) -> Option<std::path::PathBuf> {
+        None
     }
 }
 
@@ -192,4 +278,4 @@ pub fn new_job() -> Result<JobGroup, SupervisorError> {
     JobGroup::new()
 }
 
-pub use imp::{pid_alive, signal_foreign};
+pub use imp::{pid_alive, pid_exe, pid_start_token, signal_foreign};
