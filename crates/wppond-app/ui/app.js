@@ -929,6 +929,10 @@ $('ovChangeDomain').addEventListener('click', async () => {
 });
 
 // ── Mailpit / Adminer ──
+// Mail belongs to a site, so it is reached from that site and nowhere else.
+// The sidebar used to carry a mail button from when Mailpit was one global
+// catcher on one fixed port pair; it survived the move to per-site capture as an
+// app-level icon that quietly acted on whichever site happened to be selected.
 async function openMailpit() {
   if (!sel) return;
   // Each site has its own catcher on its own port, so the URL comes back from
@@ -941,7 +945,6 @@ $('mailpitStopBtn').addEventListener('click', async () => {
   if (!sel) return;
   try { await call('stop_mailpit', { id: sel.id }); toast('Mailpit stopped', 'ok'); } catch (_) {}
 });
-$('navMail').addEventListener('click', openMailpit);
 
 async function openAdminer() {
   if (!sel) { toast('Select a site first'); return; }
