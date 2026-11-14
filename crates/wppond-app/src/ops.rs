@@ -1873,6 +1873,85 @@ pub async fn list_db_versions(state: &AppState, engine: &str) -> Result<Vec<Stri
 /// one with the new server, and load the dump back. If any step fails the old
 /// data directory is put back and the site is left on the engine it had — a
 /// half-migrated site would be worse than a refused switch.
+/// Rename, retried briefly.
+///
+/// A database server that has just been stopped can still hold a handle for a
+/// moment — routinely on Windows — and the rename that sets its data directory
+/// aside then fails with access denied for a reason that has already gone away
+/// by the time the user sees it.
+fn rename_with_retry(from: &std::path::Path, to: &std::path::Path) -> CmdResult<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+            }
+        }
+    }
+    Err(CmdError::Internal(format!(
+        "could not set the old data directory aside: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
+/// Put a site back on the engine it was using, and say so.
+///
+/// Every failure between stopping the old server and the new one being proven
+/// ends here, so that none of them can leave the site down with its row saying
+/// Running. `started` is the new runtime when it got as far as being started.
+#[allow(clippy::too_many_arguments)]
+async fn revert_database_move(
+    state: &AppState,
+    site: &Site,
+    was_running: bool,
+    started: Option<&SiteRuntime>,
+    datadir: &std::path::Path,
+    backup: &std::path::Path,
+    target: &str,
+    cause: CmdError,
+) -> CmdError {
+    if let Some(rt) = started {
+        let _ = rt.stop(&state.supervisor).await;
+    }
+    // Whatever the new server made goes; the old data directory comes back.
+    let _ = std::fs::remove_dir_all(datadir);
+    if backup.exists() {
+        let _ = std::fs::rename(backup, datadir);
+    }
+    if let Err(e) =
+        repo::sites::update_database(&state.db, site.id, &site.db_engine, &site.db_version)
+    {
+        return CmdError::Internal(format!(
+            "{cause}; and the site's record could not be put back to {} {} ({e}), so what the \
+             app shows no longer matches what is on disk",
+            site.db_engine, site.db_version
+        ));
+    }
+    if was_running {
+        let bins = resolve_binaries(state, site);
+        let restarted = SiteRuntime::new(build_site_spec(state, site))
+            .start(&state.supervisor, &bins)
+            .await;
+        // The status follows what actually happened: claiming Running for a
+        // site that did not come back is the same defect one level down.
+        let status = if restarted.is_ok() {
+            SiteStatus::Running
+        } else {
+            SiteStatus::Error
+        };
+        let _ = repo::sites::update_site_status(&state.db, site.id, status);
+    } else {
+        let _ = repo::sites::update_site_status(&state.db, site.id, SiteStatus::Stopped);
+    }
+    CmdError::Service(format!(
+        "the move to {target} failed, so the site was left on {} {}. Its data was not \
+         touched. ({cause})",
+        site.db_engine, site.db_version
+    ))
+}
+
 pub async fn change_database(
     state: &AppState,
     id: i64,
@@ -1943,17 +2022,39 @@ pub async fn change_database(
         .site_dir(&site.name)
         .join(format!("db.{}-{}.bak", site.db_engine, site.db_version));
     let _ = std::fs::remove_dir_all(&backup);
-    if datadir.exists() {
-        std::fs::rename(&datadir, &backup).map_err(|e| {
-            CmdError::Internal(format!("could not set the old data directory aside: {e}"))
-        })?;
-    }
 
-    repo::sites::update_database(&state.db, id, engine, &version)?;
-    let updated = repo::sites::get_site(&state.db, id)?
-        .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
-    let new_bins = resolve_binaries(state, &updated);
-    let new_rt = SiteRuntime::new(build_site_spec(state, &updated));
+    // Everything from here to the end of the migration goes through
+    // `revert_database_move`. These steps used to be bare `?`s, and each one
+    // returned with every service stopped and the row still saying Running:
+    // the UI showed a running site whose URL did not load, and Start did
+    // nothing until the user noticed and pressed Stop.
+    let prepared = (|| -> CmdResult<(Site, Binaries, SiteRuntime)> {
+        if datadir.exists() {
+            rename_with_retry(&datadir, &backup)?;
+        }
+        repo::sites::update_database(&state.db, id, engine, &version)?;
+        let updated = repo::sites::get_site(&state.db, id)?
+            .ok_or_else(|| CmdError::NotFound(format!("site {id} was removed")))?;
+        let bins = resolve_binaries(state, &updated);
+        let rt = SiteRuntime::new(build_site_spec(state, &updated));
+        Ok((updated, bins, rt))
+    })();
+    let (updated, new_bins, new_rt) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(revert_database_move(
+                state,
+                &site,
+                was_running,
+                None,
+                &datadir,
+                &backup,
+                &engine_label,
+                e,
+            )
+            .await)
+        }
+    };
 
     // Start (which initialises the fresh data directory) and load the dump.
     step(state, "Preparing a fresh data directory for", &engine_label);
@@ -1966,27 +2067,17 @@ pub async fn change_database(
     };
 
     if let Err(e) = migrated {
-        // Put the site back exactly as it was.
-        let _ = new_rt.stop(&state.supervisor).await;
-        let _ = std::fs::remove_dir_all(&datadir);
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, &datadir);
-        }
-        repo::sites::update_database(&state.db, id, &site.db_engine, &site.db_version)?;
-        if was_running {
-            let bins = resolve_binaries(state, &site);
-            let _ = SiteRuntime::new(build_site_spec(state, &site))
-                .start(&state.supervisor, &bins)
-                .await;
-            repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
-        } else {
-            repo::sites::update_site_status(&state.db, id, SiteStatus::Stopped)?;
-        }
-        return Err(CmdError::Service(format!(
-            "the move to {engine} {version} failed, so the site was left on {} {}. \
-             Its data was not touched. ({e})",
-            site.db_engine, site.db_version
-        )));
+        return Err(revert_database_move(
+            state,
+            &site,
+            was_running,
+            Some(&new_rt),
+            &datadir,
+            &backup,
+            &engine_label,
+            e.into(),
+        )
+        .await);
     }
 
     // The dump loaded, so the old data directory is no longer the fallback —
