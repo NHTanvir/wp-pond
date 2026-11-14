@@ -238,6 +238,29 @@ pub fn probe_port(port: u16) -> PortState {
     }
 }
 
+/// Whether a front proxy has let go of 80 and 443.
+///
+/// Deliberately a connect and not [`probe_port`]: on Linux an unprivileged
+/// process binding a port below 1024 fails with EACCES *before* the kernel
+/// looks at whether anything holds it, so a bind test reports `NeedsPrivilege`
+/// for a port a stale master is actively serving. Waiting on `!= Occupied`
+/// therefore exited on its first turn, the pid file was deleted, and the
+/// leftover master became unreachable to this run and to every later one — the
+/// escalation below it could never run either. A connect answers the question
+/// actually being asked, is something still serving, whatever this process may
+/// bind.
+async fn ports_released() -> bool {
+    for port in [80u16, 443] {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether ports 80/443 are free but out of this process's reach, so the
 /// bundled server needs the one-time privileged-port grant.
 pub fn needs_port_privilege() -> bool {
@@ -458,8 +481,7 @@ impl NginxRouter {
         };
         let _ = self.nginx_ctl(&["-s", "quit"]).await;
         for _ in 0..40 {
-            // Either port is enough to tell that the old master has let go.
-            if probe_port(443) != PortState::Occupied && probe_port(80) != PortState::Occupied {
+            if ports_released().await {
                 let _ = std::fs::remove_file(self.pid_file());
                 return;
             }
@@ -474,7 +496,7 @@ impl NginxRouter {
         );
         signal_process_group(pid);
         for _ in 0..20 {
-            if probe_port(80) != PortState::Occupied {
+            if ports_released().await {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -718,6 +740,23 @@ mod tests {
             )),
             "D:/wppond/data/ca/sites/demo.local/cert.pem"
         );
+    }
+
+    /// The reason the wait is a connect and not a bind test: an unprivileged
+    /// process cannot bind a port below 1024 on Linux, so a bind test answers
+    /// `NeedsPrivilege` for a free port and the wait would exit immediately.
+    #[tokio::test]
+    async fn waiting_for_a_stale_master_does_not_depend_on_binding_80() {
+        // Nothing of ours is serving on 80/443 in a test run, so the wait is
+        // over — and on Linux it must be over for the right reason.
+        assert!(ports_released().await);
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(probe_port(80), PortState::NeedsPrivilege);
+            // The old comparison would have been satisfied by that, whether or
+            // not a master was still serving.
+            assert_ne!(probe_port(80), PortState::Occupied);
+        }
     }
 
     /// The degraded site's own address must not be answered by a healthy one.
