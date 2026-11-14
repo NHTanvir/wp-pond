@@ -168,15 +168,34 @@ fn read_wp_version(site_app: &std::path::Path) -> String {
 pub(crate) fn all_routes(state: &AppState) -> CmdResult<Vec<wppond_router::SiteRoute>> {
     Ok(repo::sites::list_sites(&state.db)?
         .iter()
-        .map(|s| wppond_router::SiteRoute {
-            site_id: s.id,
-            server_name: s.domain.clone(),
-            upstream_host: "127.0.0.1".into(),
-            upstream_http_port: s.http_port,
-            leaf_cert_path: state.tls_paths.leaf_cert(&s.domain),
-            leaf_key_path: state.tls_paths.leaf_key(&s.domain),
-            localhost_http_port: s.http_port,
-            https: s.https,
+        .map(|s| {
+            let cert = state.tls_paths.leaf_cert(&s.domain);
+            let key = state.tls_paths.leaf_key(&s.domain);
+            // A site set to HTTPS whose leaf has gone — the CA regenerated, the
+            // data directory moved, the file pruned — is otherwise quietly
+            // served over http while the app keeps advertising its https URL.
+            // Re-issuing is what the user would have asked for, and it is
+            // cheap: a keypair and one signature. If it fails the route stays
+            // degraded and the front proxy answers that address with a page
+            // saying so, rather than letting another site answer it.
+            if s.https && !(cert.exists() && key.exists()) {
+                if let Err(e) = state.ca.issue_leaf(&state.tls_paths, &s.domain) {
+                    tracing::warn!(
+                        "{}: certificate is missing and could not be re-issued: {e}",
+                        s.domain
+                    );
+                }
+            }
+            wppond_router::SiteRoute {
+                site_id: s.id,
+                server_name: s.domain.clone(),
+                upstream_host: "127.0.0.1".into(),
+                upstream_http_port: s.http_port,
+                leaf_cert_path: cert,
+                leaf_key_path: key,
+                localhost_http_port: s.http_port,
+                https: s.https,
+            }
         })
         .collect())
 }
