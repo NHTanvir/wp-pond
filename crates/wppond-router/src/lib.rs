@@ -104,9 +104,11 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     s.push_str("  default_type application/octet-stream;\n");
     s.push_str("  sendfile on;\n\n");
     for r in routes {
+        let https = serves_https(r);
+
         // Bind loopback only: *.local resolves to 127.0.0.1, and listening on all
         // interfaces (`listen 80;`) trips the Windows Firewall prompt on first run.
-        if !r.https {
+        if !https {
             s.push_str("  server {\n");
             s.push_str("    listen 127.0.0.1:80;\n");
             s.push_str(&format!("    server_name {};\n", r.server_name));
@@ -150,6 +152,23 @@ pub fn render_router_conf(routes: &[SiteRoute]) -> Result<String, RouterError> {
     }
     s.push_str("}\n");
     Ok(s)
+}
+
+/// Whether this route ends up with a 443 server block.
+///
+/// nginx refuses to load a configuration naming a certificate it cannot open,
+/// so a site whose leaf was pruned, or whose data directory moved, would stop
+/// the front proxy for *every* site on the machine. Serving that one site over
+/// http is degraded but reachable, and turning its HTTPS switch back on
+/// re-issues the certificate.
+///
+/// It is one predicate because the generator is not the only thing that has to
+/// answer this question: the readiness probe waits for a port to start
+/// accepting and kills the master when it does not, so a route counted as HTTPS
+/// there but emitted as plain http here takes the whole proxy down — the exact
+/// outcome the certificate check exists to prevent.
+fn serves_https(r: &SiteRoute) -> bool {
+    r.https && r.leaf_cert_path.exists() && r.leaf_key_path.exists()
 }
 
 /// What stands between us and a privileged port.
@@ -466,8 +485,11 @@ impl NginxRouter {
         let mut child = cmd.spawn()?;
 
         // Wait on a port this config actually listens on: with no https site
-        // there is no 443 server block, so waiting for it would always time out.
-        let ready_port = if routes.iter().any(|r| r.https) {
+        // there is no 443 server block, so waiting for it would always time
+        // out. `serves_https` is the same predicate the generator used, so a
+        // site whose certificate is missing cannot make this wait for a
+        // listener that was never emitted.
+        let ready_port = if routes.iter().any(serves_https) {
             443
         } else {
             80
@@ -600,6 +622,8 @@ impl Router for NginxRouter {
 mod tests {
     use super::*;
 
+    /// A site with HTTPS on and a leaf that is *not* on disk — the degraded
+    /// case. Tests that need a real 443 block call [`with_certs`] on it.
     fn route() -> SiteRoute {
         SiteRoute {
             site_id: 1,
@@ -613,15 +637,59 @@ mod tests {
         }
     }
 
+    /// A directory of this test's own, so cases that need the leaf to exist do
+    /// not race each other through a shared name.
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wppond-router-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Point a route at leaf files that are actually there. The generator only
+    /// checks for their presence, so the contents never have to parse.
+    fn with_certs(mut r: SiteRoute, dir: &Path) -> SiteRoute {
+        let cert = dir.join(format!("{}-cert.pem", r.server_name));
+        let key = dir.join(format!("{}-key.pem", r.server_name));
+        std::fs::write(&cert, "leaf").unwrap();
+        std::fs::write(&key, "key").unwrap();
+        r.leaf_cert_path = cert;
+        r.leaf_key_path = key;
+        r
+    }
+
     #[test]
     fn router_conf_terminates_tls_and_proxies() {
-        let c = render_router_conf(&[route()]).unwrap();
+        let dir = tmp("tls");
+        let c = render_router_conf(&[with_certs(route(), &dir)]).unwrap();
         assert!(c.contains("listen 127.0.0.1:443 ssl;"));
         assert!(c.contains("server_name demo.local;"));
         assert!(c.contains("proxy_pass http://127.0.0.1:10000;"));
         assert!(c.contains("return 301 https://$host$request_uri;"));
-        assert!(c.contains("D:/wppond/data/ca/sites/demo.local/cert.pem"));
-        assert!(!c.contains("\\"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// nginx reads the config on Windows too, where a `\` is an escape.
+    #[test]
+    fn windows_leaf_paths_reach_the_config_with_forward_slashes() {
+        assert_eq!(
+            fwd(&PathBuf::from(
+                "D:\\wppond\\data\\ca\\sites\\demo.local\\cert.pem"
+            )),
+            "D:/wppond/data/ca/sites/demo.local/cert.pem"
+        );
+    }
+
+    /// One site's missing leaf must cost that site its 443 block and nothing
+    /// more — not the front proxy, and not a wait on a listener nothing emitted.
+    #[test]
+    fn a_missing_leaf_serves_that_site_over_http() {
+        let c = render_router_conf(&[route()]).unwrap();
+        assert!(c.contains("listen 127.0.0.1:80;"));
+        assert!(!c.contains("listen 127.0.0.1:443 ssl;"));
+        assert!(!c.contains("return 301 https://$host$request_uri;"));
+        // What the readiness probe will wait on, decided by the same predicate.
+        assert!(![route()].iter().any(serves_https));
     }
 
     #[test]
@@ -731,8 +799,10 @@ mod tests {
     fn nginx_router_writes_conf_and_dirs() {
         let dir = std::env::temp_dir().join(format!("wppond-router-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let r = NginxRouter::new(PathBuf::from("nginx.exe"), dir.clone());
-        let path = r.render_and_write(&[route()]).unwrap();
+        // The leaf has to be on disk for this site to reach 443 at all now.
+        let path = r.render_and_write(&[with_certs(route(), &dir)]).unwrap();
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("server_name demo.local;"));
