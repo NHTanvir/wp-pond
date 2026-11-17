@@ -1063,6 +1063,12 @@ if ($path !== '/' && file_exists($file)) {{
     if (is_dir($file)) {{
         $index = rtrim($file, '/') . '/index.php';
         if (file_exists($index)) {{
+            // Served at /wp-admin, relative admin links resolve to the site root.
+            if (substr($path, -1) !== '/') {{
+                $query = parse_url($_SERVER['REQUEST_URI'], PHP_URL_QUERY);
+                header('Location: ' . $path . '/' . ($query ? '?' . $query : ''), true, 301);
+                return true;
+            }}
             $rel = rtrim($path, '/') . '/index.php';
             $_SERVER['SCRIPT_FILENAME'] = $index;
             $_SERVER['SCRIPT_NAME'] = $rel;
@@ -1535,6 +1541,19 @@ mod tests {
                 "{var} must be corrected for the target script"
             );
         }
+    }
+
+    #[test]
+    fn the_router_redirects_a_directory_to_its_trailing_slash() {
+        let r = config::render_wp_router(false);
+        // At /wp-admin the admin's relative menu links resolve to the front page.
+        let redirect = r.find("header('Location: '").expect("slash redirect");
+        let run = r.find("require $index;").expect("directory index");
+        assert!(
+            redirect < run,
+            "the redirect must come before the index runs"
+        );
+        assert!(r.contains("301"));
     }
 
     #[test]
