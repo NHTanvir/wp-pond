@@ -1063,6 +1063,12 @@ if ($path !== '/' && file_exists($file)) {{
     if (is_dir($file)) {{
         $index = rtrim($file, '/') . '/index.php';
         if (file_exists($index)) {{
+            // Served at /wp-admin, relative admin links resolve to the site root.
+            if (substr($path, -1) !== '/') {{
+                $query = parse_url($_SERVER['REQUEST_URI'], PHP_URL_QUERY);
+                header('Location: ' . $path . '/' . ($query ? '?' . $query : ''), true, 301);
+                return true;
+            }}
             $rel = rtrim($path, '/') . '/index.php';
             $_SERVER['SCRIPT_FILENAME'] = $index;
             $_SERVER['SCRIPT_NAME'] = $rel;
