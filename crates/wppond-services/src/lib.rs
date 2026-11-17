@@ -1544,6 +1544,19 @@ mod tests {
     }
 
     #[test]
+    fn the_router_redirects_a_directory_to_its_trailing_slash() {
+        let r = config::render_wp_router(false);
+        // At /wp-admin the admin's relative menu links resolve to the front page.
+        let redirect = r.find("header('Location: '").expect("slash redirect");
+        let run = r.find("require $index;").expect("directory index");
+        assert!(
+            redirect < run,
+            "the redirect must come before the index runs"
+        );
+        assert!(r.contains("301"));
+    }
+
+    #[test]
     fn apache_config_proxies_php_and_serves_the_rest_itself() {
         let mut spec = spec();
         spec.web_server = "apache".into();
