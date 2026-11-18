@@ -73,6 +73,18 @@ jobs:
             if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
           done
 
+      # php.net's and MySQL's Windows builds link the Visual C++ runtime, which
+      # Windows does not ship. They travel with the app as `vcruntime\` and
+      # are deployed beside each binary at install time (wincrt.rs). Passed as
+      # an extra config so a developer's local bundle, without the folder,
+      # still builds.
+      - name: Collect the Visual C++ runtimes
+        shell: pwsh
+        run: |
+          ./scripts/collect-vcruntime.ps1 -Arch ${{ matrix.arch }} -Out crates/wppond-app/vcruntime
+          '{"bundle":{"resources":["../../dist/manifests/runtime-manifest.json","vcruntime/**/*"]}}' |
+            Set-Content -Encoding ascii crates/wppond-app/tauri.vcruntime.conf.json
+
       # Signing does not clear SmartScreen by itself: since 2024 OV and EV
       # build reputation the same way, over download volume. What it changes
       # is the dialog — a named publisher and a one-click "Run anyway" instead
@@ -94,12 +106,13 @@ jobs:
         shell: bash
         run: |
           cargo tauri build --target ${{ matrix.target }} --bundles nsis \
+            --config tauri.vcruntime.conf.json \
             --config "{\"bundle\":{\"windows\":{\"signCommand\":\"trusted-signing-cli -e ${{ vars.AZURE_ENDPOINT }} -a ${{ vars.AZURE_CODE_SIGNING_NAME }} -c ${{ vars.AZURE_CERT_PROFILE_NAME }} %1\"}}}"
 
       - name: Build GUI bundle (unsigned)
         if: env.AZURE_CLIENT_ID == ''
         working-directory: crates/wppond-app
-        run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
+        run: cargo tauri build --target ${{ matrix.target }} --bundles nsis --config tauri.vcruntime.conf.json
 
       # Tauri's NSIS installs to %LOCALAPPDATA%\<productName> in currentUser
       # mode, not the ...\Programs\ layout the old hand-written CLI installer
@@ -124,6 +137,45 @@ jobs:
           }
           "APP_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "app and helper both installed"
+
+      # The runtimes must land where wincrt.rs looks for them, and WP Pond's own
+      # executables must not need them at all (crt-static, .cargo/config.toml):
+      # the build machine has the redistributables installed, so starting here
+      # proves neither.
+      - name: Check the installed runtimes and the app's own imports
+        shell: pwsh
+        run: |
+          $need = @('vcruntime140.dll', 'msvcp140.dll', 'msvcr110.dll', 'msvcp110.dll')
+          if ('${{ matrix.arch }}' -eq 'x64') { $need += 'vcruntime140_1.dll' }
+          else { $need += 'Microsoft.VC90.CRT\msvcr90.dll', 'Microsoft.VC90.CRT\Microsoft.VC90.CRT.manifest' }
+          foreach ($f in $need) {
+            $p = Join-Path $env:APP_DIR "vcruntime\$f"
+            if (-not (Test-Path $p)) { throw "missing from the install: vcruntime\$f" }
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object FullName -Match 'Hostx64\\x64' | Select-Object -First 1
+          foreach ($exe in 'wppond-app.exe', 'wppond-helper.exe') {
+            $deps = & $dumpbin.FullName /nologo /dependents (Join-Path $env:APP_DIR $exe)
+            $crt = $deps | Where-Object { $_ -match '(vcruntime|msvcp)\d+' }
+            if ($crt) { throw "$exe still imports $($crt -join ', ') — crt-static did not apply" }
+          }
+          Write-Host 'runtimes installed; app and helper import no Visual C++ runtime'
+
+      # Create real sites and fetch them: PHP, the database, nginx and WP-CLI
+      # all have to work together for that, which is what a user needs. The
+      # CLI drives the same library code as the GUI, and gets the same
+      # `vcruntime` folder beside it that the installer puts beside the app.
+      - name: Create and serve WordPress sites
+        shell: pwsh
+        run: |
+          cargo build -p wppond-cli --release --target ${{ matrix.target }}
+          $bin = "target/${{ matrix.target }}/release"
+          Copy-Item -Recurse -Force crates/wppond-app/vcruntime "$bin/vcruntime"
+          Copy-Item "crates/wppond-app/binaries/wppond-helper-${{ matrix.target }}.exe" "$bin/wppond-helper.exe"
+          $cases = '8.5.12:latest,8.2.28:6.4,7.4.33:5.9,7.0.33:5.0,5.6.40:4.9'
+          if ('${{ matrix.arch }}' -eq 'x86') { $cases += ',5.4.45:4.0,5.3.29:3.9,5.2.17:3.7' }
+          ./scripts/windows-e2e.ps1 -Cli "$bin/wppond-cli.exe" -Cases $cases
 
       # Launch the installed GUI and require it to still be alive afterwards.
       # A Tauri app that cannot create its WebView2 window exits almost at
