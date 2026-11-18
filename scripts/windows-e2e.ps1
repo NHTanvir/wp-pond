@@ -8,7 +8,7 @@
 # the build machine has the redistributables installed, so a site starting here
 # would not by itself prove a clean machine has what it needs.
 #
-# Usage: windows-e2e.ps1 -Cli <path to wppond-cli.exe> -Cases 8.5.12:latest,5.6.40:4.9
+# Usage: windows-e2e.ps1 -Cli <path to wppond.exe, the wppond-cli binary> -Cases 8.5.12:latest,5.6.40:4.9
 param(
     [Parameter(Mandatory)][string]$Cli,
     [Parameter(Mandatory)][string[]]$Cases
