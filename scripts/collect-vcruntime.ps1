@@ -6,8 +6,7 @@
 # Nothing here is installed on the build machine. Every file comes from a
 # Microsoft redistributable: VC14x from the Visual Studio installation's own
 # Redist folder, VC11 and VC9 from the official redistributable installers,
-# pinned by SHA-256 and unpacked with an administrative install, which only
-# extracts files.
+# pinned by SHA-256 and unpacked from their embedded cabinets, never run.
 #
 # Usage: collect-vcruntime.ps1 -Arch x64|x86 -Out <dir>
 param(
@@ -27,15 +26,61 @@ function Get-Pinned([string]$Url, [string]$Sha256, [string]$Dest) {
     if ($got -ne $Sha256) { throw "checksum mismatch for $Url`n expected $Sha256`n got      $got" }
 }
 
-# An administrative install lays the package's files out under TARGETDIR
-# without registering or installing anything.
-function Expand-Msi([string]$Msi, [string]$Dest) {
-    $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$Msi`"", '/qn', "TARGETDIR=`"$Dest`"" -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "msiexec /a $Msi failed with $($p.ExitCode)" }
+# Write out every cabinet embedded in a file. Both redistributables keep their
+# payload in cabinets inside the .exe (a cabinet self-extractor for 2008, a
+# WiX Burn attached container for 2012), so carving them out and handing them
+# to Windows' own expand.exe unpacks them without running the installer —
+# running it, even with Burn's /layout, does not reliably write the payload.
+function Save-Cabinets([string]$File, [string]$Dest) {
+    New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+    $bytes = [IO.File]::ReadAllBytes($File)
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $n = 0
+    $i = $text.IndexOf("MSCF`0`0`0`0", [StringComparison]::Ordinal)
+    while ($i -ge 0) {
+        $size = [BitConverter]::ToUInt32($bytes, $i + 8)
+        if ($size -gt 36 -and $i + $size -le $bytes.Length) {
+            $cab = Join-Path $Dest "embedded$n.cab"
+            $fs = [IO.File]::Create($cab)
+            try { $fs.Write($bytes, $i, [int]$size) } finally { $fs.Dispose() }
+            $n++
+            $i = $text.IndexOf("MSCF`0`0`0`0", $i + [int]$size, [StringComparison]::Ordinal)
+        } else {
+            $i = $text.IndexOf("MSCF`0`0`0`0", $i + 4, [StringComparison]::Ordinal)
+        }
+    }
+    if ($n -eq 0) { throw "no cabinet found in $File" }
 }
 
-function Find-One([string]$Root, [string]$Name) {
-    $f = Get-ChildItem -Path $Root -Recurse -File -Filter $Name | Select-Object -First 1
+# Expand every cabinet under $Root, then any cabinet that produced, until
+# nothing new appears: the 2012 container holds the MSIs' own cabinets.
+function Expand-All([string]$Root) {
+    $done = @{}
+    do {
+        $new = @(Get-ChildItem $Root -Recurse -File | Where-Object {
+            -not $done[$_.FullName] -and $_.Length -gt 36 -and
+            [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_.FullName)[0..3]) -eq 'MSCF'
+        })
+        foreach ($c in $new) {
+            $done[$c.FullName] = $true
+            $dir = "$($c.FullName).x"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            # A stray "MSCF" in machine code is not a cabinet; whatever is
+            # really needed is checked for by name afterwards.
+            & expand.exe -F:* $c.FullName $dir | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "not a usable cabinet: $($c.FullName)" }
+        }
+    } while ($new.Count -gt 0)
+}
+
+# Pick a DLL by what it says it is rather than by its name in the cabinet,
+# which is an internal key (F_CENTRAL_msvcr110_x64, …), and take the newest
+# build when there are several.
+function Find-Dll([string]$Root, [string]$Name) {
+    $f = Get-ChildItem $Root -Recurse -File | Where-Object {
+        $_.VersionInfo.OriginalFilename -and
+        $_.VersionInfo.OriginalFilename.Trim() -ieq $Name
+    } | Sort-Object { [version]($_.VersionInfo.FileVersionRaw) } | Select-Object -Last 1
     if (-not $f) { throw "$Name not found under $Root" }
     $f
 }
@@ -63,15 +108,12 @@ $vc11 = @{
 }[$Arch]
 $exe = Join-Path $work 'vcredist2012.exe'
 Get-Pinned $vc11.url $vc11.sha $exe
-# A WiX Burn bundle: /layout writes its embedded MSIs out without running them.
-$layout = Join-Path $work 'vc11-layout'
-$p = Start-Process $exe -ArgumentList '/layout', "`"$layout`"", '/quiet', '/norestart' -Wait -PassThru
-if ($p.ExitCode -ne 0) { throw "vcredist 2012 /layout failed with $($p.ExitCode)" }
-$msi = Get-ChildItem $layout -Recurse -Filter 'vc_runtimeMinimum_*.msi' | Select-Object -First 1
-if (-not $msi) { throw "no vc_runtimeMinimum MSI in the 2012 layout" }
 $x11 = Join-Path $work 'vc11'
-Expand-Msi $msi.FullName $x11
-foreach ($n in 'msvcr110.dll', 'msvcp110.dll') { Copy-Item (Find-One $x11 $n).FullName $Out }
+Save-Cabinets $exe $x11
+Expand-All $x11
+foreach ($n in 'msvcr110.dll', 'msvcp110.dll') {
+    Copy-Item (Find-Dll $x11 $n).FullName (Join-Path $Out $n)
+}
 Write-Host 'VC11 from the Visual C++ 2012 Update 4 redistributable'
 
 # --- VC9 (PHP 5.3, 5.4; php.net built those for x86 only) ---------------------
@@ -79,12 +121,9 @@ if ($Arch -eq 'x86') {
     $exe = Join-Path $work 'vcredist2008.exe'
     Get-Pinned 'https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x86.exe' `
         '8742bcbf24ef328a72d2a27b693cc7071e38d3bb4b9b44dec42aa3d2c8d61d92' $exe
-    # A cabinet self-extractor around vc_red.msi.
-    $sfx = Join-Path $work 'vc9-sfx'
-    & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$sfx" $exe | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "7z could not unpack the 2008 redistributable" }
     $x9 = Join-Path $work 'vc9'
-    Expand-Msi (Find-One $sfx 'vc_red.msi').FullName $x9
+    Save-Cabinets $exe $x9
+    Expand-All $x9
 
     # VC9 binaries bind the CRT through an embedded manifest, so the DLLs are
     # useless loose: they must be a private assembly — a folder named after
@@ -94,7 +133,7 @@ if ($Arch -eq 'x86') {
     # the manifest declares that version over the binary-compatible SP1 files.
     $asm = New-Item -ItemType Directory -Force -Path (Join-Path $Out 'Microsoft.VC90.CRT')
     foreach ($n in 'msvcr90.dll', 'msvcp90.dll') {
-        Copy-Item (Find-One $x9 $n).FullName $asm.FullName
+        Copy-Item (Find-Dll $x9 $n).FullName (Join-Path $asm.FullName $n)
     }
     @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
