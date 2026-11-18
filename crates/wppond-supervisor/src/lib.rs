@@ -573,6 +573,9 @@ impl Supervisor {
             g.drain().map(|(_, mp)| mp).collect()
         };
         for mp in drained {
+            if let Some(job) = mp.job.lock().expect("job mutex poisoned").as_ref() {
+                job.release();
+            }
             // Dropping would close the Job Object (Windows) or signal the
             // process group (Unix); forgetting is how the child is kept.
             std::mem::forget(mp);
