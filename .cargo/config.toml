@@ -7,3 +7,14 @@
 
 [net]
 git-fetch-with-cli = true
+
+# Link the C runtime statically into WP Pond's own Windows executables (app,
+# helper, CLI). The MSVC default links vcruntime140.dll dynamically, and a
+# clean Windows 10/11 does not have it, so the app would fail to start before
+# showing anything. The runtimes for the *bundled* PHP and MySQL builds are a
+# separate matter, handled by crates/wppond-runtime/src/wincrt.rs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
