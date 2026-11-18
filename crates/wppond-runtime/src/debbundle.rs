@@ -308,7 +308,29 @@ pub struct PhpLayout {
 
 /// Resolve the layout of the PHP installed at `install_dir` for `version`.
 pub fn php_layout(install_dir: &Path, version: &str) -> PhpLayout {
-    match bundle_for(version) {
+    php_layout_for(install_dir, version, crate::Platform::current())
+}
+
+/// [`php_layout`] for an explicit platform.
+///
+/// The package bundles are a Linux artifact. The lookup is by version alone,
+/// so without the platform check a Windows site on 5.4.45, 7.0.33 or 7.4.33 —
+/// versions that happen to have a Linux bundle — was handed `usr/bin/php…`, an
+/// `LD_LIBRARY_PATH` and a list of `.so` extensions, and could never start.
+pub fn php_layout_for(install_dir: &Path, version: &str, platform: crate::Platform) -> PhpLayout {
+    if platform.is_windows() {
+        // php.net's archives: php.exe at the root and php-cgi.exe beside it
+        // for the releases that predate `php -S`. `ext_dir` stays unset: it
+        // means "a directory of .so files" to the php.ini renderer, which finds
+        // the Windows DLLs in <install>/ext itself.
+        return PhpLayout {
+            bin: install_dir.join("php.exe"),
+            fcgi: (!has_builtin_server(version)).then(|| install_dir.join("php-cgi.exe")),
+            lib_path: None,
+            ext_dir: None,
+        };
+    }
+    match bundle_for(version).filter(|_| platform == crate::Platform::LinuxX64) {
         Some(b) => {
             let paths = library_paths(install_dir)
                 .iter()
@@ -326,7 +348,7 @@ pub fn php_layout(install_dir: &Path, version: &str) -> PhpLayout {
         }
         // static-php builds compile every extension in and link statically.
         None => PhpLayout {
-            bin: install_dir.join(format!("php{}", std::env::consts::EXE_SUFFIX)),
+            bin: install_dir.join("php"),
             fcgi: None,
             lib_path: None,
             ext_dir: None,
@@ -475,5 +497,20 @@ mod tests {
         a.extend_from_slice(payload);
         assert_eq!(ar_member(&a, "data.tar").as_deref(), Some(&payload[..]));
         assert_eq!(ar_member(&a, "control.tar"), None);
+    }
+
+    #[test]
+    fn windows_never_gets_the_linux_package_layout() {
+        let dir = Path::new("C:/pond/php/7.4.33");
+        // 7.4.33 has a Linux bundle; on Windows that must not matter.
+        assert!(bundle_for("7.4.33").is_some());
+        let l = php_layout_for(dir, "7.4.33", crate::Platform::WindowsX64);
+        assert_eq!(l.bin, dir.join("php.exe"));
+        assert!(l.lib_path.is_none());
+        assert!(l.fcgi.is_none(), "7.4 serves via `php -S`");
+
+        // Before 5.4 there is no built-in server; php-cgi.exe answers FastCGI.
+        let old = php_layout_for(dir, "5.3.29", crate::Platform::WindowsX86);
+        assert_eq!(old.fcgi, Some(dir.join("php-cgi.exe")));
     }
 }
