@@ -67,8 +67,13 @@ function Expand-All([string]$Root) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
             # A stray "MSCF" in machine code is not a cabinet; whatever is
             # really needed is checked for by name afterwards.
+            # expand.exe refuses the 2008 self-extractor's cabinet, which 7-Zip
+            # (on every Windows runner) reads; either one is enough.
             & expand.exe -F:* $c.FullName $dir | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Host "not a usable cabinet: $($c.FullName)" }
+            if ($LASTEXITCODE -ne 0) {
+                & (Join-Path $env:ProgramFiles '7-Zip\7z.exe') x -y "-o$dir" $c.FullName | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Host "not a usable cabinet: $($c.FullName)" }
+            }
         }
     } while ($new.Count -gt 0)
 }
