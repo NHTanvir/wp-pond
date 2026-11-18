@@ -171,6 +171,8 @@ jobs:
       # CLI drives the same library code as the GUI, and gets the same
       # `vcruntime` folder beside it that the installer puts beside the app.
       - name: Create and serve WordPress sites
+        # A site that hangs instead of failing must still end the job.
+        timeout-minutes: 60
         shell: pwsh
         run: |
           cargo build -p wppond-cli --release --target ${{ matrix.target }}
