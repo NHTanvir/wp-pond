@@ -76,10 +76,34 @@ pub fn mariadb_needs_glibc(version: &str) -> (u32, u32) {
 
 /// Whether this machine can actually run a given MariaDB release.
 pub fn mariadb_runs_here(version: &str) -> bool {
-    match crate::debbundle::host_glibc() {
+    mariadb_runs_on(version, Platform::current(), crate::debbundle::host_glibc())
+}
+
+/// [`mariadb_runs_here`] for an explicit platform and glibc.
+///
+/// The architecture is checked as well as the libc. On 32-bit Windows glibc is
+/// unknown, so a glibc-only check said yes to the configured default (11.8.8),
+/// and every new site there asked for a `win32` package that was never built.
+pub fn mariadb_runs_on(version: &str, platform: Platform, glibc: Option<(u32, u32)>) -> bool {
+    if platform == Platform::WindowsX86 {
+        let v = parse_semver(version);
+        return v <= MARIADB_NEWEST_WIN32 && v >= MARIADB_OLDEST_WP;
+    }
+    match glibc {
         Some(host) => mariadb_needs_glibc(version) <= host,
         // Unknown (not glibc, or `ldd` unavailable): do not hide anything.
         None => true,
+    }
+}
+
+/// The MariaDB to fall back to when the configured default cannot run here
+/// and no version list could be fetched.
+pub fn mariadb_fallback(platform: Platform) -> &'static str {
+    match platform {
+        // The last win32 package there is.
+        Platform::WindowsX86 => "10.1.48",
+        // The last series measured to run on the oldest supported Linux.
+        _ => "11.4.5",
     }
 }
 
@@ -564,6 +588,21 @@ mod tests {
         let got = mysql_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["9.4.0", "8.0.43"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_mariadb_is_refused_on_32_bit_windows() {
+        // 11.8.8 has no win32 package; saying it runs there made every new
+        // 32-bit site download a 404.
+        assert!(!mariadb_runs_on("11.8.8", Platform::WindowsX86, None));
+        assert!(mariadb_runs_on("10.1.48", Platform::WindowsX86, None));
+        assert!(!mariadb_runs_on("5.5.68", Platform::WindowsX86, None));
+        assert!(mariadb_runs_on("11.8.8", Platform::WindowsX64, None));
+        assert!(mariadb_runs_on(
+            mariadb_fallback(Platform::WindowsX86),
+            Platform::WindowsX86,
+            None
+        ));
     }
 
     #[test]
