@@ -227,6 +227,16 @@ jobs:
              out/wppond-helper.exe
           ls -la out
 
+      # The portable archive is built here, from the binaries and runtimes this
+      # job just tested, so it can never be assembled without `vcruntime\`.
+      - name: Package the portable zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          ./scripts/package-portable.ps1 -Arch ${{ matrix.arch }} -Version $version `
+            -App out/wppond-app.exe -Helper out/wppond-helper.exe `
+            -Vcruntime crates/wppond-app/vcruntime -Out out
+
       - uses: actions/upload-artifact@v4
         with:
           name: wp-pond-gui-windows-${{ matrix.arch }}
