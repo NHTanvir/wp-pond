@@ -1,17 +1,26 @@
 WP Pond — Third-Party Notices
 =============================
 
-WP Pond bundles (downloads on demand from official sources) the following
-third-party software. Each retains its own license; WP Pond redistributes none
-of it in the installer.
+Downloaded on demand from their official sources, never shipped with WP Pond.
+Each retains its own license:
 
-- PHP (static-php-cli builds) ......... PHP License v3.01
+- PHP (php.net Windows builds; static-php-cli and Ubuntu builds on Linux)
+  ..................................... PHP License v3.01
 - MariaDB Server ...................... GPLv2
+- MySQL Community Server .............. GPLv2
 - nginx ............................... BSD 2-Clause
 - WP-CLI .............................. MIT
 - Mailpit ............................. MIT
 - Adminer ............................. Apache-2.0 OR GPL-2.0
 - mkcert (reference) .................. BSD 3-Clause
+
+Shipped with WP Pond on Windows, in the vcruntime\ folder:
+
+- Microsoft Visual C++ runtime libraries (vcruntime140*.dll, msvcp140*.dll,
+  msvcr110.dll, msvcp110.dll, and on 32-bit Windows Microsoft.VC90.CRT),
+  redistributed unmodified as "Distributable Code" under the Microsoft Visual
+  Studio and Visual C++ Redistributable license terms. PHP and MySQL's Windows
+  builds need them; WP Pond itself links its C runtime statically.
 
 The aggregated, per-version license texts are harvested into
 THIRD-PARTY-NOTICES at install time by wppond-runtime (see plan §3).
