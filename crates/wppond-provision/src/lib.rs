@@ -322,7 +322,26 @@ impl Provisioner {
             ProvisionStep::Config,
             ProvisionStep::CoreInstall,
         ];
-        for (i, args) in provisioning_sequence(spec, &wp).iter().enumerate() {
+        // Unpack core here rather than through `wp core download` whenever the
+        // archive is already cached. WP-CLI extracts with PHP's PharData, which
+        // cuts ustar names longer than 100 bytes (WordPress 7.1 ships
+        // `…/Contracts/WithRequestAuthenticationInterface.php`) down to a name
+        // ending in "." — which Windows cannot create — and then falls back to
+        // a `tar` that Windows 10 before 1803 does not have at all. The Rust
+        // reader handles long names, and needs nothing from the host.
+        let own_archive = self
+            .wp_archive
+            .as_ref()
+            .filter(|_| spec.locale.as_deref().is_none_or(|l| l == "en_US"));
+        if let Some(archive) = own_archive {
+            legacy::unpack_core(archive, &spec.site_path)?;
+        }
+        let skip = usize::from(own_archive.is_some());
+        for (i, args) in provisioning_sequence(spec, &wp)
+            .iter()
+            .enumerate()
+            .skip(skip)
+        {
             self.run_wp(args, &spec.site_path)
                 .await
                 .map_err(|(code, stderr)| ProvisionError::WpCli {
@@ -358,19 +377,25 @@ impl Provisioner {
             return self.change_core_version_legacy(spec).await;
         }
         let wp = WpCli::new(&self.php_bin, &self.wp_phar, &spec.site_path);
-        let update = wp.args(&[
-            "core",
-            "update",
-            &format!("--version={}", spec.wp_version),
-            "--force",
-        ]);
-        self.run_wp(&update, &spec.site_path)
-            .await
-            .map_err(|(code, stderr)| ProvisionError::WpCli {
-                step: ProvisionStep::Download,
-                code,
-                stderr,
-            })?;
+        // Same reason as in `create_site`: WP-CLI's own extraction breaks on
+        // Windows for any release with a path over 100 bytes.
+        if let Some(archive) = &self.wp_archive {
+            legacy::unpack_core(archive, &spec.site_path)?;
+        } else {
+            let update = wp.args(&[
+                "core",
+                "update",
+                &format!("--version={}", spec.wp_version),
+                "--force",
+            ]);
+            self.run_wp(&update, &spec.site_path)
+                .await
+                .map_err(|(code, stderr)| ProvisionError::WpCli {
+                    step: ProvisionStep::Download,
+                    code,
+                    stderr,
+                })?;
+        }
         // A version change is a schema change often enough that skipping this
         // leaves the site showing the "database update required" screen.
         let upgrade = wp.args(&["core", "update-db"]);
