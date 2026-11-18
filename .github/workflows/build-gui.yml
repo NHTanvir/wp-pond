@@ -33,6 +33,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # php.net's and MySQL's Windows builds link the Visual C++ runtime, which
+      # Windows does not ship. They travel with the app as `vcruntime\` and
+      # are deployed beside each binary at install time (wincrt.rs). Passed as
+      # an extra config so a developer's local bundle, without the folder,
+      # still builds. First, so a broken download fails in seconds rather
+      # than after the toolchain has compiled.
+      - name: Collect the Visual C++ runtimes
+        shell: pwsh
+        run: |
+          ./scripts/collect-vcruntime.ps1 -Arch ${{ matrix.arch }} -Out crates/wppond-app/vcruntime
+          '{"bundle":{"resources":["../../dist/manifests/runtime-manifest.json","vcruntime/**/*"]}}' |
+            Set-Content -Encoding ascii crates/wppond-app/tauri.vcruntime.conf.json
+
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
 
@@ -72,18 +85,6 @@ jobs:
                    "target/${{ matrix.target }}/release/build/wppond-helper.exe"; do
             if [ -e "$D" ]; then ls -ld "$D"; rm -rf "$D"; echo "cleared $D"; fi
           done
-
-      # php.net's and MySQL's Windows builds link the Visual C++ runtime, which
-      # Windows does not ship. They travel with the app as `vcruntime\` and
-      # are deployed beside each binary at install time (wincrt.rs). Passed as
-      # an extra config so a developer's local bundle, without the folder,
-      # still builds.
-      - name: Collect the Visual C++ runtimes
-        shell: pwsh
-        run: |
-          ./scripts/collect-vcruntime.ps1 -Arch ${{ matrix.arch }} -Out crates/wppond-app/vcruntime
-          '{"bundle":{"resources":["../../dist/manifests/runtime-manifest.json","vcruntime/**/*"]}}' |
-            Set-Content -Encoding ascii crates/wppond-app/tauri.vcruntime.conf.json
 
       # Signing does not clear SmartScreen by itself: since 2024 OV and EV
       # build reputation the same way, over download volume. What it changes
