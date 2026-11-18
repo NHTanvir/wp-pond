@@ -49,9 +49,12 @@ jobs:
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
 
+      # Saved even when a later step fails: those steps are the ones being
+      # iterated on, and without this every retry recompiles from nothing.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
