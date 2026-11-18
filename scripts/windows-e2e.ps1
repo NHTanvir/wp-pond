@@ -29,19 +29,22 @@ function Get-Imports([string]$Pe) {
 
 # The runtimes Windows does not ship. ucrtbase/api-ms-win-crt-* are part of
 # Windows 10 and later, and msvcrt.dll has been part of Windows forever.
+# An extension in ext\ resolves its imports from the directory of the exe that
+# loads it, so a runtime in the root of $Dir serves ext\ as well.
 function Test-RuntimesBeside([string]$Dir) {
     $missing = @()
     $pes = @(Get-ChildItem $Dir -File -Include *.exe, *.dll -Recurse -Depth 1 |
-        Where-Object { $_.DirectoryName -notmatch 'Microsoft\.VC90\.CRT' })
+        Where-Object { $_.DirectoryName -notmatch 'Microsoft\.VC90\.CRT' } |
+        # PHP 5.2's MSSQL client, used only by php_mssql, which is never enabled.
+        Where-Object Name -ne 'ntwdblib.dll')
     foreach ($pe in $pes) {
         foreach ($dll in Get-Imports $pe.FullName) {
             if ($dll -notmatch '^(vcruntime|msvcp|msvcr)\d') { continue }
-            if ($dll -match '^msvcrt\.dll$') { continue }
-            $here = Join-Path $pe.DirectoryName $dll
-            $asm = Join-Path $pe.DirectoryName "Microsoft.VC90.CRT\$dll"
-            if (-not (Test-Path $here) -and -not (Test-Path $asm)) {
-                $missing += "$($pe.Name) -> $dll"
+            $found = @($pe.DirectoryName, $Dir) | Where-Object {
+                (Test-Path (Join-Path $_ $dll)) -or
+                (Test-Path (Join-Path $_ "Microsoft.VC90.CRT\$dll"))
             }
+            if (-not $found) { $missing += "$($pe.Name) -> $dll" }
         }
     }
     $missing | Sort-Object -Unique
