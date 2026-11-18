@@ -65,6 +65,24 @@ mod imp {
         pub fn request_terminate(&self) -> bool {
             false
         }
+
+        /// Let the job's processes outlive this one. Leaking the handle is not
+        /// enough: Windows closes every handle a process holds when it exits,
+        /// and that close is what kill-on-close acts on — so a headless
+        /// `create` took the site down the moment the command returned.
+        pub fn release(&self) {
+            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // SAFETY: `job` is a live job handle owned by this value, and
+            // `info` is the struct the information class names.
+            unsafe {
+                let _ = SetInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+            }
+        }
     }
 
     impl Drop for JobGroup {
@@ -156,6 +174,31 @@ mod imp {
             )))
         }
     }
+
+    /// Stop this process's own stdin/stdout/stderr from leaking into the
+    /// services it starts.
+    ///
+    /// Windows hands a child every inheritable handle the parent holds, and
+    /// std spawns with inheritance on. The std handles a shell gives a console
+    /// program are inheritable, so without this every nginx/PHP/MariaDB a
+    /// `wppond create` or `start` leaves running keeps the caller's output pipe
+    /// open — and PowerShell, cmd or any script reading that output waits for
+    /// EOF forever after the command itself has exited. Children that are
+    /// meant to share a std handle still get it: std duplicates those
+    /// explicitly as inheritable.
+    pub fn keep_std_handles_private() {
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        use windows::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: querying and re-flagging our own std handles; a process
+            // without one (the GUI) just gets an error, which changes nothing.
+            if let Ok(h) = unsafe { GetStdHandle(which) } {
+                let _ = unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -177,6 +220,10 @@ mod imp {
                 pgid: AtomicI32::new(0),
             })
         }
+
+        /// A process group does not take its members down when this process
+        /// exits, so there is nothing to release.
+        pub fn release(&self) {}
 
         pub fn assign(&self, child: &tokio::process::Child) -> Result<(), SupervisorError> {
             let pid = child.id().ok_or(SupervisorError::NoHandle)?;
@@ -269,6 +316,10 @@ mod imp {
     pub fn pid_exe(_pid: u32) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// Unix children only receive the descriptors they are given (std sets
+    /// close-on-exec on everything else), so there is nothing to do.
+    pub fn keep_std_handles_private() {}
 }
 
 pub use imp::JobGroup;
@@ -278,4 +329,4 @@ pub fn new_job() -> Result<JobGroup, SupervisorError> {
     JobGroup::new()
 }
 
-pub use imp::{pid_alive, pid_exe, pid_start_token, signal_foreign};
+pub use imp::{keep_std_handles_private, pid_alive, pid_exe, pid_start_token, signal_foreign};

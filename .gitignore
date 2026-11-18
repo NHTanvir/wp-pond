@@ -18,3 +18,7 @@ Thumbs.db
 
 # Helper sidecar staged for the Tauri bundle by CI
 /crates/wppond-app/binaries/
+
+# Collected by CI (scripts/collect-vcruntime.ps1); never committed.
+crates/wppond-app/vcruntime/
+crates/wppond-app/tauri.vcruntime.conf.json

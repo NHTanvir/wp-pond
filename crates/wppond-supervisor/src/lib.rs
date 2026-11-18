@@ -166,8 +166,11 @@ impl ManagedProcess {
         }
 
         let mut cmd = tokio::process::Command::new(&spec.program);
+        // No service reads stdin; inheriting it only ties the service to
+        // whatever terminal or pipe started the app.
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -183,6 +186,7 @@ impl ManagedProcess {
             cmd.env(k, v);
         }
 
+        platform::keep_std_handles_private();
         let mut child = cmd.spawn()?;
         let job = platform::new_job()?;
         job.assign(&child)?;
@@ -569,6 +573,9 @@ impl Supervisor {
             g.drain().map(|(_, mp)| mp).collect()
         };
         for mp in drained {
+            if let Some(job) = mp.job.lock().expect("job mutex poisoned").as_ref() {
+                job.release();
+            }
             // Dropping would close the Job Object (Windows) or signal the
             // process group (Unix); forgetting is how the child is kept.
             std::mem::forget(mp);

@@ -514,9 +514,12 @@ pub async fn import_site(
     // to. Both `.ok()` calls used to discard the reason and the import then
     // claimed to know something it did not.
     let mut warnings = Vec::new();
+    // The MariaDB this machine can run, not the configured one: on 32-bit
+    // Windows the configured default has no package at all.
+    let fallback_db = default_db_version(state);
     let defaults = format!(
-        "PHP {}, MariaDB {}, and the database named after this site",
-        state.config.default_php, state.config.default_mariadb
+        "PHP {}, MariaDB {fallback_db}, and the database named after this site",
+        state.config.default_php
     );
     let manifest: Option<SiteManifest> =
         match std::fs::read_to_string(site_root.join(MANIFEST_FILE)) {
@@ -567,7 +570,7 @@ pub async fn import_site(
         db_version: manifest
             .as_ref()
             .map(|m| m.db_version.clone())
-            .unwrap_or_else(|| state.config.default_mariadb.clone()),
+            .unwrap_or(fallback_db),
         // The database inside the imported data directory keeps its own name.
         db_name: manifest
             .as_ref()
@@ -1135,7 +1138,11 @@ fn provisioner_for(
     core_cache: &std::path::Path,
 ) -> wppond_provision::Provisioner {
     let layout = php_layout(state, site);
-    let php_ini_needed = layout.ext_dir.is_some();
+    // Windows builds load their extensions from DLLs too; without the site's
+    // ini WP-CLI falls back to whatever php.ini sits beside php.exe, which
+    // names fewer extensions than the site itself runs with.
+    let php_ini_needed =
+        layout.ext_dir.is_some() || wppond_runtime::Platform::current().is_windows();
     wppond_provision::Provisioner::new(
         layout.bin,
         wp_phar,
@@ -1288,9 +1295,10 @@ fn ensure_site_runtimes(state: &AppState, site: &Site) -> CmdResult<()> {
 /// The MariaDB version to create a site with.
 ///
 /// The configured default is the newest release, and upstream's newest tarballs
-/// need a glibc that Ubuntu 16.04 and 18.04 do not have — so on those hosts the
-/// default would create a site whose database cannot start. The newest release
-/// the machine can actually load is used instead.
+/// need a glibc that Ubuntu 16.04 and 18.04 do not have, while 32-bit Windows
+/// packages stop at 10.1.48 — so on those hosts the default would create a site
+/// whose database cannot start or cannot even be downloaded. The newest release
+/// the machine can actually run is used instead.
 fn default_db_version(state: &AppState) -> String {
     let configured = state.config.default_mariadb.clone();
     if wppond_runtime::versions::mariadb_runs_here(&configured) {
@@ -1308,12 +1316,12 @@ fn default_db_version(state: &AppState) -> String {
             tracing::info!(
                 configured = %configured,
                 chosen = %v,
-                "the default MariaDB needs a newer glibc than this system has"
+                "the default MariaDB cannot run on this system"
             );
             v
         }
-        // The last series measured to run on the oldest supported target.
-        None => "11.4.5".to_string(),
+        None => wppond_runtime::versions::mariadb_fallback(wppond_runtime::Platform::current())
+            .to_string(),
     }
 }
 

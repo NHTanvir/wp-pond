@@ -194,4 +194,38 @@ mod tests {
             PathBuf::from("conf/nginx.conf")
         );
     }
+
+    /// WordPress 7.1 has a path longer than ustar's 100-byte name field, which
+    /// PHP's PharData mangles into a name Windows cannot create. This reader is
+    /// what WordPress core is unpacked with instead, so it must keep the name.
+    #[test]
+    fn keeps_tar_names_longer_than_100_bytes() {
+        let long = "wordpress/wp-includes/php-ai-client/src/Providers/Http/Contracts/\
+                    WithRequestAuthenticationInterface.php";
+        assert!(long.len() > 100);
+        let base = std::env::temp_dir().join(format!("wppond-longtar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let archive = base.join("wordpress.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&archive).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut tb = tar::Builder::new(gz);
+            let body = b"<?php interface WithRequestAuthenticationInterface {}";
+            let mut h = tar::Header::new_ustar();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            tb.append_data(&mut h, long, &body[..]).unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = base.join("site");
+        extract_tar_gz(&archive, &dest, Some("wordpress/")).unwrap();
+        assert!(dest
+            .join("wp-includes/php-ai-client/src/Providers/Http/Contracts")
+            .join("WithRequestAuthenticationInterface.php")
+            .is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

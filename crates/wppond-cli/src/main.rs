@@ -182,7 +182,21 @@ async fn main() -> Result<()> {
     // The GUI wants the opposite, which is why kill-on-drop is the default.
     state.supervisor.detach_all().await;
     state.router.detach().await;
-    result
+
+    // Exit here instead of returning. On Windows tokio reads a child's pipes on
+    // blocking-pool threads, and dropping the runtime waits for those threads —
+    // which sit in ReadFile for as long as the detached services live. Returning
+    // from main therefore never ended the process after a `create` or `start`.
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    };
+    drop(_lock);
+    drop(_guard);
+    std::process::exit(code)
 }
 
 async fn run(state: &AppState, cmd: Cmd) -> Result<()> {
