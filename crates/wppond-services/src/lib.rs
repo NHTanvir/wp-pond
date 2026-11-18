@@ -1098,20 +1098,42 @@ require __DIR__ . '/index.php';
         )
     }
 
+    /// Extensions WordPress uses, in load order: pdo before its driver, and
+    /// openssl/curl before anything that fetches over HTTPS.
+    const WINDOWS_EXTENSIONS: &[&str] = &[
+        "php_openssl.dll",
+        "php_curl.dll",
+        "php_mbstring.dll",
+        // WordPress before 3.9 can only talk to ext/mysql (5.x builds only).
+        "php_mysql.dll",
+        "php_mysqli.dll",
+        "php_pdo.dll",
+        "php_pdo_mysql.dll",
+        "php_gd2.dll",
+        "php_gd.dll",
+        "php_zip.dll",
+        "php_fileinfo.dll",
+        "php_exif.dll",
+        "php_intl.dll",
+        "php_sodium.dll",
+    ];
+
+    /// Whether `ext` is a php.net Windows extension directory with a database
+    /// driver in it.
+    fn windows_ext_present(ext: &std::path::Path) -> bool {
+        ext.join("php_mysqli.dll").exists() || ext.join("php_mysql.dll").exists()
+    }
+
     /// php.ini for the site's PHP process.
-    /// PHP 8.x uses static-php-cli builds (extensions compiled in, no DLL loading).
-    /// PHP 5.6–7.4 uses official windows.php.net NTS builds (extensions are DLLs in ext/).
+    ///
+    /// Three shapes: a Linux package bundle (`.so` files in `php_ext_dir`), an
+    /// official php.net Windows build (DLLs in `<install>/ext`, any version),
+    /// or a static build with everything compiled in.
     pub fn render_php_ini(
         spec: &SiteSpec,
         php_install_dir: Option<&std::path::Path>,
         mailpit: Option<&std::path::Path>,
     ) -> String {
-        let major: u32 = spec
-            .php_version
-            .split('.')
-            .next()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(8);
         let mut s = String::new();
         s.push_str(&format!("; WP Pond php.ini for {}\n", spec.slug));
         if let Some(ext_dir) = &spec.php_ext_dir {
@@ -1161,26 +1183,21 @@ require __DIR__ . '/index.php';
             if ext_dir.join("opcache.so").exists() {
                 s.push_str("zend_extension=opcache.so\n");
             }
-        } else if major < 8 {
-            // Official PHP Windows build: extensions live in ext/ as DLLs.
-            if let Some(dir) = php_install_dir {
-                let ext_dir = fwd(&dir.join("ext"));
-                s.push_str(&format!("extension_dir = \"{ext_dir}\"\n"));
-            }
-            let gd = "php_gd2.dll";
-            for ext in &[
-                "php_curl.dll",
-                gd,
-                "php_mbstring.dll",
-                "php_mysqli.dll",
-                "php_openssl.dll",
-                "php_zip.dll",
-                "php_fileinfo.dll",
-                "php_pdo.dll",
-                "php_pdo_mysql.dll",
-                "php_exif.dll",
-            ] {
-                s.push_str(&format!("extension={ext}\n"));
+        } else if let Some(ext_dir) = php_install_dir
+            .map(|d| d.join("ext"))
+            .filter(|e| windows_ext_present(e))
+        {
+            // Official php.net Windows build, any version: extensions are DLLs
+            // in ext/. Which ones exist varies by release — gd is php_gd2.dll
+            // before 8.0 and php_gd.dll after, pdo is built in from 8.0, ext/mysql
+            // exists only in 5.x — so only DLLs actually present are named. A
+            // line for a missing one is a startup warning on every request, and
+            // WP-CLI prints it into output that provisioning parses.
+            s.push_str(&format!("extension_dir = \"{}\"\n", fwd(&ext_dir)));
+            for dll in WINDOWS_EXTENSIONS {
+                if ext_dir.join(dll).exists() {
+                    s.push_str(&format!("extension={dll}\n"));
+                }
             }
         } else {
             s.push_str("; extensions statically compiled into the bundled PHP.\n");
@@ -1358,6 +1375,43 @@ mod tests {
         let c = config::render_php_ini(&spec(), None, None);
         assert!(c.contains("cgi.fix_pathinfo=1"));
         assert!(!c.contains("extension="));
+    }
+
+    #[test]
+    fn php_net_8x_build_on_windows_loads_its_present_dlls() {
+        // Every 8.x used to be assumed static, so an official php.net 8.x got
+        // no extension lines at all: no mysqli, and WordPress could not reach
+        // its database.
+        let dir = std::env::temp_dir().join(format!("wppond-phpini-{}", std::process::id()));
+        let ext = dir.join("ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        for dll in [
+            "php_mysqli.dll",
+            "php_pdo_mysql.dll",
+            "php_gd.dll",
+            "php_openssl.dll",
+        ] {
+            std::fs::write(ext.join(dll), b"").unwrap();
+        }
+        let mut s = spec();
+        s.php_version = "8.5.12".into();
+        let c = config::render_php_ini(&s, Some(&dir), None);
+        assert!(c.contains("extension_dir"), "{c}");
+        for dll in [
+            "php_mysqli.dll",
+            "php_pdo_mysql.dll",
+            "php_gd.dll",
+            "php_openssl.dll",
+        ] {
+            assert!(
+                c.contains(&format!("extension={dll}\n")),
+                "{dll} missing:\n{c}"
+            );
+        }
+        // Absent from 8.x builds; naming them is a startup warning per request.
+        assert!(!c.contains("php_gd2.dll"), "{c}");
+        assert!(!c.contains("php_pdo.dll"), "{c}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
