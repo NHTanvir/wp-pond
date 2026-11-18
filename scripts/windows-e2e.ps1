@@ -47,6 +47,25 @@ function Test-RuntimesBeside([string]$Dir) {
     $missing | Sort-Object -Unique
 }
 
+# Run the CLI with a deadline. A command that never exits — the failure that
+# once kept `create` alive for hours after the site was up — must fail this
+# check, not stall the whole job until the runner gives up.
+function Invoke-Cli([string[]]$CliArgs, [int]$Minutes = 20) {
+    $out = New-TemporaryFile
+    $err = New-TemporaryFile
+    $p = Start-Process -FilePath $Cli -ArgumentList $CliArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out.FullName -RedirectStandardError $err.FullName
+    $null = $p.Handle  # keeps ExitCode readable after the process ends
+    $exited = $p.WaitForExit($Minutes * 60 * 1000)
+    Get-Content $out.FullName, $err.FullName | Write-Host
+    if (-not $exited) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        return "did not exit within $Minutes minutes"
+    }
+    if ($p.ExitCode -ne 0) { return "exit $($p.ExitCode)" }
+    return $null
+}
+
 $info = & $Cli info
 $data = ($info | Select-String '^data dir\s*:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
 Write-Host "data dir: $data"
@@ -58,9 +77,9 @@ foreach ($case in ($Cases -split ',')) {
     $n++
     $name = "e2e$n"
     Write-Host "`n=== PHP $php + WordPress $wp ($name) ==="
-    & $Cli create $name --php $php --wp $wp
-    if ($LASTEXITCODE -ne 0) {
-        $failures += "PHP $php / WP ${wp}: create failed (exit $LASTEXITCODE)"
+    $problem = Invoke-Cli @('create', $name, '--php', $php, '--wp', $wp)
+    if ($problem) {
+        $failures += "PHP $php / WP ${wp}: create failed ($problem)"
         continue
     }
 
@@ -91,7 +110,8 @@ foreach ($case in ($Cases -split ',')) {
         Write-Host "PHP $php has every Visual C++ runtime it imports beside it"
     }
 
-    & $Cli stop $name | Out-Null
+    $problem = Invoke-Cli @('stop', $name) 5
+    if ($problem) { $failures += "stop ${name}: $problem" }
 }
 
 # The database servers, by the same rule.
