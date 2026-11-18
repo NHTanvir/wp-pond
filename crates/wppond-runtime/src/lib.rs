@@ -13,6 +13,7 @@ pub mod mysqlbundle;
 pub mod resolver;
 pub mod verify;
 pub mod versions;
+pub mod wincrt;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -240,11 +241,11 @@ impl Manifest {
                     None,
                     "php.exe",
                 ),
-                // PHP 7.4 (official windows.php.net NTS x64, VS16)
+                // PHP 7.4 (official php.net NTS x64; republished as vc15)
                 spec(
                     Tool::Php,
                     "7.4.33",
-                    "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vs16-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -253,7 +254,7 @@ impl Manifest {
                 spec(
                     Tool::Php,
                     "7.3.33",
-                    "https://windows.php.net/downloads/releases/archives/php-7.3.33-nts-Win32-VC15-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-7.3.33-nts-Win32-VC15-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -262,7 +263,7 @@ impl Manifest {
                 spec(
                     Tool::Php,
                     "7.2.34",
-                    "https://windows.php.net/downloads/releases/archives/php-7.2.34-nts-Win32-VC15-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-7.2.34-nts-Win32-VC15-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -271,7 +272,7 @@ impl Manifest {
                 spec(
                     Tool::Php,
                     "7.1.33",
-                    "https://windows.php.net/downloads/releases/archives/php-7.1.33-nts-Win32-VC14-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-7.1.33-nts-Win32-VC14-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -280,7 +281,7 @@ impl Manifest {
                 spec(
                     Tool::Php,
                     "7.0.33",
-                    "https://windows.php.net/downloads/releases/archives/php-7.0.33-nts-Win32-VC14-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-7.0.33-nts-Win32-VC14-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -289,7 +290,7 @@ impl Manifest {
                 spec(
                     Tool::Php,
                     "5.6.40",
-                    "https://windows.php.net/downloads/releases/archives/php-5.6.40-nts-Win32-VC11-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-5.6.40-nts-Win32-VC11-x64.zip",
                     ArchiveKind::Zip,
                     None,
                     "php.exe",
@@ -579,9 +580,33 @@ fn dynamic_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpe
     }
 }
 
+/// php.net's Windows archive. `windows.php.net/downloads/...` 302s here, so
+/// the canonical host is used directly.
+const PHP_WINDOWS_ARCHIVE: &str = "https://downloads.php.net/~windows/releases/archives/";
+
+/// The toolchain token php.net puts in a Windows archive's file name.
+///
+/// It cannot be derived from the version, so it is tabulated against the
+/// archive's actual listing (every NTS zip, both widths, checked). Two entries
+/// are not what the pattern suggests: php.net republished 7.4 built with VC15
+/// under a lowercase `vc15`, and 5.3/5.4 are VC9, not VC11.
+fn php_windows_toolchain(major: u32, minor: u32) -> &'static str {
+    match (major, minor) {
+        (5, 0..=2) => "VC6",
+        (5, 3 | 4) => "VC9",
+        (5, _) => "VC11",
+        (7, 0 | 1) => "VC14",
+        (7, 2 | 3) => "VC15",
+        (7, _) => "vc15",
+        (8, 0..=3) => "vs16",
+        // 8.4 moved to VS17, which is also the right guess for a newer branch.
+        _ => "vs17",
+    }
+}
+
 /// Build a dynamic ToolSpec for any PHP version not in the manifest.
-/// PHP 8.x → static-php-cli (single static binary, all extensions compiled in).
-/// PHP 7.x / 5.6 → official windows.php.net NTS x64 archives.
+/// Linux: static-php-cli builds (8.0+). Windows: php.net's official NTS
+/// archives, for every version and both widths.
 /// Returns `None` if the tool is not PHP.
 fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
     if tool != Tool::Php {
@@ -629,30 +654,15 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
         "x64"
     };
 
-    let url = if major >= 8 && platform == Platform::WindowsX64 {
-        // A single relocatable binary with every extension compiled in, which
-        // is the better artifact where it exists — but static-php-cli publishes
-        // it for 64-bit Windows only. That is a limit of that CDN, not of PHP:
-        // php.net ships `Win32-*-x86` archives for the whole 8.x line, and
-        // 32-bit falls through to them below.
-        format!(
-            "https://dl.static-php.dev/static-php-cli/windows/spc-max/php-{version}-cli-win.zip"
-        )
-    } else {
-        // Official PHP Windows NTS archive. The toolchain token is part of the
-        // file name and changes per branch, so it is tabulated rather than
-        // derived: php.net built everything from 7.4 to 8.3 with VS16 and moved
-        // to VS17 at 8.4, which is also the right default for a newer branch.
-        let vc = match (major, minor) {
-            (5, _) => "VC11",
-            (7, 0 | 1) => "VC14",
-            (7, 2 | 3) => "VC15",
-            (7, _) => "vs16", // 7.4
-            (8, 0..=3) => "vs16",
-            _ => "vs17", // 8.4 and later
-        };
-        format!("https://windows.php.net/downloads/releases/archives/php-{version}-nts-Win32-{vc}-{arch}.zip")
-    };
+    // Always php.net's archive, for both widths: it is the index the version
+    // picker scrapes, so it is the only source guaranteed to carry every
+    // version offered. static-php.dev's `spc-max` Windows builds lag it by
+    // months (8.5.5 when php.net had 8.5.12), and a picker that lists one
+    // source while downloading from another offers versions that 404.
+    let url = format!(
+        "{PHP_WINDOWS_ARCHIVE}php-{version}-nts-Win32-{}-{arch}.zip",
+        php_windows_toolchain(major, minor)
+    );
 
     Some(ToolSpec {
         tool,
@@ -916,27 +926,38 @@ impl RuntimeManager {
             let install_dir = self.resolver.install_dir(tool, ver);
             mysqlbundle::install_extras(&install_dir, &self.resolver.runtimes_dir().join(".tmp"))?;
         }
-        // For windows.php.net PHP (5.x/7.x), write a php.ini enabling database
-        // extensions if one does not already exist. static-php.dev builds (8.x)
-        // compile all extensions in statically and have no ext/ directory.
+        // For php.net builds, write a php.ini enabling the database extensions
+        // if one does not already exist. static-php.dev builds compile every
+        // extension in and have no ext/ directory.
         if tool == Tool::Php {
             setup_windows_php_ini(&exe)?;
+        }
+        // php.net's and MySQL's Windows builds link the Visual C++ runtime,
+        // which Windows does not ship. Also done for an install that predates
+        // the bundled runtimes, since it is skipped for files already present.
+        if platform.is_windows() && matches!(tool, Tool::Php | Tool::MySql) {
+            wincrt::deploy_beside(&exe).map_err(|e| {
+                RuntimeError::Other(format!(
+                    "could not place the Visual C++ runtime beside {}: {e}",
+                    exe.display()
+                ))
+            })?;
         }
         Ok(exe)
     }
 }
 
-/// For windows.php.net PHP (5.x/7.x): write a minimal php.ini enabling the
-/// database extensions if one does not already exist. static-php.dev builds (8.x)
-/// compile everything in statically and have no ext/ directory, so this is a no-op
-/// for those. Idempotent: does nothing if php.ini already exists.
+/// For php.net Windows builds: write a minimal php.ini enabling the extensions
+/// WordPress needs if one does not already exist. static-php.dev builds compile
+/// everything in and have no ext/ directory, so this is a no-op for those.
 fn setup_windows_php_ini(php_exe: &Path) -> Result<(), RuntimeError> {
     let Some(php_dir) = php_exe.parent() else {
         return Ok(());
     };
     let ext_dir = php_dir.join("ext");
-    // Only windows.php.net extracts have an ext/ directory with DLL extensions.
-    if !ext_dir.join("php_mysqli.dll").exists() {
+    // Only php.net extracts have an ext/ directory with DLL extensions. 5.x
+    // before 5.5 may carry only ext/mysql.
+    if !ext_dir.join("php_mysqli.dll").exists() && !ext_dir.join("php_mysql.dll").exists() {
         return Ok(());
     }
     let ini_path = php_dir.join("php.ini");
@@ -949,17 +970,20 @@ fn setup_windows_php_ini(php_exe: &Path) -> Result<(), RuntimeError> {
     // PHP emit a startup warning on every invocation.
     let mut content = format!("extension_dir={}\n", ext_dir.to_string_lossy());
     let candidates = [
+        "php_openssl.dll",
+        "php_curl.dll",
+        "php_mysql.dll",
         "php_mysqli.dll",
+        "php_pdo.dll",
         "php_pdo_mysql.dll",
         "php_mbstring.dll",
-        "php_curl.dll",
-        "php_openssl.dll",
         "php_zip.dll",
         "php_gd2.dll",
         "php_gd.dll",
         "php_fileinfo.dll",
         "php_exif.dll",
         "php_intl.dll",
+        "php_sodium.dll",
     ];
     for dll in candidates {
         if ext_dir.join(dll).exists() {
@@ -1105,7 +1129,7 @@ mod tests {
         let x86 = dynamic_spec(Tool::Php, "8.3.30", Platform::WindowsX86).expect("x86 spec");
         assert_eq!(
             x86.url,
-            "https://windows.php.net/downloads/releases/archives/php-8.3.30-nts-Win32-vs16-x86.zip"
+            "https://downloads.php.net/~windows/releases/archives/php-8.3.30-nts-Win32-vs16-x86.zip"
         );
         // 8.4 is where php.net moved to the VS17 toolchain.
         let newer = dynamic_spec(Tool::Php, "8.5.5", Platform::WindowsX86).expect("x86 spec");
@@ -1121,23 +1145,101 @@ mod tests {
             older.url
         );
 
-        // 64-bit keeps the static build, which is the better artifact there.
-        let x64 = dynamic_spec(Tool::Php, "8.3.30", Platform::WindowsX64).expect("x64 spec");
-        assert!(x64.url.contains("static-php"), "{}", x64.url);
+        // 64-bit comes from the same archive. static-php.dev stopped at 8.5.5
+        // while the picker offered 8.5.12, which is how the 404 reached a user.
+        let x64 = dynamic_spec(Tool::Php, "8.5.12", Platform::WindowsX64).expect("x64 spec");
+        assert_eq!(
+            x64.url,
+            "https://downloads.php.net/~windows/releases/archives/php-8.5.12-nts-Win32-vs17-x64.zip"
+        );
+    }
 
-        // The 7.x and 5.x tokens are unchanged.
-        let seven = dynamic_spec(Tool::Php, "7.4.33", Platform::WindowsX86).expect("x86 spec");
+    #[test]
+    fn windows_php_tokens_match_the_archive() {
+        // Measured against every NTS zip in the archive listing, both widths.
+        // None of these follow from the version number alone.
+        for (version, platform, file) in [
+            (
+                "7.4.33",
+                Platform::WindowsX86,
+                "php-7.4.33-nts-Win32-vc15-x86.zip",
+            ),
+            (
+                "7.4.33",
+                Platform::WindowsX64,
+                "php-7.4.33-nts-Win32-vc15-x64.zip",
+            ),
+            (
+                "7.3.33",
+                Platform::WindowsX64,
+                "php-7.3.33-nts-Win32-VC15-x64.zip",
+            ),
+            (
+                "7.1.33",
+                Platform::WindowsX64,
+                "php-7.1.33-nts-Win32-VC14-x64.zip",
+            ),
+            (
+                "5.6.40",
+                Platform::WindowsX86,
+                "php-5.6.40-nts-Win32-VC11-x86.zip",
+            ),
+            (
+                "5.5.38",
+                Platform::WindowsX64,
+                "php-5.5.38-nts-Win32-VC11-x64.zip",
+            ),
+            (
+                "5.4.45",
+                Platform::WindowsX86,
+                "php-5.4.45-nts-Win32-VC9-x86.zip",
+            ),
+            (
+                "5.3.29",
+                Platform::WindowsX86,
+                "php-5.3.29-nts-Win32-VC9-x86.zip",
+            ),
+            (
+                "5.2.17",
+                Platform::WindowsX86,
+                "php-5.2.17-nts-Win32-VC6-x86.zip",
+            ),
+            (
+                "8.0.30",
+                Platform::WindowsX64,
+                "php-8.0.30-nts-Win32-vs16-x64.zip",
+            ),
+            (
+                "8.4.20",
+                Platform::WindowsX86,
+                "php-8.4.20-nts-Win32-vs17-x86.zip",
+            ),
+        ] {
+            let spec = dynamic_spec(Tool::Php, version, platform).expect("spec");
+            assert_eq!(spec.url, format!("{PHP_WINDOWS_ARCHIVE}{file}"));
+        }
+    }
+
+    #[test]
+    fn pinned_windows_php_rows_use_the_measured_tokens() {
+        // The pin carried `vs16` for 7.4.33 after php.net republished it as
+        // `vc15`, so the default-looking choice 404'd too.
+        let m = Manifest::embedded();
+        let seven = m
+            .find(Tool::Php, "7.4.33", Platform::WindowsX64)
+            .expect("pinned");
         assert!(
-            seven.url.ends_with("php-7.4.33-nts-Win32-vs16-x86.zip"),
+            seven.url.ends_with("php-7.4.33-nts-Win32-vc15-x64.zip"),
             "{}",
             seven.url
         );
-        let five = dynamic_spec(Tool::Php, "5.6.40", Platform::WindowsX86).expect("x86 spec");
-        assert!(
-            five.url.ends_with("php-5.6.40-nts-Win32-VC11-x86.zip"),
-            "{}",
-            five.url
-        );
+        for spec in m
+            .specs
+            .iter()
+            .filter(|s| s.tool == Tool::Php && s.platform.is_windows())
+        {
+            assert!(!spec.url.contains("windows.php.net"), "{}", spec.url);
+        }
     }
 
     #[test]
