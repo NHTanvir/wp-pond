@@ -599,8 +599,11 @@ fn php_windows_toolchain(major: u32, minor: u32) -> &'static str {
         (7, 2 | 3) => "VC15",
         (7, _) => "vc15",
         (8, 0..=3) => "vs16",
-        // 8.4 moved to VS17, which is also the right guess for a newer branch.
-        _ => "vs17",
+        (8, 4 | 5) => "vs17",
+        // 8.6 is built with VS18, which is also the best guess for a branch
+        // newer than that. Guessing VS17 here is what made the newest release
+        // in the picker 404 the day php.net published it.
+        _ => "vs18",
     }
 }
 
@@ -1213,6 +1216,23 @@ mod tests {
                 "8.4.20",
                 Platform::WindowsX86,
                 "php-8.4.20-nts-Win32-vs17-x86.zip",
+            ),
+            (
+                "8.5.13",
+                Platform::WindowsX64,
+                "php-8.5.13-nts-Win32-vs17-x64.zip",
+            ),
+            // 8.6 is where php.net moved to VS18: both widths answer 200 under
+            // this name and 404 under vs17.
+            (
+                "8.6.0",
+                Platform::WindowsX64,
+                "php-8.6.0-nts-Win32-vs18-x64.zip",
+            ),
+            (
+                "8.6.0",
+                Platform::WindowsX86,
+                "php-8.6.0-nts-Win32-vs18-x86.zip",
             ),
         ] {
             let spec = dynamic_spec(Tool::Php, version, platform).expect("spec");
