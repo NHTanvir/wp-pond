@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{Tool, ToolSpec};
+use crate::{verify, ArchiveKind, Tool, ToolSpec};
 
 /// Maps tools/versions to their on-disk cache location under `<data>/runtimes`.
 pub struct Resolver {
@@ -32,8 +32,25 @@ impl Resolver {
         self.install_dir(tool, ver).join(".complete")
     }
 
+    /// Whether this exact spec is in the cache.
+    ///
+    /// A single-file tool with a pinned checksum is compared against it, since
+    /// the file on disk *is* the download: a cache filled from a URL that moved
+    /// holds another release under this version's name, and its sentinel says
+    /// nothing about that. Extracted archives have no such file to compare.
     pub fn is_installed(&self, spec: &ToolSpec) -> bool {
-        self.sentinel(spec.tool, &spec.version).exists()
+        if !self.sentinel(spec.tool, &spec.version).exists() {
+            return false;
+        }
+        let single_file = matches!(
+            spec.kind,
+            ArchiveKind::RawExe | ArchiveKind::RawPhar | ArchiveKind::RawPhp
+        );
+        if !single_file || spec.sha256.is_empty() {
+            return true;
+        }
+        verify::sha256_file(&self.exe_path(spec))
+            .is_ok_and(|got| got.eq_ignore_ascii_case(&spec.sha256))
     }
 }
 

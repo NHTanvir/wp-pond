@@ -159,6 +159,16 @@ pub enum RuntimeError {
     Other(String),
 }
 
+/// WP-CLI 2.12.0, from its own release rather than the `gh-pages` build.
+///
+/// `gh-pages/phar/wp-cli.phar` is whatever upstream released last. It was
+/// cached here under the name 2.12.0 until WP-CLI 3 replaced it and refused
+/// every PHP below 7.2.24, which broke new sites on 5.6 and 7.0 in builds that
+/// had not changed. 2.12.0 is the last release that runs on PHP 5.6.
+const WP_CLI_URL: &str =
+    "https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar";
+const WP_CLI_SHA256: &str = "ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c";
+
 /// The embedded, pinned set of Windows runtime specs. Real sha256 values are
 /// captured from a known-good fetch before shipping; empty = unverified.
 pub struct Manifest {
@@ -212,7 +222,7 @@ impl Manifest {
                 exe_rel: exe_rel.to_string(),
                 license_files: Vec::new(),
             };
-        Manifest {
+        let mut manifest = Manifest {
             specs: vec![
                 // PHP 8.5 (latest stable)
                 spec(
@@ -314,7 +324,7 @@ impl Manifest {
                 spec(
                     Tool::WpCli,
                     "2.12.0",
-                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    WP_CLI_URL,
                     ArchiveKind::RawPhar,
                     None,
                     "wp-cli.phar",
@@ -349,7 +359,7 @@ impl Manifest {
                 w86(
                     Tool::WpCli,
                     "2.12.0",
-                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    WP_CLI_URL,
                     ArchiveKind::RawPhar,
                     None,
                     "wp-cli.phar",
@@ -395,7 +405,7 @@ impl Manifest {
                 lspec(
                     Tool::WpCli,
                     "2.12.0",
-                    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                    WP_CLI_URL,
                     ArchiveKind::RawPhar,
                     None,
                     "wp-cli.phar",
@@ -417,7 +427,13 @@ impl Manifest {
                     "adminer.php",
                 ),
             ],
+        };
+        for spec in &mut manifest.specs {
+            if spec.tool == Tool::WpCli {
+                spec.sha256 = WP_CLI_SHA256.to_string();
+            }
         }
+        manifest
     }
 
     pub fn find(&self, tool: Tool, ver: &str, platform: Platform) -> Option<&ToolSpec> {
@@ -1023,6 +1039,39 @@ mod tests {
             zw.write_all(data).unwrap();
         }
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn wp_cli_is_the_pinned_release_on_every_platform() {
+        let m = Manifest::embedded();
+        for platform in [
+            Platform::WindowsX64,
+            Platform::WindowsX86,
+            Platform::LinuxX64,
+        ] {
+            let spec = m.find(Tool::WpCli, "2.12.0", platform).unwrap();
+            assert!(spec.url.contains("/v2.12.0/"), "{}", spec.url);
+            assert_eq!(spec.sha256, WP_CLI_SHA256);
+        }
+    }
+
+    #[test]
+    fn a_cached_file_that_is_not_the_pinned_one_is_not_installed() {
+        // Machines that fetched WP-CLI 3 under the name 2.12.0 must fetch again.
+        let root = std::env::temp_dir().join(format!("wppond-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let resolver = Resolver::new(root.clone());
+        let mut spec = Manifest::embedded()
+            .find(Tool::WpCli, "2.12.0", Platform::LinuxX64)
+            .unwrap()
+            .clone();
+        fs::create_dir_all(resolver.install_dir(spec.tool, &spec.version)).unwrap();
+        fs::write(resolver.sentinel(spec.tool, &spec.version), "{}").unwrap();
+        fs::write(resolver.exe_path(&spec), b"another release").unwrap();
+        assert!(!resolver.is_installed(&spec));
+        spec.sha256 = verify::sha256_bytes(b"another release");
+        assert!(resolver.is_installed(&spec));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
