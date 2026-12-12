@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
-repository = "https://github.com/codexpert/wp-pond"
+repository = "https://github.com/NHTanvir/wp-pond"
 authors = ["WP Pond contributors"]
 
 [workspace.dependencies]

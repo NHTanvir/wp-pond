@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or help
+    url: https://github.com/NHTanvir/wp-pond/discussions/categories/q-a
+    about: Ask how to do something with WP Pond.
+  - name: Idea or general discussion
+    url: https://github.com/NHTanvir/wp-pond/discussions/categories/ideas
+    about: Share an idea before it becomes a feature request.
+  - name: Security vulnerability
+    url: https://github.com/NHTanvir/wp-pond/security/advisories/new
+    about: Report it privately. Do not open a public issue.

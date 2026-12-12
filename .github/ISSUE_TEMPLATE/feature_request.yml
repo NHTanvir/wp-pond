@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest something WP Pond should do
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow or problem, not only the feature.
+      placeholder: When I work on a client site I need to…
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: How you picture WP Pond solving it.
+    validations:
+      required: true
+  - type: textarea
+    id: elsewhere
+    attributes:
+      label: How do other tools handle it?
+      description: If Local, XAMPP, Laragon, DevKinsta, Studio or another tool already does this, say how.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform you would use it on
+      multiple: true
+      options:
+        - Linux
+        - Windows 64-bit
+        - Windows 32-bit
+        - macOS

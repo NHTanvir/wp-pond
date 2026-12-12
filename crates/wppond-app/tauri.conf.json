@@ -24,6 +24,10 @@
   },
   "bundle": {
     "active": true,
+    "category": "DeveloperTool",
+    "homepage": "https://github.com/NHTanvir/wp-pond",
+    "shortDescription": "Local WordPress development without Docker",
+    "longDescription": "WP Pond is a free, open-source desktop app for running WordPress sites locally without Docker or a virtual machine. Each site gets its own PHP version, MySQL or MariaDB database and nginx or Apache web server, with optional HTTPS on a local domain, one-click admin login, Adminer and Mailpit.",
     "targets": [
       "nsis",
       "msi",

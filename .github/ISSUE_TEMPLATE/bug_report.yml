@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in WP Pond does not work
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. Paste any error message exactly.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create a site with PHP 8.3 and WordPress latest
+        2. Switch the database to MySQL 8.4
+        3. …
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Ubuntu 26.04
+        - Ubuntu 24.04
+        - Ubuntu 22.04
+        - Another Debian-family Linux (say which below)
+        - Windows 11 64-bit
+        - Windows 10 64-bit
+        - Windows 10 32-bit
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: WP Pond version or commit
+      description: Shown in the About dialog, or `git rev-parse --short HEAD` if you built it yourself.
+    validations:
+      required: true
+  - type: input
+    id: stack
+    attributes:
+      label: The site's stack
+      placeholder: PHP 8.3.14, WordPress 6.8, MariaDB 11.4, nginx, HTTPS on
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did it happen?
+      options:
+        - Desktop app
+        - wppond CLI
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Logs are in `~/.local/share/wppond/logs` and `~/.local/share/wppond/sites/<name>/logs` on Linux,
+        and in `%APPDATA%\codexpert\wppond\data\logs` and `...\data\sites\<name>\logs` on Windows.
+      render: text
