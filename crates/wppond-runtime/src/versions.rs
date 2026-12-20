@@ -6,13 +6,15 @@
 //! upstream directory index once, caches it, and hands back the full list so the
 //! UI can offer a searchable picker instead of a short hardcoded dropdown.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{download, Platform, RuntimeError};
+use crate::download::Probe;
+use crate::{download, Platform, RuntimeError, Tool, ToolSpec};
 
 /// How long a cached index stays fresh. New PHP patches appear every few weeks,
 /// so a day avoids hammering upstream while never being meaningfully stale.
@@ -59,9 +61,11 @@ const MYSQL_OLDEST_WP: (u32, u32, u32) = (5, 5, 5);
 /// The MariaDB series from which upstream's Linux tarballs need a newer glibc.
 ///
 /// Measured, not assumed, by reading the `mariadbd` in each series' tarball:
-/// 10.5.27 needs 2.16, 10.11.10, 11.0.6 and 11.4.5 need 2.17 — and 11.8.8 needs
-/// **2.28**, which Ubuntu 16.04 (2.23) and 18.04 (2.27) do not have. Offering it
-/// there produces a site whose database cannot start at all.
+/// 10.5.27 needs 2.16, 10.11.10, 11.0.6, 11.4.5 and 11.4.14 need 2.17 — and
+/// 11.8.8 needs **2.28**, which Ubuntu 16.04 (2.23) and 18.04 (2.27) do not
+/// have. Offering it there produces a site whose database cannot start at all.
+/// The series since have been read too and have not moved: 11.8.10, 12.0.2,
+/// 12.3.4, 13.0.2 and 13.2.1 all import nothing newer than 2.28.
 const MARIADB_NEEDS_MODERN_GLIBC: (u32, u32) = (11, 5);
 
 /// The glibc a MariaDB release needs.
@@ -112,6 +116,10 @@ struct CachedIndex {
     /// Unix seconds; compared against the TTL to decide on a refetch.
     fetched_at: u64,
     versions: Vec<String>,
+    /// php.net's Windows listing only: the archive each release is published
+    /// as. Empty in a cache written before the names were recorded.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
 }
 
 fn now_secs() -> u64 {
@@ -148,6 +156,7 @@ pub fn cached_list(
             let entry = CachedIndex {
                 fetched_at: now_secs(),
                 versions: versions.clone(),
+                files: BTreeMap::new(),
             };
             if let Ok(json) = serde_json::to_string(&entry) {
                 let _ = fs::write(path, json);
@@ -170,6 +179,17 @@ pub fn cached_list(
 /// years earlier than 64-bit ones, and offering a version with no artifact
 /// would fail at download time with nothing to say about why.
 pub fn mariadb_versions(
+    platform: Platform,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
+    let listed = listed_mariadb(platform, cache_dir, ttl)?;
+    confirmed(Tool::MariaDb, platform, listed, cache_dir, ttl)
+}
+
+/// What the archive lists that `platform` could run, before each one is asked
+/// for — see [`verify`].
+pub(crate) fn listed_mariadb(
     platform: Platform,
     cache_dir: &Path,
     ttl: Duration,
@@ -209,6 +229,16 @@ pub fn mysql_versions(
     cache_dir: &Path,
     ttl: Duration,
 ) -> Result<Vec<String>, RuntimeError> {
+    let listed = listed_mysql(platform, cache_dir, ttl)?;
+    confirmed(Tool::MySql, platform, listed, cache_dir, ttl)
+}
+
+/// What Oracle's archive lists for `platform`, before each one is asked for.
+pub(crate) fn listed_mysql(
+    platform: Platform,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
     let path = cache_dir.join("mysql-versions.json");
     cached_list(&path, ttl, || {
         let body = download::fetch_text(MYSQL_INDEX)?;
@@ -228,6 +258,282 @@ pub fn mysql_versions(
         }
         v
     })
+}
+
+/// The glibc a download needs, where that is known. Read off the tarballs
+/// (`objdump -T` on the server), not assumed.
+pub fn needs_glibc(spec: &ToolSpec) -> Option<(u32, u32)> {
+    if spec.platform != Platform::LinuxX64 {
+        return None;
+    }
+    match spec.tool {
+        Tool::MariaDb => Some(mariadb_needs_glibc(&spec.version)),
+        // Oracle puts the baseline in the file name, and it is honest about
+        // the one that matters: the `glibc2.28` server imports GLIBC_2.28
+        // symbols (8.4.13, 9.7.4, 26.10.0), while every other name — the
+        // `glibc2.17` ones and 8.0.16–8.0.20's unmarked `linux-x86_64` —
+        // imports nothing newer than 2.14.
+        Tool::MySql => {
+            let file = spec.url.rsplit('/').next().unwrap_or_default();
+            let rest = &file[file.find("glibc")? + "glibc".len()..];
+            let mut parts = rest.split(|c: char| !c.is_ascii_digit());
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a download can run on a host with `glibc`. Unknown on either side
+/// (not Linux, no `ldd`, no measured floor) hides nothing.
+pub fn runs_on(spec: &ToolSpec, glibc: Option<(u32, u32)>) -> bool {
+    match (needs_glibc(spec), glibc) {
+        (Some(need), Some(host)) => need <= host,
+        _ => true,
+    }
+}
+
+/// What has been asked of upstream about each release of one tool on one
+/// platform, so the question is asked once.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Verified {
+    /// release → the URL it was found at. Kept for good: these archives do not
+    /// unpublish a file.
+    #[serde(default)]
+    found: BTreeMap<String, String>,
+    /// release → when (Unix seconds) every name it could have was last absent.
+    /// Asked again after the TTL, because a release is listed before its files
+    /// are uploaded.
+    #[serde(default)]
+    absent: BTreeMap<String, u64>,
+}
+
+fn platform_slug(platform: Platform) -> &'static str {
+    match platform {
+        Platform::WindowsX64 => "windows-x64",
+        Platform::WindowsX86 => "windows-x86",
+        Platform::LinuxX64 => "linux-x64",
+        Platform::MacArm64 => "mac-arm64",
+        Platform::MacX64 => "mac-x64",
+    }
+}
+
+fn verified_file(cache_dir: &Path, tool: Tool, platform: Platform) -> PathBuf {
+    let tool = if tool == Tool::MySql {
+        "mysql"
+    } else {
+        "mariadb"
+    };
+    cache_dir.join(format!("{tool}-verified-{}.json", platform_slug(platform)))
+}
+
+/// The URL the version list confirmed `version` at, if it has been asked.
+/// The installer tries it first, so it downloads what the picker found.
+pub fn verified_url(
+    tool: Tool,
+    platform: Platform,
+    version: &str,
+    cache_dir: &Path,
+) -> Option<String> {
+    let state: Verified = fs::read_to_string(verified_file(cache_dir, tool, platform))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())?;
+    state.found.get(version).cloned()
+}
+
+/// [`verify`], as a version list: an empty answer when releases were listed
+/// means upstream could not be asked, which is an error to show, not an empty
+/// picker.
+fn confirmed(
+    tool: Tool,
+    platform: Platform,
+    listed: Vec<String>,
+    cache_dir: &Path,
+    ttl: Duration,
+) -> Result<Vec<String>, RuntimeError> {
+    let nothing_listed = listed.is_empty();
+    let kept = verify(
+        tool,
+        platform,
+        listed,
+        cache_dir,
+        ttl,
+        crate::debbundle::host_glibc(),
+        &download::probe_all,
+    );
+    if kept.is_empty() && !nothing_listed {
+        return Err(RuntimeError::Other(format!(
+            "could not confirm which {} releases can be downloaded; \
+             check the internet connection and try again",
+            tool_name(tool)
+        )));
+    }
+    Ok(kept)
+}
+
+/// Keep the releases of `listed` that can be installed on `platform`: the ones
+/// with a download that answered, under one of the names the installer will
+/// try, and that a host with `glibc` can load.
+///
+/// The archive listing says a release exists, not that it has a file for this
+/// platform — MariaDB's `x.y.0` previews have a directory and no package,
+/// MySQL's Linux tarball has had four names and for some releases has none.
+/// Building the URL and hoping offered 25 MySQL releases on Linux, the two
+/// newest among them, whose download was a 404. So each release is asked for,
+/// once, with a HEAD request.
+///
+/// Names are tried a round at a time, best first, so a release found under its
+/// first name costs one request. `probe` is the network, passed in so the
+/// rounds can be tested without one.
+pub(crate) fn verify(
+    tool: Tool,
+    platform: Platform,
+    listed: Vec<String>,
+    cache_dir: &Path,
+    ttl: Duration,
+    glibc: Option<(u32, u32)>,
+    probe: &dyn Fn(&[String]) -> Vec<Probe>,
+) -> Vec<String> {
+    let path = verified_file(cache_dir, tool, platform);
+    let mut state: Verified = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let now = now_secs();
+    let names = |version: &str| -> Vec<String> {
+        crate::candidates(tool, version, platform)
+            .into_iter()
+            .map(|c| c.url)
+            .collect()
+    };
+
+    let mut pending: Vec<(String, Vec<String>)> = Vec::new();
+    for version in &listed {
+        let names = names(version);
+        // An answer recorded under a name this build no longer tries is not an
+        // answer about what this build would download.
+        if state.found.get(version).is_some_and(|u| names.contains(u)) {
+            continue;
+        }
+        let asked_recently = state
+            .absent
+            .get(version)
+            .is_some_and(|at| now.saturating_sub(*at) < ttl.as_secs());
+        if !asked_recently {
+            pending.push((version.clone(), names));
+        }
+    }
+
+    let mut changed = false;
+    let mut round = 0;
+    while !pending.is_empty() {
+        let (ask, exhausted): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, names)| round < names.len());
+        for (version, _) in exhausted {
+            state.found.remove(&version);
+            state.absent.insert(version, now);
+            changed = true;
+        }
+        let urls: Vec<String> = ask.iter().map(|(_, names)| names[round].clone()).collect();
+        let answers = probe(&urls);
+        pending = Vec::new();
+        for ((version, names), answer) in ask.into_iter().zip(answers) {
+            match answer {
+                Probe::Exists => {
+                    state.absent.remove(&version);
+                    state.found.insert(version, names[round].clone());
+                    changed = true;
+                }
+                Probe::Absent => pending.push((version, names)),
+                // No answer is not a "no". Nothing is recorded, so it is asked
+                // again next time, and it is not offered now: only what
+                // answered is.
+                Probe::Unknown(why) => {
+                    tracing::debug!(%version, %why, "could not ask upstream about a release");
+                }
+            }
+        }
+        round += 1;
+    }
+
+    if changed {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&state) {
+            let _ = fs::write(&path, json);
+        }
+    }
+
+    listed
+        .into_iter()
+        .filter(|version| {
+            let Some(url) = state.found.get(version) else {
+                return false;
+            };
+            crate::candidates(tool, version, platform)
+                .iter()
+                .find(|c| &c.url == url)
+                .is_some_and(|spec| runs_on(spec, glibc))
+        })
+        .collect()
+}
+
+fn tool_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Php => "PHP",
+        Tool::MariaDb => "MariaDB",
+        Tool::MySql => "MySQL",
+        _ => "This tool",
+    }
+}
+
+/// The release in `available` closest to `wanted`: the same series before any
+/// other, then the nearest patch, and the newer of two equally near.
+pub fn nearest_version(available: &[String], wanted: &str) -> Option<String> {
+    let (maj, min, patch) = parse_semver(wanted);
+    available
+        .iter()
+        .filter(|v| v.as_str() != wanted)
+        .min_by_key(|v| {
+            let (a, b, c) = parse_semver(v);
+            (
+                a.abs_diff(maj),
+                b.abs_diff(min),
+                c.abs_diff(patch),
+                std::cmp::Reverse((a, b, c)),
+            )
+        })
+        .cloned()
+}
+
+/// What to tell someone who asked for a release that cannot be had here.
+///
+/// A whole sentence, because this is what reaches the screen: the URL that was
+/// tried and `status code 404` say nothing about what to do next, and the
+/// nearest release that does exist says exactly that.
+pub fn not_published(
+    tool: Tool,
+    version: &str,
+    platform: Platform,
+    reason: Option<&str>,
+    nearest: Option<&str>,
+) -> String {
+    let name = tool_name(tool);
+    let os = match platform {
+        Platform::LinuxX64 => "64-bit Linux",
+        Platform::WindowsX64 => "64-bit Windows",
+        Platform::WindowsX86 => "32-bit Windows",
+        Platform::MacArm64 | Platform::MacX64 => "macOS",
+    };
+    let what = match reason {
+        Some(reason) => format!("{name} {version} cannot be installed here: {reason}."),
+        None => format!("{name} {version} is not published for {os}."),
+    };
+    match nearest {
+        Some(nearest) => format!("{what} The nearest release that is available is {nearest}."),
+        None => what,
+    }
 }
 
 /// Pull `x.y.z` out of the version options on Oracle's archive page.
@@ -273,14 +579,7 @@ fn scrape_mariadb(body: &str) -> Vec<String> {
 }
 
 fn cache_file(cache_dir: &Path, platform: Platform) -> PathBuf {
-    let slug = match platform {
-        Platform::WindowsX64 => "windows-x64",
-        Platform::WindowsX86 => "windows-x86",
-        Platform::LinuxX64 => "linux-x64",
-        Platform::MacArm64 => "mac-arm64",
-        Platform::MacX64 => "mac-x64",
-    };
-    cache_dir.join(format!("php-versions-{slug}.json"))
+    cache_dir.join(format!("php-versions-{}.json", platform_slug(platform)))
 }
 
 /// Sort newest-first by numeric component, so "8.10.1" ranks above "8.9.1"
@@ -327,51 +626,110 @@ fn scrape(haystack: &str, prefix: &str, suffix: &str) -> Vec<String> {
     out
 }
 
+/// Every non-thread-safe archive php.net lists for `platform`, as
+/// `(version, file name)`, newest first.
+///
+/// The file name is kept, not just the version, because it cannot be rebuilt
+/// from the version: it carries the toolchain the release was compiled with
+/// (`VC11` … `vs18`), and php.net changes that with no announcement. A table
+/// of them is right until the next one — 8.6.0 was offered and could not be
+/// downloaded because the table said `vs17`. The listing is the one place that
+/// is always right, so the installer downloads the name found here.
+fn windows_archives(platform: Platform, body: &str) -> Vec<(String, String)> {
+    let arch = if platform == Platform::WindowsX86 {
+        "-x86.zip"
+    } else {
+        "-x64.zip"
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (start, _) in body.match_indices("php-") {
+        let rest = &body[start + 4..];
+        let Some(end) = rest.find("-nts-Win32-") else {
+            continue;
+        };
+        let version = &rest[..end];
+        if version.is_empty()
+            || version.len() > 12
+            || !version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || version.split('.').count() != 3
+        {
+            continue;
+        }
+        // Only non-thread-safe builds for the architecture asked for: the
+        // toolchain token sits between the two halves matched here.
+        let after = &rest[end + "-nts-Win32-".len()..];
+        let Some(dash) = after.find('-') else {
+            continue;
+        };
+        let toolchain = &after[..dash];
+        if toolchain.is_empty()
+            || !toolchain.chars().all(|c| c.is_ascii_alphanumeric())
+            || !after[dash..].starts_with(arch)
+        {
+            continue;
+        }
+        if seen.insert(version.to_string()) {
+            out.push((
+                version.to_string(),
+                format!("php-{version}-nts-Win32-{toolchain}{arch}"),
+            ));
+        }
+    }
+    out.sort_by_key(|(v, _)| std::cmp::Reverse(parse_semver(v)));
+    out
+}
+
+/// The archive php.net publishes PHP `version` as for `platform`, read from
+/// its listing. `Ok(None)` means the listing was read and has no such release;
+/// an error means it could not be read.
+pub fn php_archive(
+    platform: Platform,
+    version: &str,
+    cache_dir: &Path,
+) -> Result<Option<String>, RuntimeError> {
+    let path = cache_file(cache_dir, platform);
+    let cached: Option<CachedIndex> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(file) = cached.as_ref().and_then(|c| c.files.get(version)) {
+        return Ok(Some(file.clone()));
+    }
+    // Not in the cache, whatever its age: it was written before this release
+    // was published, or before names were recorded. Read the listing now, so
+    // "no such release" is upstream's answer and not a stale file's.
+    let body = download::fetch_text(WINDOWS_INDEX)?;
+    let archives = windows_archives(platform, &body);
+    if archives.is_empty() {
+        return Err(RuntimeError::Other(format!(
+            "no PHP versions found in the index at {WINDOWS_INDEX}"
+        )));
+    }
+    let found = archives
+        .iter()
+        .find(|(v, _)| v == version)
+        .map(|(_, file)| file.clone());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let entry = CachedIndex {
+        fetched_at: now_secs(),
+        versions: archives.iter().map(|(v, _)| v.clone()).collect(),
+        files: archives.into_iter().collect(),
+    };
+    if let Ok(json) = serde_json::to_string(&entry) {
+        let _ = fs::write(&path, json);
+    }
+    Ok(found)
+}
+
 fn scrape_for(platform: Platform, body: &str) -> Vec<String> {
     match platform {
         Platform::LinuxX64 => scrape(body, "php-", "-cli-linux-x86_64.tar.gz"),
-        Platform::WindowsX64 | Platform::WindowsX86 => {
-            let arch = if platform == Platform::WindowsX86 {
-                "-x86.zip"
-            } else {
-                "-x64.zip"
-            };
-            // The VC/VS toolchain token varies by branch (VC11 … vs16), so match
-            // the two halves around it and keep only non-thread-safe builds for
-            // the architecture asked for.
-            let mut out = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for (start, _) in body.match_indices("php-") {
-                let rest = &body[start + 4..];
-                let Some(end) = rest.find("-nts-Win32-") else {
-                    continue;
-                };
-                let candidate = &rest[..end];
-                let tail = &rest[end..];
-                if !tail.starts_with("-nts-Win32-") {
-                    continue;
-                }
-                let after = &tail["-nts-Win32-".len()..];
-                let Some(dash) = after.find('-') else {
-                    continue;
-                };
-                if !after[dash..].starts_with(arch) {
-                    continue;
-                }
-                if candidate.is_empty()
-                    || candidate.len() > 12
-                    || !candidate.chars().all(|c| c.is_ascii_digit() || c == '.')
-                    || candidate.split('.').count() != 3
-                {
-                    continue;
-                }
-                if seen.insert(candidate.to_string()) {
-                    out.push(candidate.to_string());
-                }
-            }
-            sort_desc(&mut out);
-            out
-        }
+        Platform::WindowsX64 | Platform::WindowsX86 => windows_archives(platform, body)
+            .into_iter()
+            .map(|(version, _)| version)
+            .collect(),
         // No prebuilt macOS artifacts are wired up yet.
         Platform::MacArm64 | Platform::MacX64 => Vec::new(),
     }
@@ -453,6 +811,11 @@ pub fn php_versions(
             let entry = CachedIndex {
                 fetched_at: now_secs(),
                 versions: versions.clone(),
+                files: if platform.is_windows() {
+                    windows_archives(platform, &body).into_iter().collect()
+                } else {
+                    BTreeMap::new()
+                },
             };
             if let Ok(json) = serde_json::to_string(&entry) {
                 let _ = fs::write(&path, json);
@@ -549,13 +912,14 @@ mod tests {
         let entry = CachedIndex {
             fetched_at: now_secs(),
             versions: vec!["11.8.8".into(), "10.4.34".into(), "5.5.68".into()],
+            files: BTreeMap::new(),
         };
         fs::write(
             dir.join("mariadb-versions.json"),
             serde_json::to_string(&entry).unwrap(),
         )
         .unwrap();
-        let got = mariadb_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
+        let got = listed_mariadb(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["11.8.8", "10.4.34"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -579,13 +943,14 @@ mod tests {
         let entry = CachedIndex {
             fetched_at: now_secs(),
             versions: vec!["9.4.0".into(), "8.0.43".into(), "5.7.44".into()],
+            files: BTreeMap::new(),
         };
         fs::write(
             dir.join("mysql-versions.json"),
             serde_json::to_string(&entry).unwrap(),
         )
         .unwrap();
-        let got = mysql_versions(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
+        let got = listed_mysql(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(got, vec!["9.4.0", "8.0.43"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -610,7 +975,7 @@ mod tests {
         // Measured from each series' own tarball; see the constant's comment.
         // Everything up to 11.4 was measured at 2.16 or 2.17, all of which
         // 16.04's 2.23 satisfies; 11.8.8 was measured at 2.28, which it does not.
-        for old in ["10.5.27", "10.11.10", "11.0.6", "11.4.5"] {
+        for old in ["10.5.27", "10.11.10", "11.0.6", "11.4.5", "11.4.14"] {
             assert!(mariadb_needs_glibc(old) <= (2, 17), "{old}");
             assert!(
                 mariadb_needs_glibc(old) <= (2, 23),
@@ -618,6 +983,10 @@ mod tests {
             );
         }
         assert_eq!(mariadb_needs_glibc("11.8.8"), (2, 28));
+        // 12.x and 13.x were read as well, and need what 11.8 needs.
+        for new in ["11.8.10", "12.0.2", "12.3.4", "13.0.2", "13.2.1"] {
+            assert_eq!(mariadb_needs_glibc(new), (2, 28), "{new}");
+        }
         assert!(
             mariadb_needs_glibc("11.8.8") > (2, 23),
             "11.8 cannot run on 16.04"
@@ -637,6 +1006,7 @@ mod tests {
                 serde_json::to_string(&CachedIndex {
                     fetched_at: now_secs(),
                     versions,
+                    files: BTreeMap::new(),
                 })
                 .unwrap(),
             )
@@ -663,13 +1033,13 @@ mod tests {
 
         // win32-packages stop at 10.1.48, and MySQL's at 5.7.44 — offering
         // anything newer would be a download that 404s.
-        let mdb = mariadb_versions(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
+        let mdb = listed_mariadb(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(mdb, vec!["10.1.48", "10.0.38"]);
-        let my = mysql_versions(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
+        let my = listed_mysql(Platform::WindowsX86, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(my, vec!["5.7.44", "5.6.51"]);
 
         // 64-bit is the other way round: the modern releases, not the ancient ones.
-        let mdb = mariadb_versions(Platform::WindowsX64, &dir, DEFAULT_TTL).unwrap();
+        let mdb = listed_mariadb(Platform::WindowsX64, &dir, DEFAULT_TTL).unwrap();
         assert_eq!(mdb, vec!["11.8.8", "10.6.21"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -749,6 +1119,7 @@ mod tests {
             fetched_at: now_secs(),
             // As if a previous build had cached a bundle version since removed.
             versions: vec!["8.4.1".into(), "7.1.33".into()],
+            files: BTreeMap::new(),
         };
         fs::write(
             cache_file(&dir, Platform::LinuxX64),
@@ -771,6 +1142,7 @@ mod tests {
         let entry = CachedIndex {
             fetched_at: now_secs(),
             versions: vec!["8.4.1".into()],
+            files: BTreeMap::new(),
         };
         fs::write(
             cache_file(&dir, Platform::LinuxX64),
@@ -784,5 +1156,332 @@ mod tests {
         assert!(got.contains(&"8.4.1".to_string()));
         assert!(got.contains(&"7.4.33".to_string()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wppond-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The MySQL archive as it answered on 2026-12-20, for the releases named
+    /// in the tests: which of a release's four possible names exists.
+    fn mysql_archive(url: &str) -> Probe {
+        const EXISTS: &[&str] = &[
+            "mysql-8.4.10-linux-glibc2.17-x86_64-minimal.tar.xz",
+            "mysql-8.4.10-linux-glibc2.28-x86_64-minimal.tar.xz",
+            "mysql-8.0.26-linux-glibc2.17-x86_64-minimal-rebuild.tar.xz",
+            "mysql-8.0.20-linux-x86_64-minimal.tar.xz",
+            "mysql-26.10.0-linux-glibc2.28-x86_64-minimal.tar.xz",
+        ];
+        if EXISTS.iter().any(|file| url.ends_with(file)) {
+            Probe::Exists
+        } else {
+            Probe::Absent
+        }
+    }
+
+    fn all(versions: &[&str]) -> Vec<String> {
+        versions.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn a_release_is_offered_only_under_a_name_that_answered() {
+        let dir = scratch("verify");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let probe = |urls: &[String]| {
+            asked.borrow_mut().extend(urls.iter().cloned());
+            urls.iter().map(|u| mysql_archive(u)).collect()
+        };
+        let listed = all(&["26.10.0", "8.4.10", "8.0.26", "8.0.20", "8.0.12"]);
+        let got = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed.clone(),
+            &dir,
+            DEFAULT_TTL,
+            Some((2, 35)),
+            &probe,
+        );
+        // 8.0.12 has no minimal tarball under any name; the rest each have one.
+        assert_eq!(got, vec!["26.10.0", "8.4.10", "8.0.26", "8.0.20"]);
+
+        // The lowest glibc baseline wins where a release is published both ways,
+        // and the odd names are found rather than guessed.
+        let url = |v: &str| verified_url(Tool::MySql, Platform::LinuxX64, v, &dir).unwrap();
+        assert!(url("8.4.10").ends_with("mysql-8.4.10-linux-glibc2.17-x86_64-minimal.tar.xz"));
+        assert!(url("8.0.26").ends_with("-minimal-rebuild.tar.xz"));
+        assert!(url("8.0.20").ends_with("mysql-8.0.20-linux-x86_64-minimal.tar.xz"));
+        assert!(url("26.10.0").ends_with("linux-glibc2.28-x86_64-minimal.tar.xz"));
+        assert!(verified_url(Tool::MySql, Platform::LinuxX64, "8.0.12", &dir).is_none());
+
+        // One request for a release found under its first name; one per name
+        // for a release that has none.
+        let count = |v: &str| {
+            let needle = format!("mysql-{v}-");
+            asked
+                .borrow()
+                .iter()
+                .filter(|u| u.contains(&needle))
+                .count()
+        };
+        assert_eq!(count("8.4.10"), 1);
+        assert_eq!(count("8.0.12"), 4);
+
+        // And asked once: the second time, every answer comes from the cache.
+        let silent = |urls: &[String]| -> Vec<Probe> {
+            assert!(urls.is_empty(), "asked upstream again about {urls:?}");
+            Vec::new()
+        };
+        let again = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed,
+            &dir,
+            DEFAULT_TTL,
+            Some((2, 35)),
+            &silent,
+        );
+        assert_eq!(again, got);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_this_glibc_cannot_load_is_not_offered() {
+        let dir = scratch("verify-glibc");
+        let probe = |urls: &[String]| urls.iter().map(|u| mysql_archive(u)).collect();
+        let listed = all(&["26.10.0", "8.4.10"]);
+        // Ubuntu 16.04: 26.10.0 exists only as a glibc 2.28 build.
+        let old = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed.clone(),
+            &dir,
+            DEFAULT_TTL,
+            Some((2, 23)),
+            &probe,
+        );
+        assert_eq!(old, vec!["8.4.10"]);
+        // The same cache on a newer system offers it: the answer cached is
+        // "it exists", not "it runs here".
+        let new = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed,
+            &dir,
+            DEFAULT_TTL,
+            Some((2, 28)),
+            &probe,
+        );
+        assert_eq!(new, vec!["26.10.0", "8.4.10"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_answer_is_neither_offered_nor_remembered_as_missing() {
+        let dir = scratch("verify-offline");
+        let offline = |urls: &[String]| -> Vec<Probe> {
+            urls.iter()
+                .map(|_| Probe::Unknown("connection refused".into()))
+                .collect()
+        };
+        let listed = all(&["8.4.10"]);
+        let got = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed.clone(),
+            &dir,
+            DEFAULT_TTL,
+            None,
+            &offline,
+        );
+        assert!(got.is_empty());
+        // Back online, it is asked again and found.
+        let probe = |urls: &[String]| urls.iter().map(|u| mysql_archive(u)).collect();
+        let got = verify(
+            Tool::MySql,
+            Platform::LinuxX64,
+            listed,
+            &dir,
+            DEFAULT_TTL,
+            None,
+            &probe,
+        );
+        assert_eq!(got, vec!["8.4.10"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_release_is_asked_for_again_once_the_answer_is_old() {
+        let dir = scratch("verify-ttl");
+        let nothing =
+            |urls: &[String]| -> Vec<Probe> { urls.iter().map(|_| Probe::Absent).collect() };
+        let listed = all(&["11.8.0"]);
+        let verify_mariadb = |ttl: Duration, probe: &dyn Fn(&[String]) -> Vec<Probe>| {
+            verify(
+                Tool::MariaDb,
+                Platform::WindowsX64,
+                listed.clone(),
+                &dir,
+                ttl,
+                None,
+                probe,
+            )
+        };
+        assert!(verify_mariadb(DEFAULT_TTL, &nothing).is_empty());
+        // Within the TTL the "no" stands, and costs no request.
+        let silent = |urls: &[String]| -> Vec<Probe> {
+            assert!(urls.is_empty(), "asked again within the TTL");
+            Vec::new()
+        };
+        assert!(verify_mariadb(DEFAULT_TTL, &silent).is_empty());
+        // After it, the package has been uploaded and the release appears.
+        let uploaded =
+            |urls: &[String]| -> Vec<Probe> { urls.iter().map(|_| Probe::Exists).collect() };
+        assert_eq!(
+            verify_mariadb(Duration::from_secs(0), &uploaded),
+            vec!["11.8.0"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_windows_archive_name_is_read_from_the_listing() {
+        // php.net's markup, with the toolchain changing between releases and
+        // the sidecar files that sit beside each archive.
+        let body = r#"
+<a href="php-8.6.1-nts-Win32-vs18-x64.zip">php-8.6.1-nts-Win32-vs18-x64.zip</a>
+<a href="php-8.6.1-nts-Win32-vs18-x64.zip.cdx.json">php-8.6.1-nts-Win32-vs18-x64.zip.cdx.json</a>
+<a href="php-8.6.1-nts-Win32-vs18-x86.zip">php-8.6.1-nts-Win32-vs18-x86.zip</a>
+<a href="php-8.6.1-Win32-vs18-x64.zip">php-8.6.1-Win32-vs18-x64.zip</a>
+<a href="php-8.5.14-nts-Win32-vs17-x64.zip">php-8.5.14-nts-Win32-vs17-x64.zip</a>
+<a href="php-7.4.33-nts-Win32-vc15-x64.zip">php-7.4.33-nts-Win32-vc15-x64.zip</a>
+<a href="php-9.0.0-nts-Win32-vs19-x64.zip">php-9.0.0-nts-Win32-vs19-x64.zip</a>
+<a href="php-debug-pack-8.6.1-nts-Win32-vs18-x64.zip">debug pack</a>
+"#;
+        let x64 = windows_archives(Platform::WindowsX64, body);
+        assert_eq!(
+            x64,
+            vec![
+                // A toolchain no table here has heard of is still installable.
+                (
+                    "9.0.0".to_string(),
+                    "php-9.0.0-nts-Win32-vs19-x64.zip".to_string()
+                ),
+                (
+                    "8.6.1".to_string(),
+                    "php-8.6.1-nts-Win32-vs18-x64.zip".to_string()
+                ),
+                (
+                    "8.5.14".to_string(),
+                    "php-8.5.14-nts-Win32-vs17-x64.zip".to_string()
+                ),
+                (
+                    "7.4.33".to_string(),
+                    "php-7.4.33-nts-Win32-vc15-x64.zip".to_string()
+                ),
+            ]
+        );
+        let x86 = windows_archives(Platform::WindowsX86, body);
+        assert_eq!(
+            x86,
+            vec![(
+                "8.6.1".to_string(),
+                "php-8.6.1-nts-Win32-vs18-x86.zip".to_string()
+            )]
+        );
+
+        // The installer reads the name back from the cache the picker wrote.
+        let dir = scratch("php-archive");
+        let entry = CachedIndex {
+            fetched_at: now_secs(),
+            versions: x64.iter().map(|(v, _)| v.clone()).collect(),
+            files: x64.into_iter().collect(),
+        };
+        fs::write(
+            cache_file(&dir, Platform::WindowsX64),
+            serde_json::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            php_archive(Platform::WindowsX64, "9.0.0", &dir)
+                .unwrap()
+                .as_deref(),
+            Some("php-9.0.0-nts-Win32-vs19-x64.zip")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cache_from_before_archive_names_still_loads() {
+        let old = r#"{"fetched_at":1,"versions":["8.5.12"]}"#;
+        let parsed: CachedIndex = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.versions, vec!["8.5.12"]);
+        assert!(parsed.files.is_empty());
+    }
+
+    #[test]
+    fn the_glibc_a_mysql_build_needs_is_read_from_its_name() {
+        let needs = |version: &str| -> Vec<Option<(u32, u32)>> {
+            crate::candidates(Tool::MySql, version, Platform::LinuxX64)
+                .iter()
+                .map(needs_glibc)
+                .collect()
+        };
+        assert_eq!(
+            needs("8.4.13"),
+            vec![Some((2, 17)), Some((2, 17)), None, Some((2, 28))]
+        );
+        // Not a Linux question at all.
+        let win = crate::candidates(Tool::MySql, "8.4.13", Platform::WindowsX64);
+        assert_eq!(needs_glibc(&win[0]), None);
+        assert!(runs_on(&win[0], Some((2, 17))));
+    }
+
+    #[test]
+    fn a_missing_release_is_explained_with_the_nearest_one() {
+        let available = all(&["9.5.0", "8.4.10", "8.0.45", "8.0.20", "8.0.16"]);
+        // The same series first, then the closest patch, newer on a tie.
+        assert_eq!(
+            nearest_version(&available, "8.0.12").as_deref(),
+            Some("8.0.16")
+        );
+        assert_eq!(
+            nearest_version(&available, "8.0.18").as_deref(),
+            Some("8.0.20")
+        );
+        assert_eq!(
+            nearest_version(&available, "9.7.4").as_deref(),
+            Some("9.5.0")
+        );
+        assert_eq!(
+            nearest_version(&available, "8.0.45").as_deref(),
+            Some("8.0.20")
+        );
+        assert_eq!(nearest_version(&[], "8.0.12"), None);
+
+        let said = not_published(
+            Tool::MySql,
+            "8.0.12",
+            Platform::LinuxX64,
+            None,
+            Some("8.0.16"),
+        );
+        assert_eq!(
+            said,
+            "MySQL 8.0.12 is not published for 64-bit Linux. \
+             The nearest release that is available is 8.0.16."
+        );
+        assert!(!said.contains("http") && !said.contains("404"));
+        let said = not_published(
+            Tool::MySql,
+            "26.10.0",
+            Platform::LinuxX64,
+            Some("its only build for this platform needs glibc 2.28 and this system has 2.23"),
+            Some("9.5.0"),
+        );
+        assert!(said.starts_with("MySQL 26.10.0 cannot be installed here: its only build"));
+        assert!(said.ends_with("The nearest release that is available is 9.5.0."));
     }
 }

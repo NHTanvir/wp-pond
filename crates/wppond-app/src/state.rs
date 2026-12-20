@@ -54,7 +54,10 @@ impl AppState {
             config.save(&paths.global_config())?;
         }
         let db = Db::open(&paths.db_path())?;
-        let runtime = RuntimeManager::new(paths.data_dir().to_path_buf())?;
+        // The same cache the version pickers fill, so a release is installed
+        // from the file name the picker found it under.
+        let runtime = RuntimeManager::new(paths.data_dir().to_path_buf())?
+            .with_cache_dir(paths.cache_dir().to_path_buf());
         let supervisor = Supervisor::new();
         let tls_paths = TlsPaths::new(paths.ca_dir());
         let ca = Ca::ensure_ca(&tls_paths)?;
