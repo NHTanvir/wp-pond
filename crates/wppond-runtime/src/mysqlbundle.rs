@@ -26,7 +26,7 @@ use crate::RuntimeError;
 /// `libncurses5`/`libtinfo5` are what the *client* wants — the version suffix
 /// matters, since every current release ships `.so.6` and nothing else, so the
 /// client would fail to start on a modern machine without these.
-const EXTRA_DEBS: &[&str] = &[
+pub(crate) const EXTRA_DEBS: &[&str] = &[
     "http://archive.ubuntu.com/ubuntu/pool/main/liba/libaio/libaio1_0.3.110-2_amd64.deb",
     "http://archive.ubuntu.com/ubuntu/pool/main/n/numactl/libnuma1_2.0.11-1ubuntu1_amd64.deb",
     "http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libncurses5_6.0+20160213-1ubuntu1_amd64.deb",

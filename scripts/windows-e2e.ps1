@@ -9,9 +9,14 @@
 # would not by itself prove a clean machine has what it needs.
 #
 # Usage: windows-e2e.ps1 -Cli <path to wppond.exe, the wppond-cli binary> -Cases 8.5.12:latest,5.6.40:4.9
+#                        [-Switch 8.2.28:6.4]
+#
+# -Switch names a PHP:WordPress pair to create one more site on and then move:
+# first to the newest WordPress, then to the newest PHP the app itself lists.
 param(
     [Parameter(Mandatory)][string]$Cli,
-    [Parameter(Mandatory)][string[]]$Cases
+    [Parameter(Mandatory)][string[]]$Cases,
+    [string]$Switch
 )
 $ErrorActionPreference = 'Stop'
 $Cli = (Resolve-Path $Cli).Path
@@ -73,6 +78,42 @@ $info = & $Cli info
 $data = ($info | Select-String '^data dir\s*:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
 Write-Host "data dir: $data"
 
+# Fetch a site's home and login pages and say what is wrong with them, if
+# anything. $Expect is text one of the two pages must contain.
+function Get-SiteProblem([string]$Name, [string]$Expect) {
+    $conf = Get-Content (Join-Path $data "sites\$Name\conf\nginx\site.conf") -Raw
+    $port = [regex]::Match($conf, 'listen 127\.0\.0\.1:(\d+);').Groups[1].Value
+    $hostHeader = @{ Host = "$Name.local" }
+    try {
+        $front = Invoke-WebRequest "http://127.0.0.1:$port/" -Headers $hostHeader -UseBasicParsing -TimeoutSec 60
+        $login = Invoke-WebRequest "http://127.0.0.1:$port/wp-login.php" -Headers $hostHeader -UseBasicParsing -TimeoutSec 60
+    } catch {
+        Get-ChildItem (Join-Path $data "sites\$Name") -Recurse -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 }
+        return "request failed: $($_.Exception.Message)"
+    }
+    if ($front.StatusCode -ne 200 -or $front.Content -notmatch 'wp-(content|includes)') {
+        return "home page is not WordPress (status $($front.StatusCode))"
+    }
+    if ($login.StatusCode -ne 200 -or $login.Content -notmatch 'user_login') {
+        return "wp-login.php did not render (status $($login.StatusCode))"
+    }
+    if ($Expect -and -not ("$($front.Content)$($login.Content)".Contains($Expect))) {
+        return "neither page mentions '$Expect'"
+    }
+    Write-Host "served: / and /wp-login.php both 200 on port $port"
+    return $null
+}
+
+# The first version a `versions` listing prints.
+function Get-Newest([string]$What) {
+    $listed = & $Cli versions $What --limit 1
+    $first = $listed | Where-Object { $_ -match '^\s*\d+(\.\d+)+\s*$' } | Select-Object -First 1
+    if ($first) { return $first.Trim() }
+    Write-Host "versions $What printed: $listed"
+    return $null
+}
+
 $failures = @()
 $n = 0
 foreach ($case in ($Cases -split ',')) {
@@ -115,6 +156,62 @@ foreach ($case in ($Cases -split ',')) {
 
     $problem = Invoke-Cli @('stop', $name) 5
     if ($problem) { $failures += "stop ${name}: $problem" }
+}
+
+# Switching, not only creating. Creating takes whatever release it was given;
+# switching is the path that stops a working site first, so a release the
+# picker offers and the installer cannot fetch costs someone a site — and no
+# job exercised it. The PHP switched to is the newest one in the app's own
+# list, read from php.net as this runs, not a version written down here: the
+# day php.net publishes a release this build has never heard of, under a
+# toolchain name it has never seen, is the day this has to pass.
+if ($Switch) {
+    $php, $wp = $Switch.Trim() -split ':'
+    $name = 'e2eswitch'
+    Write-Host "`n=== switch: from PHP $php + WordPress $wp ($name) ==="
+    $problem = Invoke-Cli @('create', $name, '--php', $php, '--wp', $wp)
+    if ($problem) {
+        $failures += "switch: create on PHP $php / WP ${wp} failed ($problem)"
+    } else {
+        # WordPress first, while still on the PHP it was created with: the
+        # newest WordPress on the newest PHP is a pair the cases above already
+        # serve, an old WordPress on the newest PHP is not.
+        $newWp = Get-Newest 'wp'
+        if (-not $newWp) {
+            $failures += 'switch: the WordPress list is empty'
+        } else {
+            Write-Host "newest WordPress listed: $newWp"
+            $problem = Invoke-Cli @('wp', $name, $newWp)
+            if ($problem) {
+                $failures += "switch: WordPress $wp -> $newWp failed ($problem)"
+            } else {
+                # Core styles are versioned with the release that serves them.
+                $problem = Get-SiteProblem $name "ver=$newWp"
+                if ($problem) { $failures += "switch: after WordPress ${newWp}: $problem" }
+            }
+        }
+
+        $newPhp = Get-Newest 'php'
+        if (-not $newPhp) {
+            $failures += 'switch: the PHP list is empty'
+        } else {
+            Write-Host "newest PHP listed: $newPhp"
+            $problem = Invoke-Cli @('php', $name, $newPhp)
+            if ($problem) {
+                $failures += "switch: PHP $php -> $newPhp failed ($problem)"
+            } else {
+                $problem = Get-SiteProblem $name
+                if ($problem) { $failures += "switch: after PHP ${newPhp}: $problem" }
+                $missing = Test-RuntimesBeside (Join-Path $data "runtimes\php\$newPhp")
+                if ($missing) {
+                    $failures += "PHP ${newPhp}: Visual C++ runtime not deployed: $($missing -join ', ')"
+                }
+            }
+        }
+
+        $problem = Invoke-Cli @('stop', $name) 5
+        if ($problem) { $failures += "stop ${name}: $problem" }
+    }
 }
 
 # The database servers, by the same rule.

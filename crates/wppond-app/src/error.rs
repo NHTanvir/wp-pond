@@ -45,7 +45,12 @@ impl From<wppond_tls::TlsError> for CmdError {
 }
 impl From<wppond_runtime::RuntimeError> for CmdError {
     fn from(e: wppond_runtime::RuntimeError) -> Self {
-        CmdError::Runtime(e.to_string())
+        match e {
+            // Asking for a release that does not exist is something the user
+            // can put right, and the text already says how.
+            wppond_runtime::RuntimeError::NotPublished(sentence) => CmdError::Validation(sentence),
+            e => CmdError::Runtime(e.to_string()),
+        }
     }
 }
 impl From<wppond_services::ServiceError> for CmdError {

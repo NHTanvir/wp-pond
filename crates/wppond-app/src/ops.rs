@@ -1054,6 +1054,7 @@ fn precache_wordpress(state: &AppState, wp_version: &str) -> CmdResult<std::path
     // after another, for no reason. The zip is tried only if the tarball
     // cannot be had at all.
     let mut failures = Vec::new();
+    let mut absent = 0;
     for ext in ["tar.gz", "zip"] {
         let f = cache.join(format!("wordpress-{wp_version}-en_US.{ext}"));
         if f.exists() {
@@ -1077,12 +1078,31 @@ fn precache_wordpress(state: &AppState, wp_version: &str) -> CmdResult<std::path
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&f);
+                if matches!(e, wppond_runtime::RuntimeError::Absent { .. }) {
+                    absent += 1;
+                }
                 failures.push(format!("{ext}: {e}"));
             }
         }
     }
     // A version that does not exist upstream is a user-facing mistake, not an
-    // internal failure.
+    // internal failure — and when wordpress.org has it in neither format, the
+    // useful thing to say is which release it does have, not the two URLs.
+    if absent == failures.len() {
+        let nearest = wppond_provision::versions::wordpress_versions(
+            state.paths.cache_dir(),
+            wppond_runtime::versions::DEFAULT_TTL,
+        )
+        .ok()
+        .and_then(|list| wppond_runtime::versions::nearest_version(&list, wp_version));
+        return Err(CmdError::Validation(match nearest {
+            Some(v) => format!(
+                "WordPress {wp_version} is not published on wordpress.org. \
+                 The nearest release that is available is {v}."
+            ),
+            None => format!("WordPress {wp_version} is not published on wordpress.org."),
+        }));
+    }
     Err(CmdError::Validation(format!(
         "WordPress {wp_version} could not be downloaded ({})",
         failures.join("; ")
@@ -1484,8 +1504,18 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
     let new_ver = wppond_runtime::resolve_php_version(version, wppond_runtime::Platform::current());
     step(state, "Switching to PHP", &new_ver);
 
-    // Ensure the binary is available before touching the running site.
-    ensure_tool(state, wppond_runtime::Tool::Php, &new_ver)?;
+    // Have the binary, and know it runs on this machine, before touching the
+    // running site. Being published is not being runnable — a package bundle
+    // built against a newer glibc does not load — and finding that out after
+    // the site has been stopped is what took a working site down.
+    let php = ensure_tool(state, wppond_runtime::Tool::Php, &new_ver)?;
+    let mut on_new = site.clone();
+    on_new.php_version = new_ver.clone();
+    can_run_here(
+        &php,
+        php_layout(state, &on_new).lib_path.as_deref(),
+        &format!("PHP {new_ver}"),
+    )?;
 
     let was_running = site.status == wppond_store::SiteStatus::Running;
     if was_running {
@@ -1503,8 +1533,34 @@ pub async fn change_php_version(state: &AppState, id: i64, version: &str) -> Cmd
         let bins = resolve_binaries(state, &updated);
         let rt = SiteRuntime::new(build_site_spec(state, &updated));
         if let Err(e) = rt.start(&state.supervisor, &bins).await {
-            let _ = repo::sites::update_site_status(&state.db, id, SiteStatus::Error);
-            return Err(e.into());
+            // Back onto the PHP it was running on, as the database and web
+            // server switches do. Leaving the row on the new version and the
+            // site marked Error turned a refused switch into a site that
+            // would not start again until someone guessed to switch it back.
+            let _ = rt.stop(&state.supervisor).await;
+            repo::sites::update_php_version(&state.db, id, &site.php_version)?;
+            let old_bins = resolve_binaries(state, &site);
+            let restored = SiteRuntime::new(build_site_spec(state, &site))
+                .start(&state.supervisor, &old_bins)
+                .await;
+            return Err(match restored {
+                Ok(()) => {
+                    repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
+                    CmdError::Service(format!(
+                        "{} did not start on PHP {new_ver}, so it was put back on PHP {} and \
+                         is running again. ({e})",
+                        site.name, site.php_version
+                    ))
+                }
+                Err(restore_err) => {
+                    let _ = repo::sites::update_site_status(&state.db, id, SiteStatus::Error);
+                    CmdError::Service(format!(
+                        "{} did not start on PHP {new_ver} ({e}). It was put back on PHP {}, \
+                         which did not start either: {restore_err}",
+                        site.name, site.php_version
+                    ))
+                }
+            });
         }
         repo::sites::update_site_status(&state.db, id, SiteStatus::Running)?;
     }

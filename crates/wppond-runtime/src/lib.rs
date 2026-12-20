@@ -6,6 +6,8 @@
 
 pub mod apachebundle;
 pub mod archive;
+#[cfg(test)]
+mod audit;
 pub mod debbundle;
 pub mod download;
 pub mod extract;
@@ -155,6 +157,15 @@ pub enum RuntimeError {
     },
     #[error("no manifest entry for {0:?} {1}")]
     NotFound(Tool, String),
+    /// The server says this one file does not exist. Internal to choosing
+    /// between the names a release may be published under.
+    #[error("{url} does not exist")]
+    Absent { url: String },
+    /// The release cannot be had for this platform. The text is a whole
+    /// sentence for the user, naming the nearest release that can — see
+    /// [`versions::not_published`].
+    #[error("{0}")]
+    NotPublished(String),
     #[error("{0}")]
     Other(String),
 }
@@ -442,6 +453,11 @@ impl Manifest {
             .find(|s| s.tool == tool && s.version == ver && s.platform == platform)
     }
 
+    /// Every pinned row, for the audit that checks each one still downloads.
+    pub fn specs(&self) -> &[ToolSpec] {
+        &self.specs
+    }
+
     pub fn latest(&self, tool: Tool, platform: Platform) -> Option<&ToolSpec> {
         self.specs
             .iter()
@@ -490,117 +506,166 @@ pub fn normalize_php_version(v: &str) -> &str {
     }
 }
 
-/// Build a download spec for any MariaDB version not in the manifest.
-///
-/// Upstream keeps every release in one archive under a predictable layout, so a
-/// version the user picks in the switcher resolves without the manifest having
-/// to know about it. Linux uses the `-systemd` bintar (the plain one stops being
-/// published after 10.5); Windows uses the zip package.
-fn dynamic_mariadb_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
-    let (url, kind, strip, exe_rel) = match platform {
-        Platform::LinuxX64 => (
-            format!("https://archive.mariadb.org/mariadb-{version}/bintar-linux-systemd-x86_64/mariadb-{version}-linux-systemd-x86_64.tar.gz"),
-            ArchiveKind::TarGz,
-            Some(format!("mariadb-{version}-linux-systemd-x86_64/")),
-            "bin/mariadbd".to_string(),
-        ),
-        Platform::WindowsX64 => (
-            format!("https://archive.mariadb.org/mariadb-{version}/winx64-packages/mariadb-{version}-winx64.zip"),
-            ArchiveKind::Zip,
-            Some(format!("mariadb-{version}-winx64/")),
-            "bin/mariadbd.exe".to_string(),
-        ),
-        // win32 packages stop at 10.1.48, where the server is still `mysqld`.
-        Platform::WindowsX86 => (
-            format!("https://archive.mariadb.org/mariadb-{version}/win32-packages/mariadb-{version}-win32.zip"),
-            ArchiveKind::Zip,
-            Some(format!("mariadb-{version}-win32/")),
-            "bin/mysqld.exe".to_string(),
-        ),
-        Platform::MacArm64 | Platform::MacX64 => return None,
+/// One file a release may be published as: a complete download spec.
+fn archive_spec(
+    tool: Tool,
+    version: &str,
+    platform: Platform,
+    base: &str,
+    file: &str,
+    exe_rel: &str,
+) -> ToolSpec {
+    let (kind, stem) = if let Some(stem) = file.strip_suffix(".tar.xz") {
+        (ArchiveKind::TarXz, stem)
+    } else if let Some(stem) = file.strip_suffix(".tar.gz") {
+        (ArchiveKind::TarGz, stem)
+    } else {
+        (ArchiveKind::Zip, file.strip_suffix(".zip").unwrap_or(file))
     };
-    Some(ToolSpec {
-        tool: Tool::MariaDb,
-        version: version.to_string(),
-        platform,
-        url,
-        sha256: String::new(),
-        size: None,
-        kind,
-        strip_prefix: strip,
-        exe_rel,
-        license_files: Vec::new(),
-    })
-}
-
-/// Build a download spec for any MySQL version.
-///
-/// Oracle keeps every release under one archive path, so a version the user
-/// picks resolves without the manifest knowing it. Two choices matter:
-///
-/// - the **minimal** tarball, because the full Linux distribution is ~900 MB of
-///   which almost all is debug symbols and the test suite, against ~66 MB that
-///   carries the server and client programs a site needs;
-/// - the **glibc2.17** build, not glibc2.28. It is the lowest baseline Oracle
-///   publishes, so it loads on Ubuntu 16.04 as well as on 26.04 — and for 8.0 it
-///   is the only Linux build there is.
-fn dynamic_mysql_spec(version: &str, platform: Platform) -> Option<ToolSpec> {
-    let mut it = version.split('.');
-    let series = format!("{}.{}", it.next()?, it.next()?);
-    let base = format!("https://cdn.mysql.com/archives/mysql-{series}");
-    let (file, kind, dir, exe_rel) = match platform {
-        Platform::LinuxX64 => (
-            format!("mysql-{version}-linux-glibc2.17-x86_64-minimal.tar.xz"),
-            ArchiveKind::TarXz,
-            format!("mysql-{version}-linux-glibc2.17-x86_64-minimal/"),
-            "bin/mysqld".to_string(),
-        ),
-        Platform::WindowsX64 => (
-            format!("mysql-{version}-winx64.zip"),
-            ArchiveKind::Zip,
-            format!("mysql-{version}-winx64/"),
-            "bin/mysqld.exe".to_string(),
-        ),
-        // No 32-bit build exists after 5.7.44; the version list is filtered so a
-        // user is never offered one that would 404.
-        Platform::WindowsX86 => (
-            format!("mysql-{version}-win32.zip"),
-            ArchiveKind::Zip,
-            format!("mysql-{version}-win32/"),
-            "bin/mysqld.exe".to_string(),
-        ),
-        Platform::MacArm64 | Platform::MacX64 => return None,
-    };
-    Some(ToolSpec {
-        tool: Tool::MySql,
+    ToolSpec {
+        tool,
         version: version.to_string(),
         platform,
         url: format!("{base}/{file}"),
         sha256: String::new(),
         size: None,
         kind,
-        strip_prefix: Some(dir),
-        exe_rel,
+        // Every one of these archives wraps its contents in a directory named
+        // after the file. Read from the tarballs themselves for each naming
+        // scheme below, the `-rebuild` one included.
+        strip_prefix: Some(format!("{stem}/")),
+        exe_rel: exe_rel.to_string(),
         license_files: Vec::new(),
-    })
+    }
 }
 
-/// A spec for a version the pinned manifest does not carry, if one can be
-/// synthesized for this tool.
-fn dynamic_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
-    match tool {
-        Tool::Php => dynamic_php_spec(tool, version, platform),
-        Tool::MariaDb => dynamic_mariadb_spec(version, platform),
-        Tool::MySql => dynamic_mysql_spec(version, platform),
-        _ => None,
+/// The files a MariaDB release may be published as on `platform`.
+///
+/// Upstream keeps every release in one archive under a predictable layout, so a
+/// version the user picks resolves without the manifest having to know about
+/// it. Linux uses the `-systemd` bintar (the plain one stops being published
+/// after 10.5); Windows uses the zip package. Predictable is not the same as
+/// present, though: the `x.y.0` previews have a directory and no package in it,
+/// so the version list keeps only what answered — see `versions::verify`.
+fn mariadb_candidates(version: &str, platform: Platform) -> Vec<ToolSpec> {
+    let dir = format!("https://archive.mariadb.org/mariadb-{version}");
+    let (folder, file, exe_rel) = match platform {
+        Platform::LinuxX64 => (
+            "bintar-linux-systemd-x86_64",
+            format!("mariadb-{version}-linux-systemd-x86_64.tar.gz"),
+            "bin/mariadbd",
+        ),
+        Platform::WindowsX64 => (
+            "winx64-packages",
+            format!("mariadb-{version}-winx64.zip"),
+            "bin/mariadbd.exe",
+        ),
+        // win32 packages stop at 10.1.48, where the server is still `mysqld`.
+        Platform::WindowsX86 => (
+            "win32-packages",
+            format!("mariadb-{version}-win32.zip"),
+            "bin/mysqld.exe",
+        ),
+        Platform::MacArm64 | Platform::MacX64 => return Vec::new(),
+    };
+    vec![archive_spec(
+        Tool::MariaDb,
+        version,
+        platform,
+        &format!("{dir}/{folder}"),
+        &file,
+        exe_rel,
+    )]
+}
+
+/// The files a MySQL release may be published as on `platform`, best first.
+///
+/// Oracle keeps every release under one archive path, but not under one name.
+/// On Linux the **minimal** tarball is wanted — the full distribution is
+/// ~900 MB, almost all debug symbols and the test suite, against ~66 MB that
+/// carries the server and client programs a site needs — and it has been
+/// called four things, measured over every release on 2026-12-20:
+///
+/// | name | releases | `mysqld` needs |
+/// |---|---|---|
+/// | `linux-glibc2.17-x86_64-minimal` | 8.0.21 onwards, most of them | glibc 2.14 |
+/// | `linux-glibc2.17-x86_64-minimal-rebuild` | 8.0.26 only | glibc 2.14 |
+/// | `linux-x86_64-minimal` | 8.0.16 – 8.0.20 | glibc 2.14 |
+/// | `linux-glibc2.28-x86_64-minimal` | 8.4.11, 8.4.13, 9.6 and later | glibc 2.28 |
+///
+/// The order is the golden rule: the lowest glibc baseline first, so a release
+/// published both ways installs the build that also loads on Ubuntu 16.04. The
+/// glibc 2.28 build is last, and is skipped on a host that cannot load it
+/// (`versions::runs_on`) — for a growing number of releases it is the only one
+/// Oracle still publishes. 8.0.11 – 8.0.15 have no minimal tarball at all.
+fn mysql_candidates(version: &str, platform: Platform) -> Vec<ToolSpec> {
+    let mut it = version.split('.');
+    let (Some(major), Some(minor)) = (it.next(), it.next()) else {
+        return Vec::new();
+    };
+    let base = format!("https://cdn.mysql.com/archives/mysql-{major}.{minor}");
+    let spec = |file: String, exe_rel: &str| {
+        archive_spec(Tool::MySql, version, platform, &base, &file, exe_rel)
+    };
+    match platform {
+        Platform::LinuxX64 => [
+            "linux-glibc2.17-x86_64-minimal",
+            "linux-glibc2.17-x86_64-minimal-rebuild",
+            "linux-x86_64-minimal",
+            "linux-glibc2.28-x86_64-minimal",
+        ]
+        .iter()
+        .map(|name| spec(format!("mysql-{version}-{name}.tar.xz"), "bin/mysqld"))
+        .collect(),
+        Platform::WindowsX64 => vec![spec(
+            format!("mysql-{version}-winx64.zip"),
+            "bin/mysqld.exe",
+        )],
+        // No 32-bit build exists after 5.7.44, and the pre-release ones before
+        // each series went GA carry a suffix; the version list keeps only
+        // what answered.
+        Platform::WindowsX86 => vec![spec(format!("mysql-{version}-win32.zip"), "bin/mysqld.exe")],
+        Platform::MacArm64 | Platform::MacX64 => Vec::new(),
     }
+}
+
+/// Every file `tool` `version` may be published as on `platform`, best first,
+/// for a version the pinned manifest does not carry. Empty when no source is
+/// wired up for it.
+///
+/// The version pickers and the installer both work from this one list, so a
+/// release is offered exactly when one of the names it is installed from
+/// exists.
+pub fn candidates(tool: Tool, version: &str, platform: Platform) -> Vec<ToolSpec> {
+    match tool {
+        Tool::Php => dynamic_php_spec(tool, version, platform)
+            .into_iter()
+            .collect(),
+        Tool::MariaDb => mariadb_candidates(version, platform),
+        Tool::MySql => mysql_candidates(version, platform),
+        _ => Vec::new(),
+    }
+}
+
+/// The first of [`candidates`]: enough to say where a version installs to and
+/// whether it is installed, neither of which depends on which file it came
+/// from.
+fn dynamic_spec(tool: Tool, version: &str, platform: Platform) -> Option<ToolSpec> {
+    candidates(tool, version, platform).into_iter().next()
 }
 
 /// php.net's Windows archive. `windows.php.net/downloads/...` 302s here, so
 /// the canonical host is used directly.
-const PHP_WINDOWS_ARCHIVE: &str = "https://downloads.php.net/~windows/releases/archives/";
+pub(crate) const PHP_WINDOWS_ARCHIVE: &str =
+    "https://downloads.php.net/~windows/releases/archives/";
 
 /// The toolchain token php.net puts in a Windows archive's file name.
+///
+/// **A fallback only.** The installer reads the file name from php.net's own
+/// listing (`versions::php_archive`), which is what keeps a new toolchain from
+/// breaking the newest release the day it is published — as `vs18` did. This
+/// table is used when that listing cannot be read at all, so that an outage of
+/// the index page does not stop a download that would have worked.
 ///
 /// It cannot be derived from the version, so it is tabulated against the
 /// archive's actual listing (every NTS zip, both widths, checked). Two entries
@@ -701,14 +766,25 @@ fn dynamic_php_spec(tool: Tool, version: &str, platform: Platform) -> Option<Too
 pub struct RuntimeManager {
     manifest: Manifest,
     resolver: Resolver,
+    /// Where the upstream listings are cached. The installer reads the same
+    /// files the version pickers write, so it installs a release from the
+    /// name the picker found it under.
+    cache_dir: PathBuf,
 }
 
 impl RuntimeManager {
     pub fn new(data_root: PathBuf) -> Result<Self, RuntimeError> {
         Ok(Self {
             manifest: Manifest::embedded(),
+            cache_dir: data_root.join("runtimes").join(".index"),
             resolver: Resolver::new(data_root.join("runtimes")),
         })
+    }
+
+    /// Share the listings cache with whoever shows the version pickers.
+    pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
+        self.cache_dir = cache_dir;
+        self
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -856,6 +932,25 @@ impl RuntimeManager {
             }
         }
 
+        // The wrapping directory that was stripped is named after a file whose
+        // name was confirmed upstream, not chosen here. If a future archive is
+        // laid out differently, say so now: marking complete an install with
+        // nothing where the program should be fails much later, as a service
+        // that "did not become ready". The database servers were renamed
+        // (`mysqld` → `mariadbd`), so for them the directory is what is checked.
+        let exe = tmp.join(&spec.exe_rel);
+        let unpacked = exe.exists()
+            || (matches!(spec.tool, Tool::MariaDb | Tool::MySql)
+                && exe.parent().is_some_and(|p| p.is_dir()));
+        if !unpacked {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(RuntimeError::Other(format!(
+                "{:?} {}: the download from {} did not unpack to the expected layout \
+                 ({} is missing)",
+                spec.tool, spec.version, spec.url, spec.exe_rel
+            )));
+        }
+
         // Sentinel marks the install complete & verified. fsync it so a power loss
         // between the sentinel write and the rename can't leave a "complete" marker
         // pointing at half-extracted files.
@@ -875,6 +970,125 @@ impl RuntimeManager {
         fs::rename(&tmp, &install_dir)?;
 
         Ok(self.resolver.exe_path(spec))
+    }
+
+    /// The files to try for a version the manifest does not pin, best first.
+    ///
+    /// Read from upstream wherever upstream says: php.net's listing names the
+    /// Windows archive outright, and for the databases the name the version
+    /// picker confirmed goes first.
+    fn published(
+        &self,
+        tool: Tool,
+        ver: &str,
+        platform: Platform,
+    ) -> Result<Vec<ToolSpec>, RuntimeError> {
+        let mut list = candidates(tool, ver, platform);
+        match tool {
+            Tool::Php if platform.is_windows() => {
+                match versions::php_archive(platform, ver, &self.cache_dir) {
+                    Ok(Some(file)) => {
+                        for spec in &mut list {
+                            spec.url = format!("{PHP_WINDOWS_ARCHIVE}{file}");
+                        }
+                    }
+                    Ok(None) => return Err(self.not_published(tool, ver, platform, None)),
+                    // The listing itself is unreachable. The tabulated name is
+                    // still right for every release it was measured against.
+                    Err(e) => {
+                        tracing::warn!("php.net listing unavailable, using the tabulated name: {e}")
+                    }
+                }
+            }
+            Tool::MariaDb | Tool::MySql => {
+                let known = versions::verified_url(tool, platform, ver, &self.cache_dir);
+                if let Some(i) = known.and_then(|url| list.iter().position(|c| c.url == url)) {
+                    let confirmed = list.remove(i);
+                    list.insert(0, confirmed);
+                }
+            }
+            _ => {}
+        }
+        Ok(list)
+    }
+
+    /// Download and install the first of `options` that exists and can run
+    /// here. "No such file" moves on to the next name; any other failure is
+    /// the network's and stops, because trying another name would hide it.
+    fn fetch_first(
+        &self,
+        tool: Tool,
+        ver: &str,
+        platform: Platform,
+        options: &[ToolSpec],
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf, RuntimeError> {
+        let tmp_archive = self
+            .resolver
+            .runtimes_dir()
+            .join(".tmp")
+            .join(format!("{}-{ver}.download", tool_dir(tool)));
+        let glibc = debbundle::host_glibc();
+        let mut too_new = None;
+        for spec in options {
+            if !versions::runs_on(spec, glibc) {
+                too_new = Some(spec);
+                continue;
+            }
+            match download::download_to(&spec.url, &tmp_archive, &mut on_progress) {
+                Ok(()) => {
+                    let path = self.install_from_archive(spec, &tmp_archive)?;
+                    let _ = fs::remove_file(&tmp_archive);
+                    return Ok(path);
+                }
+                Err(RuntimeError::Absent { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(self.not_published(tool, ver, platform, too_new))
+    }
+
+    /// The error for a release that cannot be had here, as a sentence naming
+    /// the nearest one that can. `too_new` is a build that was skipped because
+    /// this host's glibc cannot load it.
+    fn not_published(
+        &self,
+        tool: Tool,
+        ver: &str,
+        platform: Platform,
+        too_new: Option<&ToolSpec>,
+    ) -> RuntimeError {
+        let ttl = versions::DEFAULT_TTL;
+        let available = match tool {
+            Tool::Php => versions::php_versions(platform, &self.cache_dir, ttl),
+            Tool::MariaDb => versions::mariadb_versions(platform, &self.cache_dir, ttl),
+            Tool::MySql => versions::mysql_versions(platform, &self.cache_dir, ttl),
+            _ => Ok(Vec::new()),
+        }
+        .unwrap_or_default();
+        // Only blame glibc for a build that is really there.
+        let reason = too_new
+            .filter(|spec| {
+                download::probe_all(std::slice::from_ref(&spec.url))
+                    .first()
+                    .is_some_and(|p| *p == download::Probe::Exists)
+            })
+            .and_then(|spec| {
+                let (a, b) = versions::needs_glibc(spec)?;
+                let have = debbundle::host_glibc()
+                    .map(|(x, y)| format!("{x}.{y}"))
+                    .unwrap_or_else(|| "an older one".into());
+                Some(format!(
+                    "its only build for this platform needs glibc {a}.{b} and this system has {have}"
+                ))
+            });
+        RuntimeError::NotPublished(versions::not_published(
+            tool,
+            ver,
+            platform,
+            reason.as_deref(),
+            versions::nearest_version(&available, ver).as_deref(),
+        ))
     }
 
     /// Ensure `tool@ver` is installed: download → verify → extract → atomically
@@ -921,23 +1135,24 @@ impl RuntimeManager {
                     .into(),
             ));
         }
-        let spec = match self.manifest.find(tool, ver, platform) {
-            Some(s) => s.clone(),
-            None => dynamic_spec(tool, ver, platform)
-                .ok_or_else(|| RuntimeError::NotFound(tool, ver.to_string()))?,
+        let pinned = self.manifest.find(tool, ver, platform).cloned();
+        // Where it installs to and whether it is there do not depend on which
+        // file it comes from, so a cached runtime costs no request at all.
+        let nominal = match pinned.clone().or_else(|| dynamic_spec(tool, ver, platform)) {
+            Some(s) => s,
+            None if matches!(tool, Tool::Php | Tool::MariaDb | Tool::MySql) => {
+                return Err(self.not_published(tool, ver, platform, None))
+            }
+            None => return Err(RuntimeError::NotFound(tool, ver.to_string())),
         };
-        let exe = if self.resolver.is_installed(&spec) {
-            self.resolver.exe_path(&spec)
+        let exe = if self.resolver.is_installed(&nominal) {
+            self.resolver.exe_path(&nominal)
         } else {
-            let tmp_archive = self.resolver.runtimes_dir().join(".tmp").join(format!(
-                "{}-{}.download",
-                tool_dir(spec.tool),
-                spec.version
-            ));
-            download::download_to(&spec.url, &tmp_archive, on_progress)?;
-            let path = self.install_from_archive(&spec, &tmp_archive)?;
-            let _ = fs::remove_file(&tmp_archive);
-            path
+            let options = match pinned {
+                Some(row) => vec![row],
+                None => self.published(tool, ver, platform)?,
+            };
+            self.fetch_first(tool, ver, platform, &options, on_progress)?
         };
         // MySQL's Linux build needs a library that is a package, not part of any
         // base system, so it travels with the server.
