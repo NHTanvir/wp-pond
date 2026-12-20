@@ -227,6 +227,44 @@ jobs:
              out/wppond-helper.exe
           ls -la out
 
+      # The portable archive is made here and nowhere else, from the install
+      # this job has just checked and launched. Assembled by hand from the two
+      # executables it had no `vcruntime\`, so PHP and MySQL failed to start on
+      # every machine without the redistributables. The version is the one the
+      # installer carries, so the two cannot disagree.
+      - name: Package the portable zip
+        shell: pwsh
+        run: |
+          $version = (Get-Content crates/wppond-app/tauri.conf.json -Raw | ConvertFrom-Json).version
+          ./scripts/package-portable.ps1 -Arch ${{ matrix.arch }} -Version $version `
+            -From $env:APP_DIR -Out out
+          "PORTABLE_ZIP=$((Resolve-Path "out/wp-pond-$version-windows-${{ matrix.arch }}.zip").Path)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Same rule as the installer: the archive is not allowed out until the
+      # app has been started from it. It is unpacked somewhere that is not the
+      # install directory, so the helper and `vcruntime\` it finds beside
+      # itself can only be the ones the archive carries.
+      - name: Launch the app from the portable zip
+        shell: pwsh
+        run: |
+          Get-Process wppond-app -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 3
+          $dest = Join-Path $env:RUNNER_TEMP 'portable'
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          Expand-Archive -Path $env:PORTABLE_ZIP -DestinationPath $dest
+          $dir = (Get-ChildItem $dest -Directory | Select-Object -First 1).FullName
+          foreach ($f in 'wppond-helper.exe', 'vcruntime\vcruntime140.dll') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "$f is not beside the portable app" }
+          }
+          $p = Start-Process -FilePath (Join-Path $dir 'wppond-app.exe') -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) {
+            throw "the portable app exited on its own with code $($p.ExitCode)"
+          }
+          Write-Host "portable app still running after 20s from $dir (pid $($p.Id))"
+          Stop-Process -Id $p.Id -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: wp-pond-gui-windows-${{ matrix.arch }}

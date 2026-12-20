@@ -72,9 +72,9 @@ to try it:
 
 - **Test builds.** Each successful run of the
   [Build GUI bundles](https://github.com/NHTanvir/wp-pond/actions/workflows/build-gui.yml)
-  workflow produces a Windows installer (64-bit and 32-bit), a `.deb` for Ubuntu
-  22.04 or newer, and an untested AppImage. Downloading them needs a GitHub
-  account, and they expire after 90 days.
+  workflow produces a Windows installer and a portable zip (each 64-bit and
+  32-bit), a `.deb` for Ubuntu 22.04 or newer, and an untested AppImage.
+  Downloading them needs a GitHub account, and they expire after 90 days.
 - **Build from source.** See [Build from source](#build-from-source).
 
 Star the repository and choose **Watch → Custom → Releases** to hear when the
