@@ -75,6 +75,38 @@ impl Paths {
         self.cache.join("downloads")
     }
 
+    /// Where an operation keeps intermediate files that hold site data.
+    pub fn staging_dir(&self) -> PathBuf {
+        self.cache.join("staging")
+    }
+
+    /// Create a fresh directory under [`Self::staging_dir`] for one operation.
+    ///
+    /// Not the system temp dir: on Linux `/tmp` is shared by every user, so a
+    /// fixed name there can be pre-created as a symlink by someone else, and a
+    /// file written with the default umask is readable by all of them. What
+    /// goes in here is a whole site, database and wp-config included. The
+    /// directory is created, never reused, so a path that already exists is an
+    /// error rather than something to write into, and on Unix only the owner
+    /// can enter it.
+    pub fn new_staging_dir(&self, tag: &str) -> Result<PathBuf> {
+        let parent = self.staging_dir();
+        std::fs::create_dir_all(&parent)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = parent.join(format!("{tag}-{}-{nanos}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
     // --- per-site directories ---
     pub fn sites_dir(&self) -> PathBuf {
         self.data.join("sites")
@@ -153,6 +185,30 @@ mod tests {
         p.ensure_all().unwrap(); // second call must not error
         assert!(p.runtimes_dir().exists());
         assert!(p.ca_dir().exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_dirs_are_fresh_and_private() {
+        let base = std::env::temp_dir().join(format!("wppond-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let p = Paths::with_roots(base.join("data"), base.join("config"), base.join("cache"));
+
+        let a = p.new_staging_dir("clone-1").unwrap();
+        let b = p.new_staging_dir("clone-1").unwrap();
+        assert_ne!(a, b, "two clones of one site must not share a directory");
+        assert!(a.starts_with(p.staging_dir()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "other users must not be able to read the site copy"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

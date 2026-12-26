@@ -642,11 +642,29 @@ fn rewrite_wp_db_host(state: &AppState, site: &Site) -> CmdResult<()> {
 }
 
 /// Clone a site: export it to a temp zip, then import under `new_name`.
+///
+/// The archive used to go to `wppond-clone-{id}.zip` in the system temp dir.
+/// That name is predictable, so on a shared Linux machine another user could
+/// plant a symlink there first and have the export written through it, or swap
+/// the file between export and import; the zip was also created world-readable
+/// and was left behind whenever the import failed. It now lives in a directory
+/// of its own that only this user can enter, and is removed either way.
 pub async fn clone_site(state: &AppState, id: i64, new_name: &str) -> CmdResult<SiteDto> {
-    let tmp = std::env::temp_dir().join(format!("wppond-clone-{id}.zip"));
-    export_site(state, id, tmp.clone())?;
-    let dto = import_site(state, tmp.clone(), new_name).await?;
-    let _ = std::fs::remove_file(&tmp);
+    let staging = state.paths.new_staging_dir(&format!("clone-{id}"))?;
+    let archive = staging.join("site.zip");
+    let cloned = match export_site(state, id, archive.clone()) {
+        Ok(_) => import_site(state, archive, new_name).await,
+        Err(e) => Err(e),
+    };
+    let cleaned = std::fs::remove_dir_all(&staging);
+    let mut dto = cloned?;
+    if let Err(e) = cleaned {
+        dto.warnings.push(format!(
+            "the temporary copy of the site at {} could not be removed ({e}); it holds the \
+             whole site, database included, so delete it",
+            staging.display()
+        ));
+    }
     Ok(dto)
 }
 
