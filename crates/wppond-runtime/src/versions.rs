@@ -253,7 +253,7 @@ pub(crate) fn listed_mysql(
         } else {
             v.retain(|s| {
                 let (maj, min, _) = parse_semver(s);
-                (maj, min) >= MYSQL_OLDEST
+                (maj, min) >= MYSQL_OLDEST && maj < 9 // 9.0 removed mysql_native_password (#57)
             });
         }
         v
@@ -951,7 +951,7 @@ mod tests {
         )
         .unwrap();
         let got = listed_mysql(Platform::LinuxX64, &dir, DEFAULT_TTL).unwrap();
-        assert_eq!(got, vec!["9.4.0", "8.0.43"]);
+        assert_eq!(got, vec!["8.0.43"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
